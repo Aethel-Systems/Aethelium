@@ -111,6 +111,7 @@
 %define INPUT_ENTRY_ENCODING_OFF 192
 %define INPUT_BIN_FLAGS_OFF      200
 %define INPUT_BIN_ENTRY_OFF      208
+%define INPUT_PULSE_MEM_SIZE_OFF 216
 
 ; =============================================================================
 ; CRC32 Lookup Table (Full 256-entry IEEE 802.3 polynomial 0xEDB88320)
@@ -430,6 +431,10 @@ _weave_aki_structure:
     ; Write mode affinity from LET Identity Contract
     mov rax, [r12 + INPUT_MODE_AFFINITY_OFF]
     mov byte [rbx + AKI_MODE_AFFINITY_OFFSET], al
+    
+    ; Write pulse_memory_size to [rbx + 0xE0] (reserved2 start)
+    mov rax, [r12 + INPUT_PULSE_MEM_SIZE_OFF]
+    mov [rbx + 0xE0], rax
     
     ; =========================================================================
     ; Calculate and Write CRC32 over Header (0x00-0xFB, 252 bytes)

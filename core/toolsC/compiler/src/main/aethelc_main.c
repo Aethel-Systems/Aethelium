@@ -16,13 +16,8 @@
  */
 
 /*
- * AethelOS Aethelium Compiler - Main Driver
- * aethelc: 编译器与链接器的主入口点
- *
- * 用法:
- * 编译: aethelc <input.ae> -o <output.aetb> [options]
- * 链接: aethelc --link -o <output> <obj1> <obj2> ... --entry <symbol>
- * ISO:  aethelc --iso -o <output.iso> --kernel <kernel> --efi <boot.efi> [--size <MB>]
+ * Aethel-Systems Aethelium Compiler - Main Driver
+ * aethelc: 编译器主入口点
  */
 //错误说法：{
 /**
@@ -2321,6 +2316,9 @@ static int run_compiler(CompilerOptions *opts) {
         return result;
     }
 
+    /* 提取 BSS PulseMemory 大小，防止后续 gen 销毁后丢失 */
+    uint64_t pulse_mem_sz = gen->pulse_memory_size;
+
     codegen_destroy(gen);
     
     /* 从临时文件读取编译的二进制数据 */
@@ -2353,7 +2351,7 @@ static int run_compiler(CompilerOptions *opts) {
     uint32_t entry_offset = 0;  /* PE格式所需的EFI入口点偏移 */
     uint64_t rom_entry_offset = 0;
     
-    if (extract_zones_from_binary(binary_data, binary_size, 
+    if (extract_zones_from_binary(binary_data, binary_size,
                                  &code, &code_size,
                                  &mirror_data, &mirror_size,
                                  &constant_data, &constant_size) != 0) {
@@ -2363,15 +2361,9 @@ static int run_compiler(CompilerOptions *opts) {
     }
     
     /* 对于PE格式，计算entry_point_offset */
-    /* 定位到 gen_expression 的循环之后，修改 entry_point_offset 的 logic */
     if (target_format == FORMAT_PE || target_format == FORMAT_EXE || target_format == FORMAT_WSYS) {
         if (binary_size >= sizeof(AethelBinaryHeader)) {
             const AethelBinaryHeader *hdr = (const AethelBinaryHeader *)binary_data;
-            /* 
-            * 修复：必须提取编译器阶段生成的 genesis_point 偏移量，
-            * 而不是简单地假设 entry point 为 0。
-            * 这确保了 PE Header 的 AddressOfEntryPoint 指向正确的函数地址。
-            */
             if (opts->has_bin_entry_offset) {
                 entry_offset = (uint32_t)opts->bin_entry_offset;
             } else {
@@ -2392,9 +2384,10 @@ static int run_compiler(CompilerOptions *opts) {
         if (opts->verbose) {
             printf("[INFO] 使用模块化后端生成 AKI 内核镜像: %s\n", output_file);
         }
-        format_result = aki_generate_image(output_file, code, code_size, 
-                                          mirror_data, mirror_size, 
-                                          constant_data, constant_size, 0xFFFFF1B779CD1910ULL);
+        format_result = aki_generate_image(output_file, code, code_size,
+                                          mirror_data, mirror_size,
+                                          constant_data, constant_size, 0xFFFFF1B779CD1910ULL,
+                                          pulse_mem_sz);
     }
     else if (target_format == FORMAT_LET) {
         if (opts->verbose) {

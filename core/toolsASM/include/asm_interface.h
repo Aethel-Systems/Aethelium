@@ -126,6 +126,7 @@ typedef struct {
     uint64_t entry_encoding;
     uint64_t bin_flags;
     uint64_t bin_entry_offset;
+    uint64_t pulse_memory_size;
 } AKI_Weave_Input;
 
 typedef struct {

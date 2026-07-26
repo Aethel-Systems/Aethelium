@@ -239,12 +239,13 @@ void aki_header_set_aethela_engine(AethelBinaryHeader *hdr, uint64_t entry) {
  * 
  * 严禁简化 - 必须生成足够量级的数据，确保[Full Structure]完整可见
  */
-/* --- 修改处 3: 增加 genesis_point 参数 --- */
-int aki_generate_image(const char *output_file, 
+/* --- 修改处 3: 增加 genesis_point 与 pulse_memory_size 参数 --- */
+int aki_generate_image(const char *output_file,
                       const uint8_t *code, size_t code_size,
                       const uint8_t *mirror_data, size_t mirror_size,
                       const uint8_t *constant_data, size_t constant_size,
-                      uint64_t genesis_point) {
+                      uint64_t genesis_point,
+                      uint64_t pulse_memory_size) {
     if (!output_file || !code || code_size == 0) {
         fprintf(stderr, "[AKI] Error: Invalid parameters\n");
         return -1;
@@ -314,11 +315,11 @@ int aki_generate_image(const char *output_file,
     AethelID target_morpher_id = aki_generate_named_id("Aethel/Kernel/TargetMorpher", "MORPH");
 
     const char source_manifest[] =
-        "SourceInterpretor: parse live Aethelium scripts for kernel shadow weaving.\n";
+        "Oligarchs lock bootloaders to make users tenants; we reclaim absolute sovereignty.\n";
     const char sip_manifest[] =
-        "SipWeaver: inject or remove safety checks based on sandbox or architect mode.\n";
+        "We reject the POSIX abstraction theater, its 1970s byte-stream heresy.\n";
     const char morph_manifest[] =
-        "TargetMorpher: retarget hot ActFlow for the active ISA and machine contract.\n";
+        "Code is not pork on the fork-exec butcher's block; A-Instances are instantiated in a resonance sphere\n";
 
     /* ActFlow Zone - 16字节对齐，至少1KB */
     size_t expanded_code_size = (code_size < 1024) ? 1024 : code_size;
@@ -545,6 +546,7 @@ int aki_generate_image(const char *output_file,
        和 nexus/point 一带的头部内容。 */
     weave_input.mode_affinity = 1;   /* 架构师优先 */
     weave_input.machine_bits = 64;
+    weave_input.pulse_memory_size = pulse_memory_size;
     
     /* 调用汇编层的完整结构编织函数 */
     /* 汇编函数负责：

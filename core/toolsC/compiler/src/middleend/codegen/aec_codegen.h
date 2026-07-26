@@ -43,6 +43,7 @@ typedef struct {
     int error_count;         /* 错误计数 */
     /* [任务实现-06] 入口点管理 */
     const char *entry_point_name;  /* 从命令行或@entry装饰器指定的入口点名称 */
+    uint64_t pulse_memory_size;    /* 新增：支持 PulseMemory (BSS) 大小传参 */
 } CodeGenerator;
 
 /**
