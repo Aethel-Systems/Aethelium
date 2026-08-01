@@ -2579,23 +2579,9 @@ static McStructInfo *mc_find_struct(McCtx *ctx, const char *name) {
     if (!ctx || !name) return NULL;
     name = mc_trim_type_prefixes(name);
     
-    /* 1. 第一优先：全名精确匹配 (例如 "Super/Block" 匹配 "Super/Block") */
+    /* 仅保留全名精确匹配，禁止按后缀匹配结构体（防止 POINTER/STATE 与 DRIVE/STATE 混淆） */
     for (i = 0; i < ctx->struct_count; i++) {
         if (ctx->structs[i].name && strcmp(ctx->structs[i].name, name) == 0) {
-            return &ctx->structs[i];
-        }
-    }
-    
-    /* 2. 第二优先：路径尾名弹性匹配 (例如 "Block" 匹配 "Super/Block"，反之亦然) */
-    const char *name_tail = strrchr(name, '/');
-    name_tail = name_tail ? name_tail + 1 : name;
-    
-    for (i = 0; i < ctx->struct_count; i++) {
-        if (!ctx->structs[i].name) continue;
-        const char *st_tail = strrchr(ctx->structs[i].name, '/');
-        st_tail = st_tail ? st_tail + 1 : ctx->structs[i].name;
-        
-        if (strcmp(st_tail, name_tail) == 0) {
             return &ctx->structs[i];
         }
     }
@@ -2608,14 +2594,25 @@ static McStructField *mc_find_struct_field(McStructInfo *st, const char *field_n
     size_t i;
     if (!st || !field_name) return NULL;
     
-    /* 1. 第一优先：全名精确匹配 (例如 "physical/start" 精确匹配 偏移 8) */
+    /* 1. 第一优先：全名精确匹配 */
     for (i = 0; i < st->field_count; i++) {
         if (st->fields[i].name && strcmp(st->fields[i].name, field_name) == 0) {
             return &st->fields[i];
         }
     }
     
-    /* 2. 第二优先：剥离泛型参数后缀匹配 (例如 "free/pages<count>" 匹配 "free/pages") */
+    /* 2. 第二优先：前导符截断补偿 (修复 UEFI key\unicode/char 访问丢失的核心)
+       由于 AST 传递含 \ 操作符的字段名可能残留符号，需要 +1 容错匹配 */
+    for (i = 0; i < st->field_count; i++) {
+        if (st->fields[i].name &&
+            st->fields[i].name[0] != '\0' &&
+            st->fields[i].name[1] != '\0' &&
+            strcmp(st->fields[i].name + 1, field_name) == 0) {
+            return &st->fields[i];
+        }
+    }
+
+    /* 3. 第三优先：剥离泛型参数后缀匹配 */
     const char *lt = strchr(field_name, '<');
     if (lt) {
         static char base_fname[256];
@@ -2627,19 +2624,6 @@ static McStructField *mc_find_struct_field(McStructInfo *st, const char *field_n
                 if (st->fields[i].name && strcmp(st->fields[i].name, base_fname) == 0) {
                     return &st->fields[i];
                 }
-            }
-        }
-    }
-    
-    /* 3. 第三优先：仅当输入的 field_name 本身不含斜杠时，才允许对包含斜杠的结构体字段进行单词匹配 */
-    if (strchr(field_name, '/') == NULL) {
-        for (i = 0; i < st->field_count; i++) {
-            if (!st->fields[i].name) continue;
-            const char *st_f_tail = strrchr(st->fields[i].name, '/');
-            st_f_tail = st_f_tail ? st_f_tail + 1 : st->fields[i].name;
-            
-            if (strcmp(st_f_tail, field_name) == 0) {
-                return &st->fields[i];
             }
         }
     }
@@ -2876,31 +2860,6 @@ static int mc_emit_address_of_access(McCtx *ctx, ASTNode *access, const char **f
         st = mc_find_struct(ctx, struct_name);
         if (st) {
             field = mc_find_struct_field(st, access->data.access.member);
-        }
-    }
-
-    /* 2. 回落匹配：全表扫描包含该字段名的结构体 */
-    if (!field) {
-        size_t i;
-        for (i = 0; i < ctx->struct_count; i++) {
-            McStructField *f = mc_find_struct_field(&ctx->structs[i], access->data.access.member);
-            if (f) {
-                int ok = -1;
-                ASTNode *obj = access->data.access.object;
-                if (obj) {
-                    if (obj->type == AST_ACCESS && obj->data.access.member &&
-                        strcmp(obj->data.access.member, "[index]") == 0) {
-                        ok = mc_emit_indexed_address(ctx, obj);
-                    } else {
-                        ok = mc_emit_expr(ctx, obj);
-                    }
-                }
-                if (ok == 0) {
-                    st = &ctx->structs[i];
-                    field = f;
-                    break;
-                }
-            }
         }
     }
 
