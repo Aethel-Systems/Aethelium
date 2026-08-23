@@ -79,4 +79,10 @@ void compiler_strike_and_exit(UnixViolation *violation);
 /* 路径字面量检测：禁止 / ./ .. ~ 等 */
 int strike_detect_path_literals(const char *string_literal);
 
+/* [新增] 正斜杠分隔符罢工检测 - 检测 ' / ' 模式 */
+int strike_detect_slash_separator(const char *source_context, int line, int column);
+
+/* [新增] C风格反斜杠转义序列罢工检测 - 检测 \n, \t, \r, \\ 等 */
+int strike_detect_c_escape(const char *string_literal, int line, int column);
+
 #endif /* UNIX_STRIKE_H */

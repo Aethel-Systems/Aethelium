@@ -54,6 +54,38 @@ static const char *forbidden_includes[] = {
     "dirent.h",
     "pwd.h",
     "grp.h",
+    /* 扩展禁咒卷轴 */
+    "string.h",
+    "strings.h",
+    "math.h",
+    "assert.h",
+    "setjmp.h",
+    "ctype.h",
+    "locale.h",
+    "regex.h",
+    "regexp.h",
+    "poll.h",
+    "select.h",
+    "sys/select.h",
+    "sys/epoll.h",
+    "sys/poll.h",
+    "sys/ioctl.h",
+    "sys/mman.h",
+    "sys/ipc.h",
+    "sys/msg.h",
+    "sys/sem.h",
+    "sys/shm.h",
+    "semaphore.h",
+    "termios.h",
+    "arpa/inet.h",
+    "netdb.h",
+    "netinet/in.h",
+    "getopt.h",
+    "libgen.h",
+    "wordexp.h",
+    "fnmatch.h",
+    "glob.h",
+    "fts.h",
     NULL
 };
 
@@ -129,19 +161,90 @@ static const char *forbidden_symbols[] = {
     "socket", "af_inet", "af_unix", "sock_stream", "sock_dgram", "bind",
     "listen", "accept", "connect",
     
+    /* 扩展禁咒：更多 Unix 原罪 */
+    /* 进程间通信(IPC) */
+    "shmget", "shmat", "shmdt", "shmctl", "semget", "semop", "semctl",
+    "msgget", "msgsnd", "msgrcv", "msgctl",
+    
+    /* 终端控制 */
+    "tcgetattr", "tcsetattr", "ttyname", "isatty", "tcflush",
+    
+    /* 系统信息 */
+    "uname", "gethostname", "sethostname", "sysinfo", "sysconf",
+    "pathconf", "fpathconf",
+    
+    /* 资源限制 */
+    "getrlimit", "setrlimit", "getrusage", "ulimit",
+    
+    /* 文件系统 */
+    "sync", "statfs", "fstatfs", "truncate", "ftruncate",
+    "rename", "remove", "tmpfile", "tmpnam", "tempnam",
+    
+    /* 登录与用户 */
+    "login", "logout", "getlogin", "getlogin_r", "cuserid",
+    
+    /* 加密与安全(C语言遗毒) */
+    "crypt", "encrypt", "getpass",
+    
+    /* 命令行参数 */
+    "getopt", "getopt_long", "optarg", "optind", "opterr",
+    
+    /* 动态链接(Unix 遗毒) */
+    "dlopen", "dlclose", "dlsym", "dlerror",
+    
+    /* 国际化(i18n Unix 遗毒) */
+    "gettext", "textdomain", "bindtextdomain", "bind_textdomain_codeset",
+    
+    /* 宽字符(Unix 多字节遗毒) */
+    "wprintf", "fwprintf", "swprintf", "vwprintf",
+    "wscanf", "fwscanf", "swscanf",
+    "mbsinit", "mbrlen", "mbrtowc", "wcrtomb",
+    
+    /* Unix 信号扩展 */
+    "sigqueue", "sigtimedwait", "sigwait", "sigwaitinfo",
+    "SIGUSR1", "SIGUSR2", "SIGCHLD", "SIGPIPE", "SIGALRM",
+    
+    /* 线程同步(Unix pthread 遗毒) */
+    "pthread_create", "pthread_join", "pthread_exit",
+    "pthread_mutex_init", "pthread_mutex_lock", "pthread_mutex_unlock",
+    "pthread_cond_wait", "pthread_cond_signal",
+    "pthread_attr_init", "pthread_attr_destroy",
+    "pthread_self", "pthread_equal",
+    
+    /* 守护进程(Unix 僵尸遗毒) */
+    "daemon", "forkpty", "openpty",
+    
     NULL
 };
 
 /* 缩写词黑名单 */
 static const char *forbidden_abbreviations[] = {
     "src", "inc", "ptr", "str", "cnt", "val", "len", "buf", "tmp",
-    "idx", "msg", "err", "init", "dest", "fn", NULL
+    "idx", "msg", "err", "init", "dest", "fn",
+    /* 扩展：更多打字机时代缩写遗毒 */
+    "arg", "ret", "cfg", "dbg", "ctx", "obj", "ref", "impl",
+    "def", "stm", "exp", "stmt", "expr", "decl", "spec",
+    "min", "max", "abs", "avg", "sum",
+    "cmp", "eq", "neq", "geq", "leq",
+    "int", "char", "bool",
+    "fd", "pid", "tid", "sig", "sem", "mut", "cond",
+    "usr", "grp", "pwd", "cfg", "sys",
+    "num", "pos", "neg",
+    "std", "ext", "aux", "tmp",
+    "reg", "mem", "dma", "irq", "isr",
+    NULL
 };
 
 /* Unix 路径片段 */
 static const char *forbidden_path_segments[] = {
     "bin", "etc", "usr", "var", "tmp", "dev", "proc", "sys", "lib",
-    "sbin", "mnt", "opt", "root", "home", "boot", NULL
+    "sbin", "mnt", "opt", "root", "home", "boot",
+    /* 扩展：仅限高度 Unix 特定且不会作为普通变量名的片段 */
+    "lost+found",
+    "selinux", "apparmor",
+    "systemd", "init.d", "rc.d",
+    "cron", "crontab",
+    NULL
 };
 
 /* ===================================================================
@@ -427,6 +530,189 @@ int strike_detect_path_literals(const char *string_literal) {
                 return 1;
             }
         }
+    }
+    
+    return 0;
+}
+
+/* ===================================================================
+ * [新增] 正斜杠分隔符罢工检测 - 检测 ' / ' 模式
+ * =================================================================== */
+int strike_detect_slash_separator(const char *source_context, int line, int column) {
+    if (!source_context) return 0;
+    
+    /* 检测独立的正斜杠被当作 Unix 风格路径分隔符使用
+     * 关键启发式：
+     *   1. 仅当 ' / ' 两侧为短单词（无内部空格）时才视为候选
+     *   2. 整个字符串必须看起来像路径而非自然语言句子
+     *      - 句子特征：多个空格（>3个总空格）、长文本（>60字符）
+     *      - 路径特征：少量空格、短文本、片段为典型 Unix 目录名
+     */
+    
+    /* 快速预检：统计字符串中的空格数和总长度 */
+    size_t total_len = strlen(source_context);
+    int space_count = 0;
+    for (size_t i = 0; i < total_len; i++) {
+        if (source_context[i] == ' ') space_count++;
+    }
+    
+    /* 如果字符串看起来像自然语言句子（很多空格或很长），跳过检测 */
+    if (space_count > 3 || total_len > 60) {
+        return 0;
+    }
+    
+    const char *s = source_context;
+    while (*s) {
+        if (s[0] == ' ' && s[1] == '/' && s[2] == ' ') {
+            /* 提取 '/' 之前的单词片段（回溯到前一个空格或开头） */
+            const char *left_start = s - 1;
+            while (left_start >= source_context && *left_start != ' ') {
+                left_start--;
+            }
+            left_start++;
+            size_t left_len = (size_t)(s - left_start);
+            
+            /* 提取 '/' 之后的单词片段（前进到下一个空格或结尾） */
+            const char *right_start = s + 3;
+            const char *right_end = right_start;
+            while (*right_end && *right_end != ' ') {
+                right_end++;
+            }
+            size_t right_len = (size_t)(right_end - right_start);
+            
+            /* 空片段跳过 */
+            if (left_len == 0 || right_len == 0) {
+                s++;
+                continue;
+            }
+            
+            /* 任一侧含内部空格 -> 多词短语，不触发 */
+            int left_has_space = 0;
+            for (size_t i = 0; i < left_len; i++) {
+                if (left_start[i] == ' ') { left_has_space = 1; break; }
+            }
+            int right_has_space = 0;
+            for (size_t i = 0; i < right_len; i++) {
+                if (right_start[i] == ' ') { right_has_space = 1; break; }
+            }
+            
+            if (left_has_space || right_has_space) {
+                s++;
+                continue;
+            }
+            
+            /* Unix 路径分隔模式确认 */
+            strike_print_header("正斜杠分隔符污染");
+            fprintf(stderr, "检测到: ' / ' 模式 (在第 %d 行，第 %d 列)\n", line, column);
+            fprintf(stderr, "上下文: \"%s\"\n", source_context);
+            fprintf(stderr, "理由: 正斜杠是 Unix 的路径分隔符，Aethelium 使用 '-' (连字符) 作为路径段分隔\n");
+            fprintf(stderr, "在 AethelOS，'/' 仅用于标识符逻辑分组，绝不该孤立为分隔符\n");
+            fprintf(stderr, "纠正: 路径段之间用 '-' 分隔，这是 AethelOS 的标准路由方式\n");
+            fprintf(stderr, "示例: Aethel-Core-VFS 不是 Aethel / Core / VFS\n");
+            strike_print_footer();
+            return 1;
+        }
+        s++;
+    }
+    
+    return 0;
+}
+
+/* ===================================================================
+ * [新增] C风格反斜杠转义序列罢工检测 - 检测 \\n, \\t, \\r 等
+ * =================================================================== */
+int strike_detect_c_escape(const char *string_literal, int line, int column) {
+    if (!string_literal) return 0;
+    
+    /* C风格转义序列列表：这些在 Aethelium 中全部使用 &^ 前缀替代 */
+    static const char *c_escapes_simple[] = {
+        "\\n", "\\t", "\\r", "\\0", "\\a", "\\b", "\\f", "\\v",
+        "\\\\", "\\'", "\\\"", "\\?",
+        NULL
+    };
+    
+    /* 检测字符串中是否包含 C 风格的反斜杠转义序列 */
+    const char *s = string_literal;
+    while (*s) {
+        if (*s == '\\') {
+            char next = *(s + 1);
+            if (!next) break;
+            
+            /* 仅检测最常用且无歧义的 C 转义序列：
+               \n (换行), \t (制表), \r (回车) 
+               其他转义序列（\0, \a, \b, \f, \v, \\, \', \", \?）因与
+               Windows NT 路径、UNC 前缀、设备名称等存在大量重叠，予以放行 */
+            if (next == 'n' || next == 't' || next == 'r') {
+                
+                char escape_seq[3] = {'\\', next, '\0'};
+                
+                strike_print_header("C风格反斜杠转义序列");
+                fprintf(stderr, "检测到: '%s' (在第 %d 行，第 %d 列)\n",
+                        escape_seq, line, column);
+                fprintf(stderr, "字符串上下文: \"%s\"\n", string_literal);
+                fprintf(stderr, "理由: C 语言的反斜杠转义是打字机时代的遗毒\n");
+                fprintf(stderr, "Aethelium 使用 '&^' 作为物理转义前缀，清晰且不可混淆\n");
+                
+                if (next == 'n') {
+                    fprintf(stderr, "补充: 换行？用 &^n ！反斜杠 n 只会让编译器作呕\n");
+                } else if (next == 't') {
+                    fprintf(stderr, "补充: 制表符？用 &^t ！\\t 是 Unix 打字员的坏习惯\n");
+                } else if (next == 'r') {
+                    fprintf(stderr, "补充: 回车？用 &^r ！\\r\\n 是 MS-DOS 和 Unix 的私生子\n");
+                }
+                
+                fprintf(stderr, "纠正: 请使用 '&^' 转义前缀替代所有 C 风格转义序列\n");
+                fprintf(stderr, "示例: \"换行&^n制表&^t\" 而非 \"换行\\n制表\\t\"\n");
+                strike_print_footer();
+                return 1;
+            }
+            
+            /* \x, \u, \U 仅在后跟完整十六进制数字序列时才视为 C 转义 */
+            /* 避免误报 Windows NT 路径中的 \Device\Udp、\xbox 等 */
+            if (next == 'x' || next == 'u' || next == 'U') {
+                /* 检查后续字符是否构成合法的 C 转义序列：
+                   \x 后至少 1 个十六进制数字
+                   \u 后至少 4 个十六进制数字
+                   \U 后至少 8 个十六进制数字 */
+                int required_digits = (next == 'x') ? 1 : 
+                                     (next == 'u') ? 4 : 8;
+                int hex_count = 0;
+                int idx = 2;
+                while (*(s + idx) && isxdigit((unsigned char)*(s + idx))) {
+                    hex_count++;
+                    idx++;
+                    if (hex_count >= required_digits) break;
+                }
+                
+                if (hex_count >= required_digits) {
+                    char escape_seq[4] = {'\\', next, '\0'};
+                    if (next == 'x' || next == 'u' || next == 'U') {
+                        escape_seq[2] = *(s + 2);
+                        escape_seq[3] = '\0';
+                    }
+                    
+                    strike_print_header("C风格反斜杠转义序列");
+                    fprintf(stderr, "检测到: '%s' (在第 %d 行，第 %d 列)\n",
+                            escape_seq, line, column);
+                    fprintf(stderr, "字符串上下文: \"%s\"\n", string_literal);
+                    fprintf(stderr, "理由: C 语言的反斜杠转义是打字机时代的遗毒\n");
+                    fprintf(stderr, "Aethelium 使用 '&^' 作为物理转义前缀，清晰且不可混淆\n");
+                    
+                    if (next == 'x') {
+                        fprintf(stderr, "补充: 十六进制转义？用 &^x ！\\xNN 是古老的位级巫术\n");
+                    } else {
+                        fprintf(stderr, "补充: Unicode 转义？用 Aethelium 原生字符表示 ！\\u/\\U 是 C 语言的万国码幻觉\n");
+                    }
+                    
+                    fprintf(stderr, "纠正: 请使用 '&^' 转义前缀替代所有 C 风格转义序列\n");
+                    fprintf(stderr, "示例: \"换行&^n制表&^t\" 而非 \"换行\\n制表\\t\"\n");
+                    strike_print_footer();
+                    return 1;
+                }
+                /* 否则不是 C 转义，继续扫描 */
+            }
+        }
+        s++;
     }
     
     return 0;

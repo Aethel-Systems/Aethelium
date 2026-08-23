@@ -192,7 +192,7 @@ static void process_key_value(SectionType current_section, const char *k, const 
         else if (strcasecmp(k, "machine/bits") == 0) config->machine_bits = atoi(v);
         else if (strcasecmp(k, "mode") == 0) config->mode = strdup(v);
         else if (strcasecmp(k, "optimize") == 0) config->opt_level = atoi(v);
-        else if (strcasecmp(k, "bin/flat") == 0) config->bin_flat = (strcasecmp(v, "true") == 0 || strcmp(v, "1") == 0);
+        else if (strcasecmp(k, "bin/flat") == 0 || strcasecmp(k, "bin-flat") == 0) config->bin_flat = (strcasecmp(v, "true") == 0 || strcmp(v, "1") == 0);
         else if (strcasecmp(k, "freestanding") == 0) config->freestanding = (strcasecmp(v, "true") == 0 || strcmp(v, "1") == 0);
         else if (strcasecmp(k, "rom") == 0) config->rom_mode = (strcasecmp(v, "true") == 0 || strcmp(v, "1") == 0);
     }

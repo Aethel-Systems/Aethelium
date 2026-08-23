@@ -286,6 +286,23 @@ static Token* lexer_scan_tokens(Lexer *lexer) {
             }
             
             size_t len = lexer->pos - start;
+            
+            /* [新增] 在字符串中检测 C 风格反斜杠转义序列和 ' / ' 模式 */
+            {
+                char *raw_check = malloc(len + 1);
+                strncpy(raw_check, &lexer->input[start], len);
+                raw_check[len] = '\0';
+                if (strike_detect_c_escape(raw_check, lexer->line, lexer->column)) {
+                    free(raw_check);
+                    exit(COMPILER_STRIKE_CODE);
+                }
+                if (strike_detect_slash_separator(raw_check, lexer->line, lexer->column)) {
+                    free(raw_check);
+                    exit(COMPILER_STRIKE_CODE);
+                }
+                free(raw_check);
+            }
+            
             char *str = malloc(len + 1);
             
             /* 在内存拷贝时执行物理反转义 (Unescaping) */
@@ -339,6 +356,23 @@ static Token* lexer_scan_tokens(Lexer *lexer) {
                 }
                 
                 size_t len = lexer->pos - start;
+                
+                /* [新增] 在原始字符串中检测 C 风格反斜杠转义序列和 ' / ' 模式 */
+                {
+                    char *raw_check = malloc(len + 1);
+                    strncpy(raw_check, &lexer->input[start], len);
+                    raw_check[len] = '\0';
+                    if (strike_detect_c_escape(raw_check, lexer->line, lexer->column)) {
+                        free(raw_check);
+                        exit(COMPILER_STRIKE_CODE);
+                    }
+                    if (strike_detect_slash_separator(raw_check, lexer->line, lexer->column)) {
+                        free(raw_check);
+                        exit(COMPILER_STRIKE_CODE);
+                    }
+                    free(raw_check);
+                }
+                
                 char *str = malloc(len + 1);
                 strncpy(str, &lexer->input[start], len);
                 str[len] = '\0';
@@ -376,6 +410,23 @@ static Token* lexer_scan_tokens(Lexer *lexer) {
                 }
                 
                 size_t len = lexer->pos - start;
+                
+                /* [新增] 在单引号字符串中检测 C 风格反斜杠转义序列和 ' / ' 模式 */
+                {
+                    char *raw_check = malloc(len + 1);
+                    strncpy(raw_check, &lexer->input[start], len);
+                    raw_check[len] = '\0';
+                    if (strike_detect_c_escape(raw_check, lexer->line, lexer->column)) {
+                        free(raw_check);
+                        exit(COMPILER_STRIKE_CODE);
+                    }
+                    if (strike_detect_slash_separator(raw_check, lexer->line, lexer->column)) {
+                        free(raw_check);
+                        exit(COMPILER_STRIKE_CODE);
+                    }
+                    free(raw_check);
+                }
+                
                 char *str = malloc(len + 1);
                 
                 /* 反转义 */

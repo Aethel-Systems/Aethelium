@@ -268,8 +268,8 @@ static int a64_hw_generate_isa_opcode(const char *operation, uint8_t *opcode_byt
  * 支持MMU、中断、线程和计时器寄存器的读写
  */
 static int a64_hw_generate_system_register_access(
-    const char *reg_name, 
-    int is_write, 
+    const char *reg_name,
+    int is_write,
     int source_reg,
     uint8_t *opcode_bytes) {
     
@@ -778,7 +778,7 @@ static void gen_expression(CodeGenerator *gen, ASTNode *expr) {
             } else {
                 codegen_error(gen, "Invalid view<T> type: %s", target_type);
             }
-        } else if (strncmp(target_type, "PhysAddr", 8) == 0 || 
+        } else if (strncmp(target_type, "PhysAddr", 8) == 0 ||
                    strncmp(target_type, "VirtAddr", 8) == 0) {
             /* 物理/虚拟地址强类型转换 - 只需类型标记，无运行时开销 */
             emit(gen, "    /* Address strong-type cast: %s (no runtime overhead) */\n", target_type);
@@ -833,7 +833,7 @@ static void gen_metal_block(CodeGenerator *gen, ASTNode *metal) {
  * gen_asm_block - 生成 asm { "code" } 块
  * 支持标准的Aethelium asm语法：
  *   asm { "code" : outputs : inputs : clobber }
- * 
+ *
  * 直接输出汇编代码，自动处理约束中的变量替换
  */
 static void gen_asm_block(CodeGenerator *gen, ASTNode *asm_stmt) {
@@ -955,12 +955,12 @@ static void gen_struct_decl(CodeGenerator *gen, ASTNode *struct_decl) {
     }
     
     /* 处理结构体字段的泛型类型 */
-    if (struct_decl->data.struct_decl.field_names && 
+    if (struct_decl->data.struct_decl.field_names &&
         struct_decl->data.struct_decl.field_types) {
         for (int i = 0; i < struct_decl->data.struct_decl.field_count; i++) {
-            const char *field_name = 
+            const char *field_name =
                 struct_decl->data.struct_decl.field_names[i];
-            ASTNode *field_type = 
+            ASTNode *field_type =
                 struct_decl->data.struct_decl.field_types[i];
             
             /* 记录字段的类型，包括泛型参数 */
@@ -1148,7 +1148,7 @@ static void gen_statement(CodeGenerator *gen, ASTNode *stmt) {
             /* 处理变量的类型，包括泛型类型参数 */
             if (stmt->data.var_decl.type && stmt->data.var_decl.type->type == AST_TYPE) {
                 char *full_type = get_full_type_name(stmt->data.var_decl.type);
-                emit(gen, "    # Variable: %s with type: %s\n", 
+                emit(gen, "    # Variable: %s with type: %s\n",
                      stmt->data.var_decl.name, full_type);
                 free(full_type);
             } else {
@@ -1381,9 +1381,9 @@ static void gen_statement(CodeGenerator *gen, ASTNode *stmt) {
     
     case AST_HW_ISA_CALL: {
         /** hardware\isa\*() ISA 直通调用 - 工业级实现
-         * 
+         *
          * 支持x86-64和ARM64两种架构
-         * 
+         *
          * x86-64模式：
          * 前端已经预计算了完整的操作码字节，包括：
          * - REX 前缀（如果需要）
@@ -1391,7 +1391,7 @@ static void gen_statement(CodeGenerator *gen, ASTNode *stmt) {
          * - ModRM/SIB 字节
          * - 立即数
          * - 位移
-         * 
+         *
          * ARM64模式：
          * 根据ISA操作名称和参数动态生成ARM64指令编码
          */
@@ -1404,7 +1404,7 @@ static void gen_statement(CodeGenerator *gen, ASTNode *stmt) {
 
         /* ===== ARM64指令生成路径 ===== */
         /* 检测硬件语义操作并映射到ARM64指令 */
-        if (isa_op && (strstr(isa_op, "mfence") || strstr(isa_op, "clflush") || 
+        if (isa_op && (strstr(isa_op, "mfence") || strstr(isa_op, "clflush") ||
                        strstr(isa_op, "tlbflush") || strstr(isa_op, "barrier") ||
                        strstr(isa_op, "syscall"))) {
             
@@ -1413,7 +1413,7 @@ static void gen_statement(CodeGenerator *gen, ASTNode *stmt) {
 
             /* xia.txt硬件语义映射：
              * - mfence() => ARM64: DSB SY
-             * - clflush() => ARM64: DC CIVAC  
+             * - clflush() => ARM64: DC CIVAC
              * - tlbflush() => ARM64: TLBI VMALLE1IS
              * - barrier/fence => ARM64: DMB/DSB
              */
@@ -1444,12 +1444,12 @@ static void gen_statement(CodeGenerator *gen, ASTNode *stmt) {
             }
         }
         /* ===== x86-64操作码预计算路径 ===== */
-        else if (stmt->data.hw_isa_call.opcode_length > 0 && 
+        else if (stmt->data.hw_isa_call.opcode_length > 0 &&
                  stmt->data.hw_isa_call.opcode_length <= 16) {
             
-            if (emit_binary(gen, stmt->data.hw_isa_call.opcode_bytes, 
+            if (emit_binary(gen, stmt->data.hw_isa_call.opcode_bytes,
                            stmt->data.hw_isa_call.opcode_length) != 0) {
-                codegen_error(gen, "Failed to emit ISA call machine code: %s", 
+                codegen_error(gen, "Failed to emit ISA call machine code: %s",
                              isa_op ? isa_op : "unknown");
             }
         } else {
@@ -1470,12 +1470,12 @@ static void gen_statement(CodeGenerator *gen, ASTNode *stmt) {
     
     case AST_HW_VOLATILE_VIEW: {
         /* @volatile view<T> 挥发性视图 - 零拷贝视图
-         * 
+         *
          * x86-64模式：将基址存储到RAX，后续间接寻址直接访问
          * ARM64模式：将基址存储到X0，后续使用ARM64寻址模式访问
-         * 
+         *
          * 关键特性：零拷贝（no-copy）- 不搬运任何数据，仅使用内存指针
-         * 
+         *
          * 示例：
          *   @volatile view<PacketHeader> pkt = base_ptr
          *   pkt.length => 直接从内存地址读取 (不拷贝整个结构体)
@@ -1527,7 +1527,7 @@ static void gen_statement(CodeGenerator *gen, ASTNode *stmt) {
     
     case AST_HW_VECTOR_TYPE: {
         /* vector<T, N> 向量类型 */
-        emit(gen, "    # Vector type: size=%d, unit=%s\n", 
+        emit(gen, "    # Vector type: size=%d, unit=%s\n",
              stmt->data.hw_vector_type.vector_size,
              stmt->data.hw_vector_type.vector_unit);
         break;
@@ -1535,10 +1535,10 @@ static void gen_statement(CodeGenerator *gen, ASTNode *stmt) {
     
     case AST_HW_CONTROL_REG: {
         /* CPU/Current\Control\CR0 控制寄存器访问 - 支持x86-64和ARM64
-         * 
+         *
          * x86-64映射：
          *   CR0, CR2, CR3, CR4, CR8 => MOV CRx, RAX / MOV RAX, CRx
-         * 
+         *
          * ARM64映射（xia.txt硬件语义）：
          *   CR0 => SCTLR_EL1   (System Control Register)
          *   CR3 => TTBR0_EL1   (Translation Table Base Register 0)
@@ -1571,7 +1571,7 @@ static void gen_statement(CodeGenerator *gen, ASTNode *stmt) {
             /* ===== x86-64控制寄存器写路径 ===== */
             else if (reg_name && strncmp(reg_name, "CR", 2) == 0) {
                 char cr_num = reg_name[2];  /* '0', '2', '3', '4', '8' */
-                if (cr_num == '0' || cr_num == '2' || cr_num == '3' || 
+                if (cr_num == '0' || cr_num == '2' || cr_num == '3' ||
                     cr_num == '4' || cr_num == '8') {
                     emit(gen, "    mov %%rax, %%cr%c\n", cr_num);
                 }
@@ -1596,7 +1596,7 @@ static void gen_statement(CodeGenerator *gen, ASTNode *stmt) {
             /* ===== x86-64控制寄存器读路径 ===== */
             else if (reg_name && strncmp(reg_name, "CR", 2) == 0) {
                 char cr_num = reg_name[2];
-                if (cr_num == '0' || cr_num == '2' || cr_num == '3' || 
+                if (cr_num == '0' || cr_num == '2' || cr_num == '3' ||
                     cr_num == '4' || cr_num == '8') {
                     emit(gen, "    mov %%cr%c, %%rax\n", cr_num);
                 }
@@ -1607,12 +1607,12 @@ static void gen_statement(CodeGenerator *gen, ASTNode *stmt) {
     
     case AST_HW_FLAG_ACCESS: {
         /* CPU/Flags\Carry 标志位访问 - 支持x86-64和ARM64
-         * 
+         *
          * x86-64映射：
          *   Carry/Enable => CLC / STC
          *   Interrupt/Enable => CLI / STI
          *   Zero/Enable => 使用 POPFQ/PUSHFQ 操作
-         * 
+         *
          * ARM64映射（xia.txt）：
          *   Interrupt/Enable => 中断使能位 (通过ICC_PMR_EL1或类似)
          *   通常通过系统寄存器操作：MSR/MRS
@@ -2908,7 +2908,7 @@ static int mc_symbol_pointer_base_to_rax(McCtx *ctx, const McSymbol *sym) {
     if (sym->kind == MC_SYM_PARAM) return mc_emit_mov_acc_arg(ctx, sym->param_index);
     if (sym->kind == MC_SYM_STACK) return mc_emit_load_acc_from_stack(ctx, sym->stack_offset);
     if (sym->kind == MC_SYM_REG_ALIAS) return mc_emit_mov_acc_from_reg_id(ctx, sym->reg_id);
-    if (sym->kind == MC_SYM_GLOBAL) return mc_emit_global_addr(ctx, sym, 0);
+    if (sym->kind == MC_SYM_GLOBAL || sym->kind == MC_SYM_PULSE_MEM) return mc_emit_global_addr(ctx, sym, 0);
     return -1;
 }
 
@@ -2942,7 +2942,7 @@ static int mc_symbol_base_addr_to_rax(McCtx *ctx, const McSymbol *sym) {
         }
     }
     if (sym->kind == MC_SYM_REG_ALIAS) return mc_emit_mov_acc_from_reg_id(ctx, sym->reg_id);
-    if (sym->kind == MC_SYM_GLOBAL) return mc_emit_global_addr(ctx, sym, 0);
+    if (sym->kind == MC_SYM_GLOBAL || sym->kind == MC_SYM_PULSE_MEM) return mc_emit_global_addr(ctx, sym, 0);
     return -1;
 }
 
@@ -5123,7 +5123,7 @@ static int mc_emit_raw_print_bytes_immediate(McCtx *ctx, const uint8_t *buf, siz
         return 0;
     }
     
-    /* 
+    /*
      * [修复] 移除所有硬编码的硬件初始化逻辑 (UART Init / VGA Init)。
      * 遵循硬件层直通理念，假定开发者已在外围配置好硬件时钟和属性。
      * 此处仅进行最纯粹的物理端口 (0x3F8/0xE9) 和显存地址 (0xB8000) 的数据推送。
@@ -5178,7 +5178,7 @@ static int mc_emit_raw_print_bytes_immediate(McCtx *ctx, const uint8_t *buf, siz
             
             /* Debugcon */
             if (mc_emit_u8(&ctx->code, 0xE6) != 0) return -1; /* out imm8, al */
-            if (mc_emit_u8(&ctx->code, 0xE9) != 0) return -1; 
+            if (mc_emit_u8(&ctx->code, 0xE9) != 0) return -1;
             
             /* VGA 缓冲 */
             if (ch == '\n') {
@@ -5235,7 +5235,7 @@ static int mc_emit_comp_bytes_immediate(McCtx *ctx, const uint8_t *buf, size_t l
         return 0;
     }
 
-    /* 
+    /*
      * [修复] 移除干扰性的状态查询轮询 (test al, 0x20)。
      * 在早期的 QEMU 或冷启动硬件状态下，读取状态寄存器未准备好可能导致流挂起。
      * 直接强制向数据端口推流，保障最低限度的 ROM 调试链路活跃。
@@ -6180,50 +6180,50 @@ static int mc_emit_hw_isa_param_call(McCtx *ctx,
 
             /* 1. 计算 swap_val (operands[2]) 到 RAX -> 存入 RBX */
             if (mc_emit_expr(ctx, operands[2]) != 0) return -1;
-            if (mc_emit_u8(&ctx->code, 0x48) != 0 || 
-                mc_emit_u8(&ctx->code, 0x89) != 0 || 
+            if (mc_emit_u8(&ctx->code, 0x48) != 0 ||
+                mc_emit_u8(&ctx->code, 0x89) != 0 ||
                 mc_emit_u8(&ctx->code, 0xC3) != 0) return -1; /* mov rbx, rax */
 
             /* 2. 计算 compare_val (operands[1]) 到 RAX -> 暂存至 R8 */
             if (mc_emit_expr(ctx, operands[1]) != 0) return -1;
-            if (mc_emit_u8(&ctx->code, 0x49) != 0 || 
-                mc_emit_u8(&ctx->code, 0x89) != 0 || 
+            if (mc_emit_u8(&ctx->code, 0x49) != 0 ||
+                mc_emit_u8(&ctx->code, 0x89) != 0 ||
                 mc_emit_u8(&ctx->code, 0xC0) != 0) return -1; /* mov r8, rax */
 
             /* 3. 计算 target_addr (operands[0]) 到 RAX -> 存入 RDX */
             if (mc_emit_expr(ctx, operands[0]) != 0) return -1;
-            if (mc_emit_u8(&ctx->code, 0x48) != 0 || 
-                mc_emit_u8(&ctx->code, 0x89) != 0 || 
+            if (mc_emit_u8(&ctx->code, 0x48) != 0 ||
+                mc_emit_u8(&ctx->code, 0x89) != 0 ||
                 mc_emit_u8(&ctx->code, 0xC2) != 0) return -1; /* mov rdx, rax */
 
             /* 4. 从 R8 恢复 compare_val 到 RAX */
-            if (mc_emit_u8(&ctx->code, 0x4C) != 0 || 
-                mc_emit_u8(&ctx->code, 0x89) != 0 || 
+            if (mc_emit_u8(&ctx->code, 0x4C) != 0 ||
+                mc_emit_u8(&ctx->code, 0x89) != 0 ||
                 mc_emit_u8(&ctx->code, 0xC0) != 0) return -1; /* mov rax, r8 */
         } else {
             /* 2-Operand 模式: lockcmpxchg(target_addr, swap_val) */
             /* 此时 RAX 中已存有上个语句 (var rax = compare/val) 绑定的旧值，必须完整保护！ */
 
             /* 1. 将现有的 RAX (compare_val) 压入 R8 暂存，防止被后续表达式计算污染 */
-            if (mc_emit_u8(&ctx->code, 0x49) != 0 || 
-                mc_emit_u8(&ctx->code, 0x89) != 0 || 
+            if (mc_emit_u8(&ctx->code, 0x49) != 0 ||
+                mc_emit_u8(&ctx->code, 0x89) != 0 ||
                 mc_emit_u8(&ctx->code, 0xC0) != 0) return -1; /* mov r8, rax */
 
             /* 2. 计算 swap_val (operands[1]) 到 RAX -> 存入专用的源寄存器 RBX */
             if (mc_emit_expr(ctx, operands[1]) != 0) return -1;
-            if (mc_emit_u8(&ctx->code, 0x48) != 0 || 
-                mc_emit_u8(&ctx->code, 0x89) != 0 || 
+            if (mc_emit_u8(&ctx->code, 0x48) != 0 ||
+                mc_emit_u8(&ctx->code, 0x89) != 0 ||
                 mc_emit_u8(&ctx->code, 0xC3) != 0) return -1; /* mov rbx, rax */
 
             /* 3. 计算 target_addr (operands[0]) 到 RAX -> 存入 RDX */
             if (mc_emit_expr(ctx, operands[0]) != 0) return -1;
-            if (mc_emit_u8(&ctx->code, 0x48) != 0 || 
-                mc_emit_u8(&ctx->code, 0x89) != 0 || 
+            if (mc_emit_u8(&ctx->code, 0x48) != 0 ||
+                mc_emit_u8(&ctx->code, 0x89) != 0 ||
                 mc_emit_u8(&ctx->code, 0xC2) != 0) return -1; /* mov rdx, rax */
 
             /* 4. 从 R8 无损还原真正的 compare_val 到 RAX */
-            if (mc_emit_u8(&ctx->code, 0x4C) != 0 || 
-                mc_emit_u8(&ctx->code, 0x89) != 0 || 
+            if (mc_emit_u8(&ctx->code, 0x4C) != 0 ||
+                mc_emit_u8(&ctx->code, 0x89) != 0 ||
                 mc_emit_u8(&ctx->code, 0xC0) != 0) return -1; /* mov rax, r8 */
         }
 
@@ -7423,20 +7423,20 @@ static int mc_emit_expr(McCtx *ctx, ASTNode *expr) {
         case AST_TYPECAST: {
             if (mc_emit_expr(ctx, expr->data.typecast.expr) != 0) return -1;
             if (!mc_is_aarch64(ctx) &&
-                expr->data.typecast.target_type && 
+                expr->data.typecast.target_type &&
                 expr->data.typecast.target_type->type == AST_TYPE &&
                 expr->data.typecast.target_type->data.type.name) {
                 const char *tgt = expr->data.typecast.target_type->data.type.name;
                 if (strcmp(tgt, "UInt8") == 0 || strcmp(tgt, "Int8") == 0) {
-                    if (mc_emit_u8(&ctx->code, 0x0F) != 0 || 
-                        mc_emit_u8(&ctx->code, 0xB6) != 0 || 
+                    if (mc_emit_u8(&ctx->code, 0x0F) != 0 ||
+                        mc_emit_u8(&ctx->code, 0xB6) != 0 ||
                         mc_emit_u8(&ctx->code, 0xC0) != 0) return -1; /* movzx eax, al */
                 } else if (strcmp(tgt, "UInt16") == 0 || strcmp(tgt, "Int16") == 0) {
-                    if (mc_emit_u8(&ctx->code, 0x0F) != 0 || 
-                        mc_emit_u8(&ctx->code, 0xB7) != 0 || 
+                    if (mc_emit_u8(&ctx->code, 0x0F) != 0 ||
+                        mc_emit_u8(&ctx->code, 0xB7) != 0 ||
                         mc_emit_u8(&ctx->code, 0xC0) != 0) return -1; /* movzx eax, ax */
                 } else if (strcmp(tgt, "UInt32") == 0 || strcmp(tgt, "Int32") == 0) {
-                    if (mc_emit_u8(&ctx->code, 0x89) != 0 || 
+                    if (mc_emit_u8(&ctx->code, 0x89) != 0 ||
                         mc_emit_u8(&ctx->code, 0xC0) != 0) return -1; /* mov eax, eax (清空 rax 高 32 位) */
                 }
             }
@@ -7908,7 +7908,10 @@ static int mc_emit_expr(McCtx *ctx, ASTNode *expr) {
                     if (mc_emit_u32(&ctx->code, (uint32_t)ctx->pending_cs_selector) != 0) return -1;
                     if (mc_emit_u8(&ctx->code, 0x51) != 0) return -1; /* push rcx (selector) */
                     if (mc_emit_u8(&ctx->code, 0x50) != 0) return -1; /* push rax (target RIP) */
-                    if (mc_emit_u8(&ctx->code, 0xCB) != 0) return -1; /* retf */
+                    if (ctx->machine_bits == 64) {
+                        if (mc_emit_u8(&ctx->code, 0x48) != 0) return -1; /* REX.W prefix for 64-bit RETFQ */
+                    }
+                    if (mc_emit_u8(&ctx->code, 0xCB) != 0) return -1; /* retf / retfq */
                     ctx->pending_cs_valid = 0;
                 } else {
                     if (mc_emit_u8(&ctx->code, 0xFF) != 0) return -1; /* jmp rax */
@@ -7954,7 +7957,7 @@ static int mc_emit_expr(McCtx *ctx, ASTNode *expr) {
             }
             
             /* 输出操作码字节 */
-            if (expr->data.hw_isa_call.opcode_length > 0 && 
+            if (expr->data.hw_isa_call.opcode_length > 0 &&
                 expr->data.hw_isa_call.opcode_length <= 16) {
                 
                 for (int i = 0; i < expr->data.hw_isa_call.opcode_length; i++) {
@@ -8038,7 +8041,7 @@ static int mc_emit_expr(McCtx *ctx, ASTNode *expr) {
                     }
 
                     const char *cr_pos = strstr(member_path, "CR");
-                    if (cr_pos && (cr_pos[2] == '0' || cr_pos[2] == '2' || cr_pos[2] == '3' || 
+                    if (cr_pos && (cr_pos[2] == '0' || cr_pos[2] == '2' || cr_pos[2] == '3' ||
                                    cr_pos[2] == '4' || cr_pos[2] == '8')) {
                         char cr_name[10];
                         snprintf(cr_name, sizeof(cr_name), "CR%c", cr_pos[2]);  /* CR0, CR2 etc */
@@ -8254,11 +8257,28 @@ static int mc_emit_stmt(McCtx *ctx, ASTNode *stmt) {
 
             if (inferred_type && strncmp(inferred_type, "reg<", 4) == 0) {
                 const char *lt = inferred_type + 4;
+                const char *gt = strchr(lt, '>');
                 const char *comma = strchr(lt, ',');
-                size_t len = comma ? (size_t)(comma - lt) : 0;
+                const char *end = (comma && comma < gt) ? comma : gt;
+                size_t len = (end && end > lt) ? (size_t)(end - lt) : 0;
                 if (len > 0 && len < sizeof(reg_name)) {
                     memcpy(reg_name, lt, len);
                     reg_name[len] = '\0';
+                    if (reg_name[0] == '"' && len >= 2 && reg_name[len - 1] == '"') {
+                        memmove(reg_name, reg_name + 1, len - 2);
+                        reg_name[len - 2] = '\0';
+                    }
+                    if (strcmp(reg_name, "cs") == 0) {
+                        if (stmt->data.var_decl.init &&
+                            stmt->data.var_decl.init->type == AST_LITERAL &&
+                            !stmt->data.var_decl.init->data.literal.is_float) {
+                            ctx->pending_cs_selector = (uint16_t)(stmt->data.var_decl.init->data.literal.value.int_value & 0xFFFFu);
+                            ctx->pending_cs_valid = 1;
+                        } else {
+                            ctx->pending_cs_valid = 0;
+                        }
+                        return 0;
+                    }
                     reg_id = mc_reg_id_from_name(reg_name);
                     if (reg_id >= 0) {
                         is_reg_alias = 1;
@@ -8414,7 +8434,7 @@ static int mc_emit_stmt(McCtx *ctx, ASTNode *stmt) {
             }
 
             /* 检查硬件块中的硬件路径写操作（控制寄存器、标志位等） */
-            if (ctx->in_hardware_block && stmt->data.assignment.left && 
+            if (ctx->in_hardware_block && stmt->data.assignment.left &&
                 stmt->data.assignment.left->type == AST_ACCESS) {
                 
                 const char *member_path = stmt->data.assignment.left->data.access.member;
@@ -8453,7 +8473,7 @@ static int mc_emit_stmt(McCtx *ctx, ASTNode *stmt) {
 
                     /* 提取寄存器名 - 查找任何CR后跟数字的模式 */
                     const char *cr_pos = strstr(member_path, "CR");
-                    if (cr_pos && (cr_pos[2] == '0' || cr_pos[2] == '2' || cr_pos[2] == '3' || 
+                    if (cr_pos && (cr_pos[2] == '0' || cr_pos[2] == '2' || cr_pos[2] == '3' ||
                                    cr_pos[2] == '4' || cr_pos[2] == '8')) {
                         char cr_name[10];
                         snprintf(cr_name, sizeof(cr_name), "CR%c", cr_pos[2]);  /* CR0, CR2 etc */
@@ -8644,24 +8664,24 @@ static int mc_emit_stmt(McCtx *ctx, ASTNode *stmt) {
                         }
                     }
 
-	                    sym = mc_find_symbol(ctx->local_symbols, ctx->local_symbol_count, left_name);
-	                    if (sym) {
-	                        if (sym->kind == MC_SYM_STACK) return mc_emit_store_acc_to_stack(ctx, sym->stack_offset);
-	                        if (sym->kind == MC_SYM_REG_ALIAS) return mc_emit_mov_reg_id_from_acc(ctx, sym->reg_id);
-	                        if (sym->kind == MC_SYM_VEC_ALIAS) return 0;
-	                    }
+                        sym = mc_find_symbol(ctx->local_symbols, ctx->local_symbol_count, left_name);
+                        if (sym) {
+                            if (sym->kind == MC_SYM_STACK) return mc_emit_store_acc_to_stack(ctx, sym->stack_offset);
+                            if (sym->kind == MC_SYM_REG_ALIAS) return mc_emit_mov_reg_id_from_acc(ctx, sym->reg_id);
+                            if (sym->kind == MC_SYM_VEC_ALIAS) return 0;
+                        }
 
-	                    sym = mc_find_symbol(ctx->global_symbols, ctx->global_symbol_count, left_name);
-	                    if (sym && sym->kind == MC_SYM_GLOBAL) {
-	                        uint32_t width = mc_type_size_from_name(ctx, sym->type_name);
-	                        if (width == 0 || width > 8) width = 8;
-	                        if (mc_emit_u8(&ctx->code, 0x50) != 0) return -1; /* save RHS */
-	                        if (mc_emit_global_addr(ctx, sym, 0) != 0) return -1;
-	                        if (mc_emit_u8(&ctx->code, 0x59) != 0) return -1; /* RHS -> RCX */
-	                        return mc_emit_store_rcx_to_rax_disp(ctx, 0, width);
-	                    }
+                        sym = mc_find_symbol(ctx->global_symbols, ctx->global_symbol_count, left_name);
+                        if (sym && sym->kind == MC_SYM_GLOBAL) {
+                            uint32_t width = mc_type_size_from_name(ctx, sym->type_name);
+                            if (width == 0 || width > 8) width = 8;
+                            if (mc_emit_u8(&ctx->code, 0x50) != 0) return -1; /* save RHS */
+                            if (mc_emit_global_addr(ctx, sym, 0) != 0) return -1;
+                            if (mc_emit_u8(&ctx->code, 0x59) != 0) return -1; /* RHS -> RCX */
+                            return mc_emit_store_rcx_to_rax_disp(ctx, 0, width);
+                        }
 
-	                    reg_id = mc_reg_id_from_name(left_name);
+                        reg_id = mc_reg_id_from_name(left_name);
                     if (reg_id >= 0) return mc_emit_mov_reg_id_from_acc(ctx, reg_id);
 
                     if (mc_parse_reg_pseudo(left_name, reg_name, sizeof(reg_name)) == 0) {
@@ -8862,14 +8882,14 @@ static int mc_emit_stmt(McCtx *ctx, ASTNode *stmt) {
         
         case AST_HW_ISA_CALL: {
             /** hardware\isa\*() ISA 直通调用 - 工业级实现
-             * 
+             *
              * 前端已经预计算了完整的操作码字节，包括：
              * - REX 前缀（如果需要）
              * - 操作码字节
              * - ModRM/SIB 字节
              * - 立即数
              * - 位移
-             * 
+             *
              * 代码生成器的责任仅仅是将这些字节按原样输出。
              * 不做任何假设，不做任何简化。
              */
@@ -8895,6 +8915,9 @@ static int mc_emit_stmt(McCtx *ctx, ASTNode *stmt) {
                     if (mc_emit_u32(&ctx->code, (uint32_t)ctx->pending_cs_selector) != 0) return -1;
                     if (mc_emit_u8(&ctx->code, 0x51) != 0) return -1;
                     if (mc_emit_u8(&ctx->code, 0x50) != 0) return -1;
+                    if (ctx->machine_bits == 64) {
+                        if (mc_emit_u8(&ctx->code, 0x48) != 0) return -1; /* REX.W prefix for 64-bit RETFQ */
+                    }
                     if (mc_emit_u8(&ctx->code, 0xCB) != 0) return -1;
                     ctx->pending_cs_valid = 0;
                 } else {
@@ -8941,7 +8964,7 @@ static int mc_emit_stmt(McCtx *ctx, ASTNode *stmt) {
                 }
             }
             
-            if (stmt->data.hw_isa_call.opcode_length > 0 && 
+            if (stmt->data.hw_isa_call.opcode_length > 0 &&
                 stmt->data.hw_isa_call.opcode_length <= 16) {
                 
                 /* 直接输出前端预计算的所有操作码字节 */
@@ -9419,7 +9442,7 @@ static int mc_emit_function(McCtx *ctx, ASTNode *decl) {
         if (strcmp(gate_type, "naked") == 0) {
             /* @gate(type: \naked) - 完全无序言/后续 */
             needs_prologue_epilogue = 0;
-        } 
+        }
         else if (strcmp(gate_type, "rom") == 0) {
             /* @gate(type: \rom) - ROM固件入口，无序言/后续 */
             needs_prologue_epilogue = 0;
@@ -9430,20 +9453,20 @@ static int mc_emit_function(McCtx *ctx, ASTNode *decl) {
              * SYSCALL 指令由用户代码在硬件块中调用
              */
             needs_prologue_epilogue = 0;
-        } 
+        }
         else if (strcmp(gate_type, "interrupt") == 0) {
             /* @gate(type: \interrupt) - 硬件中断处理
              * x86-64 中断门由硬件自动PUSHALL，所以这里不需要额外操作
              * 但需要特殊的后续：POPALL + IRETQ
              */
             needs_prologue_epilogue = 0;  /* 硬件自动处理 */
-        } 
+        }
         else if (strcmp(gate_type, "exception") == 0) {
             /* @gate(type: \exception) - 异常处理
              * 类似中断，硬件自动保存上下文
              */
             needs_prologue_epilogue = 0;
-        } 
+        }
         else if (strcmp(gate_type, "efi") == 0) {
             /* @gate(type: \efi) - EFI 应用入口
              * 遵循 x86-64 System V ABI
@@ -10095,10 +10118,10 @@ int codegen_generate(CodeGenerator *gen, ASTNode *ast) {
         }
     }
 
-	    for (i = 0; i < ast->data.program.decl_count; i++) {
-	        ASTNode *decl = ast->data.program.declarations[i];
-	        uint64_t const_value = 0;
-	        ASTNode *const_init = NULL;
+        for (i = 0; i < ast->data.program.decl_count; i++) {
+            ASTNode *decl = ast->data.program.declarations[i];
+            uint64_t const_value = 0;
+            ASTNode *const_init = NULL;
         // 核心修复：必须且仅当该声明被显式标记为常量（let / is_const == true）时，才允许注册为编译期常量
         if (!decl || decl->type != AST_VAR_DECL || !decl->data.var_decl.name || !decl->data.var_decl.is_const) continue;
         const_init = decl->data.var_decl.init ? decl->data.var_decl.init : decl->data.var_decl.init_value;
@@ -10112,8 +10135,8 @@ int codegen_generate(CodeGenerator *gen, ASTNode *ast) {
                     return 1;
                 }
             }
-	        }
-	    }
+            }
+        }
 
     for (i = 0; i < ast->data.program.decl_count; i++) {
         ASTNode *decl = ast->data.program.declarations[i];

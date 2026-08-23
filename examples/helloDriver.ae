@@ -49,7 +49,7 @@ func DriverUnload(driver/object: ptr<DRIVER/OBJECT>): Void {
     // 使用内置映射的 print，后端会自动转换为调用 ntoskrnl/DbgPrint
     print("Aethel Kernel: [HelloDriver] DriverUnload invoked. Cleaning up resources...")
     
-    sys { ntoskrnl/DbgPrint("Aethel Kernel: [HelloDriver] Driver state successfully teared down.\n") }
+    sys { ntoskrnl/DbgPrint("Aethel Kernel: [HelloDriver] Driver state successfully teared down.&^n") }
 }
 
 // 4. 驱动入口点（Driver Entry Point）
@@ -60,7 +60,7 @@ func DriverEntry(driver/object: ptr<DRIVER/OBJECT>, registry/path: ptr<Void>): U
     // 打印加载成功日志
     print("Aethel Kernel: [HelloDriver] DriverEntry invoked successfully!")
     
-    sys { ntoskrnl/DbgPrint("Aethel Kernel: [HelloDriver] Hello from Aethelium Windows Driver!\n") }
+    sys { ntoskrnl/DbgPrint("Aethel Kernel: [HelloDriver] Hello from Aethelium Windows Driver!&^n") }
 
     // 绑定卸载回调函数，允许动态卸载
     // 在 x64 架构下直接向 0x68 偏移处写入函数指针

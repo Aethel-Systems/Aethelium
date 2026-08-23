@@ -764,6 +764,36 @@ int hw_generate_isa_opcode(const char *operation, uint8_t *opcode_bytes) {
         opcode_bytes[1] = 0x31;
         return 2;
     }
+    
+    /* farjmp32: 64-bit Long Mode → 32-bit Compatibility Mode far jump
+     * Uses call/pop trick to get RIP, then push CS + target + retf.
+     * Generated sequence:
+     *   E8 00 00 00 00    call $+5          ; push next RIP
+     *   58                pop rax           ; RAX = RIP of this instr
+     *   48 83 C0 0A       add rax, 10       ; RAX += 10 → target after retf
+     *   6A 08             push 8            ; 32-bit CS selector
+     *   50                push rax          ; target RIP
+     *   48 CB             retf              ; far return → 32-bit mode
+     */
+    if (strcmp(operation, "farjmp32") == 0) {
+        int pos = 0;
+        opcode_bytes[pos++] = 0xE8;  /* call rel32 */
+        opcode_bytes[pos++] = 0x00;
+        opcode_bytes[pos++] = 0x00;
+        opcode_bytes[pos++] = 0x00;
+        opcode_bytes[pos++] = 0x00;  /* displacement = 0 → call next instruction */
+        opcode_bytes[pos++] = 0x58;  /* pop rax */
+        opcode_bytes[pos++] = 0x48;  /* REX.W */
+        opcode_bytes[pos++] = 0x83;  /* add r64, imm8 */
+        opcode_bytes[pos++] = 0xC0;  /* ModRM: rax */
+        opcode_bytes[pos++] = 0x0A;  /* imm8 = 10 */
+        opcode_bytes[pos++] = 0x6A;  /* push imm8 */
+        opcode_bytes[pos++] = 0x08;  /* 32-bit code segment selector */
+        opcode_bytes[pos++] = 0x50;  /* push rax */
+        opcode_bytes[pos++] = 0x48;  /* REX.W */
+        opcode_bytes[pos++] = 0xCB;  /* retf */
+        return pos;
+    }
     if (strcmp(operation, "rdpmc") == 0) {
         opcode_bytes[0] = 0x0F;
         opcode_bytes[1] = 0x33;
