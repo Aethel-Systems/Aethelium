@@ -1753,6 +1753,12 @@ typedef struct {
     size_t truth_off;
 } McTruthFixup;
 
+/* 函数地址前向引用修正（&func / func 作为立即地址） */
+typedef struct {
+    char *target_name;
+    size_t disp_off;
+} McFuncAddrFixup;
+
 typedef struct {
     AETBGenerator *aetb;
     McBuf code;                     /* 存放 ActFlow 机器码 */
@@ -1763,6 +1769,9 @@ typedef struct {
     McFuncSymbol *funcs;
     size_t func_count;
     size_t func_cap;
+    McFuncAddrFixup *func_addr_fixups;   /* 函数地址前向引用修正表 */
+    size_t func_addr_fixup_count;
+    size_t func_addr_fixup_cap;
     McCallFixup *calls;
     size_t call_count;
     size_t call_cap;
@@ -2950,6 +2959,8 @@ static int mc_symbol_type_is_ptr_like(const McSymbol *sym) {
     const char *type_name;
     if (!sym || !sym->type_name) return 0;
     type_name = mc_trim_type_prefixes(sym->type_name);
+    /* 兼容 cast<ptr<T>> / ptr<T>(x) 形式残留的类型名 */
+    if (strncmp(type_name, "cast<", 5) == 0) type_name += 5;
     return (strncmp(type_name, "ptr<", 4) == 0 ||
             strncmp(type_name, "view<", 5) == 0 ||
             strncmp(type_name, "[*]", 3) == 0 ||
@@ -3313,9 +3324,23 @@ static int mc_build_access_path(ASTNode *node, char *buf, size_t buf_sz) {
     return 0;
 }
 
+/* 前向引用哨兵：函数已声明但尚未发射，其代码偏移未知 */
+#define MC_FUNC_OFFSET_PENDING ((uint64_t)0xFFFFFFFFFFFFFFFFULL)
+
+static int mc_ctx_find_func(const McCtx *ctx, const char *name, uint64_t *off_out);
+
 static int mc_ctx_add_func(McCtx *ctx, const char *name, uint64_t off, uint64_t size) {
     McFuncSymbol *grown;
+    size_t i;
     if (!ctx || !name) return -1;
+    /* 去重：同一函数名只保留一条记录（支持发射前预注册 + 发射时回填偏移） */
+    for (i = 0; i < ctx->func_count; i++) {
+        if (strcmp(ctx->funcs[i].name, name) == 0) {
+            ctx->funcs[i].offset = off;
+            ctx->funcs[i].size = size;
+            return 0;
+        }
+    }
     if (ctx->func_count >= ctx->func_cap) {
         ctx->func_cap = (ctx->func_cap == 0) ? 32 : ctx->func_cap * 2;
         grown = (McFuncSymbol *)realloc(ctx->funcs, ctx->func_cap * sizeof(McFuncSymbol));
@@ -3327,6 +3352,70 @@ static int mc_ctx_add_func(McCtx *ctx, const char *name, uint64_t off, uint64_t 
     ctx->funcs[ctx->func_count].offset = off;
     ctx->funcs[ctx->func_count].size = size;
     ctx->func_count++;
+    return 0;
+}
+
+/*
+ * 记录一次“函数地址前向引用”修正：&func / func 作为值时，
+ * 若目标函数尚未发射（声明在其后），先发射 lea reg,[rip+0]，
+ * 待全部函数发射完成后再回填正确的 32 位 RIP 相对位移。
+ */
+static int mc_ctx_add_func_addr_fixup(McCtx *ctx, const char *target, size_t disp_off) {
+    McFuncAddrFixup *grown;
+    if (!ctx || !target) return -1;
+    if (ctx->func_addr_fixup_count >= ctx->func_addr_fixup_cap) {
+        ctx->func_addr_fixup_cap = (ctx->func_addr_fixup_cap == 0) ? 32 : ctx->func_addr_fixup_cap * 2;
+        grown = (McFuncAddrFixup *)realloc(ctx->func_addr_fixups,
+                                           ctx->func_addr_fixup_cap * sizeof(McFuncAddrFixup));
+        if (!grown) return -1;
+        ctx->func_addr_fixups = grown;
+    }
+    ctx->func_addr_fixups[ctx->func_addr_fixup_count].target_name = strdup(target);
+    if (!ctx->func_addr_fixups[ctx->func_addr_fixup_count].target_name) return -1;
+    ctx->func_addr_fixups[ctx->func_addr_fixup_count].disp_off = disp_off;
+    ctx->func_addr_fixup_count++;
+    return 0;
+}
+
+/* 发射 lea reg,[rip+disp32]；目标函数已发射时直接写入位移，
+ * 未发射（前向引用）时写入 0 并登记修正记录。 */
+static int mc_emit_func_addr_lea(McCtx *ctx, const char *name, int dst_reg_low3) {
+    uint64_t func_off = 0;
+    size_t disp_off;
+    uint8_t modrm;
+    if (!ctx || !name) return -1;
+    if (mc_ctx_find_func(ctx, name, &func_off) != 0) return -1;
+    modrm = (uint8_t)(0x05 | ((dst_reg_low3 & 0x7) << 3));
+    if (mc_emit_u8(&ctx->code, 0x48) != 0 ||
+        mc_emit_u8(&ctx->code, 0x8D) != 0 ||
+        mc_emit_u8(&ctx->code, modrm) != 0) return -1;
+    disp_off = ctx->code.size;
+    if (func_off == MC_FUNC_OFFSET_PENDING) {
+        if (mc_ctx_add_func_addr_fixup(ctx, name, disp_off) != 0) return -1;
+        return mc_emit_u32(&ctx->code, 0);
+    }
+    {
+        int64_t disp = (int64_t)func_off - (int64_t)(disp_off + 4);
+        if (disp < INT32_MIN || disp > INT32_MAX) return -1;
+        return mc_emit_u32(&ctx->code, (uint32_t)(int32_t)disp);
+    }
+}
+
+/* 全部函数发射完成后回填前向引用位移 */
+static int mc_resolve_func_addr_fixups(McCtx *ctx) {
+    size_t i;
+    if (!ctx) return -1;
+    for (i = 0; i < ctx->func_addr_fixup_count; i++) {
+        uint64_t func_off = 0;
+        int64_t disp;
+        if (mc_ctx_find_func(ctx, ctx->func_addr_fixups[i].target_name, &func_off) != 0 ||
+            func_off == MC_FUNC_OFFSET_PENDING) {
+            return -1;
+        }
+        disp = (int64_t)func_off - (int64_t)(ctx->func_addr_fixups[i].disp_off + 4);
+        if (disp < INT32_MIN || disp > INT32_MAX) return -1;
+        mc_patch_u32(&ctx->code, ctx->func_addr_fixups[i].disp_off, (uint32_t)(int32_t)disp);
+    }
     return 0;
 }
 
@@ -3935,6 +4024,7 @@ static int mc_plan_locals_in_stmt(McCtx *ctx, ASTNode *stmt) {
         case AST_VAR_DECL: {
             const char *name = stmt->data.var_decl.name;
             McSymbol sym;
+            char cast_type_buf[128];
             if (!name) return 0;
             if (mc_is_reg_alias_type(stmt->data.var_decl.type, stmt->data.var_decl.init)) return 0;
             if (mc_find_symbol(ctx->local_symbols, ctx->local_symbol_count, name)) return 0;
@@ -3957,7 +4047,29 @@ static int mc_plan_locals_in_stmt(McCtx *ctx, ASTNode *stmt) {
                 } else if (stmt->data.var_decl.init->type == AST_CALL &&
                            stmt->data.var_decl.init->data.call.func &&
                            stmt->data.var_decl.init->data.call.func->type == AST_IDENT) {
-                    sym.type_name = stmt->data.var_decl.init->data.call.func->data.ident.name;
+                    const char *callee = stmt->data.var_decl.init->data.call.func->data.ident.name;
+                    /* cast<ptr<T>>(x) / ptr<T>(x) 形式的局部量必须记录真实目标类型
+                     * （ptr<T>），而不是把转换函数名当成类型名。
+                     * 否则该局部量不会被识别为指针，p[i] 会被编译成对“存放指针的
+                     * 栈槽本身”取地址，而不是对指针所指内存寻址。 */
+                    if (callee && (strncmp(callee, "cast<", 5) == 0 || strncmp(callee, "ptr<", 4) == 0)) {
+                        const char *lt = strchr(callee, '<');
+                        const char *gt = lt ? strrchr(callee, '>') : NULL;
+                        if (lt && gt && gt > lt + 1) {
+                            size_t inner_len = (size_t)(gt - lt - 1);
+                            if (inner_len < sizeof(cast_type_buf)) {
+                                memcpy(cast_type_buf, lt + 1, inner_len);
+                                cast_type_buf[inner_len] = '\0';
+                                sym.type_name = cast_type_buf;
+                            } else {
+                                sym.type_name = (char *)callee;
+                            }
+                        } else {
+                            sym.type_name = (char *)callee;
+                        }
+                    } else {
+                        sym.type_name = (char *)callee;
+                    }
                 } else if (stmt->data.var_decl.init->type == AST_REFERENCE &&
                            stmt->data.var_decl.init->data.reference.operand &&
                            stmt->data.var_decl.init->data.reference.operand->type == AST_IDENT) {
@@ -6354,7 +6466,41 @@ static int mc_emit_hw_isa_param_call(McCtx *ctx,
         if (mc_emit_u8(&ctx->code, 0x01) != 0) return -1;
         return mc_emit_u8(&ctx->code, 0x38);
     }
-    
+
+    /* =================================================================
+     * XSAVE64/XRSTOR64/FXSAVE64/FXRSTOR64 [rax]: REX.W 0F AE /4 /5 /0 /1
+     * 工业级 FPU/AVX 扩展状态物理落盘与还原：
+     *   xsave64  = 48 0F AE 20  (ModRM: mod=00, reg=/4, rm=000 [rax])
+     *   xrstor64 = 48 0F AE 28  (ModRM: mod=00, reg=/5, rm=000 [rax])
+     *   fxsave64 = 48 0F AE 00  (ModRM: mod=00, reg=/0, rm=000 [rax])
+     *   fxrstor64= 48 0F AE 08  (ModRM: mod=00, reg=/1, rm=000 [rax])
+     * 调用约定：目标线性地址先由 mc_emit_expr 计算装载至 RAX，
+     * EDX:EAX 由调用方预先装载请求功能掩码（xsave 系列）
+     * ================================================================= */
+    if (strcmp(op, "xsave64") == 0 || strcmp(op, "xsave") == 0 ||
+        strcmp(op, "xrstor64") == 0 || strcmp(op, "xrstor") == 0 ||
+        strcmp(op, "fxsave64") == 0 || strcmp(op, "fxsave") == 0 ||
+        strcmp(op, "fxrstor64") == 0 || strcmp(op, "fxrstor") == 0) {
+        if (operand_count != 1 || !operands || !operands[0]) return -1;
+        /* 1. 计算目标内存线性地址表达式并加载到 RAX */
+        if (mc_emit_expr(ctx, operands[0]) != 0) return -1;
+        /* 2. 发射 REX.W 前缀与 0F AE 操作码 */
+        if (mc_emit_u8(&ctx->code, 0x48) != 0) return -1;
+        if (mc_emit_u8(&ctx->code, 0x0F) != 0) return -1;
+        if (mc_emit_u8(&ctx->code, 0xAE) != 0) return -1;
+        /* 3. 按 /digit 选择 ModRM reg 字段 */
+        if (strcmp(op, "xsave64") == 0 || strcmp(op, "xsave") == 0) {
+            return mc_emit_u8(&ctx->code, 0x20);
+        }
+        if (strcmp(op, "xrstor64") == 0 || strcmp(op, "xrstor") == 0) {
+            return mc_emit_u8(&ctx->code, 0x28);
+        }
+        if (strcmp(op, "fxsave64") == 0 || strcmp(op, "fxsave") == 0) {
+            return mc_emit_u8(&ctx->code, 0x00);
+        }
+        return mc_emit_u8(&ctx->code, 0x08); /* fxrstor64 / fxrstor */
+    }
+
     /* =================================================================
     * WRPKRU: 0F 01 EF
     * 工业级域保护键写入：直接发射 wrpkru 机器码（值已提前在 EAX/ECX/EDX 中装载）
@@ -7347,12 +7493,11 @@ static int mc_emit_expr(McCtx *ctx, ASTNode *expr) {
                 return mc_emit_mov_acc_imm(ctx, 48); /* 兼容兜底 */
             }
 
-            /* x86_64 符号重定位检查：判断标识符是否是本地函数，若是则直接通过 RIP 相对 LEA 寻址 */
+            /* x86_64 符号重定位检查：判断标识符是否是本地函数，若是则直接通过 RIP 相对 LEA 寻址。
+             * 支持前向引用：目标函数尚未发射时登记修正，待全部函数发射完成后回填。 */
             uint64_t func_off = 0;
             if (mc_ctx_find_func(ctx, name, &func_off) == 0) {
-                int64_t disp = (int64_t)func_off - (int64_t)(ctx->code.size + 7);
-                if (mc_emit_u8(&ctx->code, 0x48) != 0 || mc_emit_u8(&ctx->code, 0x8D) != 0 || mc_emit_u8(&ctx->code, 0x05) != 0) return -1;
-                return mc_emit_u32(&ctx->code, (uint32_t)(int32_t)disp);
+                return mc_emit_func_addr_lea(ctx, name, 0);
             }
 
             return mc_emit_mov_acc_imm(ctx, 0);
@@ -7411,11 +7556,8 @@ static int mc_emit_expr(McCtx *ctx, ASTNode *expr) {
                     if (ctx->target_format == FORMAT_EXE) {
                         return mc_emit_win64_callback_thunk_ptr(ctx, name);
                     }
-                    int64_t disp;
-                    if (mc_emit_u8(&ctx->code, 0x48) != 0 || mc_emit_u8(&ctx->code, 0x8D) != 0 || mc_emit_u8(&ctx->code, 0x05) != 0) return -1;
-                    disp = (int64_t)func_off - (int64_t)(ctx->code.size + 4);
-                    if (disp < INT32_MIN || disp > INT32_MAX) return -1;
-                    return mc_emit_u32(&ctx->code, (uint32_t)(int32_t)disp);
+                    /* 支持前向引用：目标函数尚未发射时登记修正，稍后回填 */
+                    return mc_emit_func_addr_lea(ctx, name, 0);
                 }
             }
             return mc_emit_mov_acc_imm(ctx, 0);
@@ -7567,7 +7709,16 @@ static int mc_emit_expr(McCtx *ctx, ASTNode *expr) {
                 if (strcmp(op, "<<") == 0) {
                     if (mc_emit_u8(&ctx->code, 0xD3) != 0 || mc_emit_u8(&ctx->code, 0xE0) != 0) return -1; /* shl rax, cl */
                 } else {
-                    if (mc_emit_u8(&ctx->code, 0xD3) != 0 || mc_emit_u8(&ctx->code, 0xF8) != 0) return -1; /* sar rax, cl */
+                    /* 逻辑右移 vs 算术右移：Aethelium 的无符号类型（UInt*）
+                     * 必须使用 shr（逻辑右移，高位补 0），只有有符号类型
+                     * （Int*）才使用 sar（算术右移，高位补符号位）。
+                     * 此前无条件发射 sar，导致 bit63=1 的 UInt64 值在高位
+                     * 补 1，破坏 (x<<n)|(x>>(64-n)) 形式的循环移位可逆性
+                     * （SSPA 控制流指纹校验、ROL/ROR 哈希即因此失败）。 */
+                    const char *left_type = mc_expr_runtime_type_name(ctx, expr->data.binary_op.left);
+                    int signed_shift = (left_type && strncmp(left_type, "Int", 3) == 0);
+                    if (mc_emit_u8(&ctx->code, 0xD3) != 0) return -1;
+                    return mc_emit_u8(&ctx->code, signed_shift ? 0xF8 : 0xE8); /* sar/shr rax, cl */
                 }
                 return 0;
             }
@@ -9708,6 +9859,8 @@ static void mc_ctx_free(McCtx *ctx) {
     free(ctx->truth.data);        /* 新增：释放真理缓冲区 */
     free(ctx->truth_fixups);      /* 新增：释放修复表 */
     for (i = 0; i < ctx->func_count; i++) free(ctx->funcs[i].name);
+    for (i = 0; i < ctx->func_addr_fixup_count; i++) free(ctx->func_addr_fixups[i].target_name);
+    free(ctx->func_addr_fixups);
     for (i = 0; i < ctx->call_count; i++) free(ctx->calls[i].target_name);
     free(ctx->funcs);
     free(ctx->calls);
@@ -10305,6 +10458,25 @@ int codegen_generate(CodeGenerator *gen, ASTNode *ast) {
         }
     }
 
+    /* 发射前预注册全部函数名（偏移置为 PENDING 哨兵）。
+     * 这样函数体内的 &later_func / later_func 取地址能够识别为“已知但尚未发射”，
+     * 生成 lea reg,[rip+0] 并登记前向引用修正，而不是退化成常量 0。 */
+    for (i = 0; i < ast->data.program.decl_count; i++) {
+        ASTNode *decl = ast->data.program.declarations[i];
+        if (!decl || decl->type != AST_FUNC_DECL) continue;
+        if (decl->data.func_decl.is_extern) continue;
+        if (!decl->data.func_decl.name) continue;
+        if (!reachable_flags[i]) continue;
+        if (mc_ctx_add_func(&mc, decl->data.func_decl.name,
+                            MC_FUNC_OFFSET_PENDING, 0) != 0) {
+            strcpy(gen->error, "Failed to pre-register function symbol");
+            mc_ctx_free(&mc);
+            aetb_gen_destroy(aetb);
+            free(reachable_flags);
+            return 1;
+        }
+    }
+
     for (i = 0; i < ast->data.program.decl_count; i++) {
         ASTNode *decl = ast->data.program.declarations[i];
         if (!decl) continue;
@@ -10372,6 +10544,15 @@ int codegen_generate(CodeGenerator *gen, ASTNode *ast) {
 
     if (mc_resolve_calls(&mc) != 0) {
         strcpy(gen->error, "Failed to resolve/relocate call sites");
+        mc_ctx_free(&mc);
+        aetb_gen_destroy(aetb);
+        free(reachable_flags);
+        return 1;
+    }
+
+    /* 全部函数发射完毕：回填 &func / func 形式的前向引用位移 */
+    if (mc_resolve_func_addr_fixups(&mc) != 0) {
+        strcpy(gen->error, "Failed to resolve forward function address references");
         mc_ctx_free(&mc);
         aetb_gen_destroy(aetb);
         free(reachable_flags);

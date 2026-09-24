@@ -4794,9 +4794,37 @@ static ASTNode* parse_statement(Parser *parser) {
     return stmt;
 }
 
+/* ============================================================================
+ * 顶级声明表追加器（容量自适应）
+ *
+ * 关键修复：此前 parser_parse_program 用固定的
+ *     malloc(sizeof(ASTNode*) * 100)
+ * 作为 declarations 数组，并在十余处直接执行
+ *     declarations[decl_count++] = X;
+ * 完全没有边界检查。当某个编译单元（AECF 汇总多个 .ae 文件）的顶层声明
+ * 超过 100 条时，写入会越过 800 字节的堆块，破坏相邻堆对象（典型受害者是
+ * 函数形参指针数组 func_decl.params），使形参注册随机丢失，最终导致入口
+ * 函数拿不到 BootInfo 等致命故障；且破坏位置取决于堆布局（ASLR），表现为
+ * “同一份源码时好时坏”。此处改为按需 2 倍扩容，彻底消除越界写。
+ * ============================================================================ */
+static int parser_program_append_decl(ASTNode *program, int *capacity, ASTNode *decl) {
+    if (!program || !capacity || !decl) return -1;
+    if (program->data.program.decl_count >= *capacity) {
+        int new_capacity = (*capacity > 0) ? (*capacity * 2) : 64;
+        ASTNode **grown = (ASTNode**)realloc(program->data.program.declarations,
+                                             sizeof(ASTNode*) * (size_t)new_capacity);
+        if (!grown) return -1;
+        program->data.program.declarations = grown;
+        *capacity = new_capacity;
+    }
+    program->data.program.declarations[program->data.program.decl_count++] = decl;
+    return 0;
+}
+
 ASTNode* parser_parse_program(Parser *parser) {
     ASTNode *program = ast_create_node(AST_PROGRAM);
-    program->data.program.declarations = malloc(sizeof(ASTNode*) * 100);
+    int decl_capacity = 256;
+    program->data.program.declarations = (ASTNode**)safe_malloc(sizeof(ASTNode*) * (size_t)decl_capacity);
     program->data.program.decl_count = 0;
     int loop_count = 0;
     int max_loop_iterations = 100000;
@@ -4868,7 +4896,7 @@ ASTNode* parser_parse_program(Parser *parser) {
             import_node->data.import_stmt.is_rimport = 1;
             
             while (match(parser, TK_NEWLINE) || match(parser, TK_SEMICOLON));
-            program->data.program.declarations[program->data.program.decl_count++] = import_node;
+            parser_program_append_decl(program, &decl_capacity, import_node);
             continue;
         }
         
@@ -4885,7 +4913,7 @@ ASTNode* parser_parse_program(Parser *parser) {
             import_node->data.import_stmt.is_rimport = 0;
             
             while (match(parser, TK_NEWLINE) || match(parser, TK_SEMICOLON));
-            program->data.program.declarations[program->data.program.decl_count++] = import_node;
+            parser_program_append_decl(program, &decl_capacity, import_node);
             continue;
         }
         
@@ -4893,9 +4921,7 @@ ASTNode* parser_parse_program(Parser *parser) {
         if (check(parser, TK_METAL)) {
             ASTNode *metal_node = parse_metal_block(parser);
             if (metal_node) {
-                if (program->data.program.decl_count < 1000) {
-                    program->data.program.declarations[program->data.program.decl_count++] = metal_node;
-                }
+                parser_program_append_decl(program, &decl_capacity, metal_node);
             }
             while (match(parser, TK_NEWLINE) || match(parser, TK_SEMICOLON));
             continue;
@@ -4905,9 +4931,7 @@ ASTNode* parser_parse_program(Parser *parser) {
         if (check(parser, TK_ASM)) {
             ASTNode *asm_node = parse_asm_block(parser);
             if (asm_node) {
-                if (program->data.program.decl_count < 1000) {
-                    program->data.program.declarations[program->data.program.decl_count++] = asm_node;
-                }
+                parser_program_append_decl(program, &decl_capacity, asm_node);
             }
             while (match(parser, TK_NEWLINE) || match(parser, TK_SEMICOLON));
             continue;
@@ -4917,9 +4941,7 @@ ASTNode* parser_parse_program(Parser *parser) {
         if (check(parser, TK_BYTES)) {
             ASTNode *bytes_node = parse_bytes_block(parser);
             if (bytes_node) {
-                if (program->data.program.decl_count < 1000) {
-                    program->data.program.declarations[program->data.program.decl_count++] = bytes_node;
-                }
+                parser_program_append_decl(program, &decl_capacity, bytes_node);
             }
             while (match(parser, TK_NEWLINE) || match(parser, TK_SEMICOLON));
             continue;
@@ -4929,9 +4951,7 @@ ASTNode* parser_parse_program(Parser *parser) {
         if (check(parser, TK_MAP)) {
             ASTNode *map_node = parse_map_definition(parser);
             if (map_node) {
-                if (program->data.program.decl_count < 1000) {
-                    program->data.program.declarations[program->data.program.decl_count++] = map_node;
-                }
+                parser_program_append_decl(program, &decl_capacity, map_node);
             }
             while (match(parser, TK_NEWLINE) || match(parser, TK_SEMICOLON));
             continue;
@@ -4941,9 +4961,7 @@ ASTNode* parser_parse_program(Parser *parser) {
         if (check(parser, TK_SYNTAX)) {
             ASTNode *syntax_node = parse_syntax_definition(parser);
             if (syntax_node) {
-                if (program->data.program.decl_count < 1000) {
-                    program->data.program.declarations[program->data.program.decl_count++] = syntax_node;
-                }
+                parser_program_append_decl(program, &decl_capacity, syntax_node);
             }
             while (match(parser, TK_NEWLINE) || match(parser, TK_SEMICOLON));
             continue;
@@ -4988,7 +5006,7 @@ ASTNode* parser_parse_program(Parser *parser) {
             }
             
             while (match(parser, TK_NEWLINE) || match(parser, TK_SEMICOLON));
-            program->data.program.declarations[program->data.program.decl_count++] = const_decl;
+            parser_program_append_decl(program, &decl_capacity, const_decl);
             continue;
         }
         
@@ -5005,6 +5023,29 @@ ASTNode* parser_parse_program(Parser *parser) {
         if (check(parser, TK_EXTERN)) {
             advance(parser);
             is_extern = 1;
+        }
+
+        /*
+         * 处理 hardware func 前缀（硬件门函数声明）。
+         *
+         * 关键修复：顶层声明循环此前只识别 func 关键字，遇到 `hardware` 会落入
+         * “激进错误恢复”分支——恢复逻辑会一直跳过 token 直到看见 func 为止，
+         * 于是函数在下一轮循环被解析成普通 func，而本轮已解析的属性装饰器
+         * （@gate(type: \interrupt) / @entry 等）被整体丢弃。
+         * 后果：中断门函数拿不到 @gate 尾声 IRETQ，被编译成普通 leave/ret，
+         * 中断返回时栈指针错位 → #GP → #DF → 三重故障。
+         * 这里在函数分支之前显式吃掉 hardware 关键字，让属性与函数同轮配对。
+         */
+        if (check(parser, TK_HARDWARE) ||
+            (check(parser, TK_IDENT) && current_token(parser).lexeme &&
+             strcmp(current_token(parser).lexeme, "hardware") == 0)) {
+            int hw_prefix_pos = parser->pos;
+            advance(parser);
+            while (match(parser, TK_NEWLINE));
+            if (!check(parser, TK_FUNC)) {
+                /* 不是 hardware func（例如 hardware { ... } 块），回退交给通用分支 */
+                parser->pos = hw_prefix_pos;
+            }
         }
 
         /* 函数声明 */
@@ -5114,7 +5155,7 @@ ASTNode* parser_parse_program(Parser *parser) {
                 func->data.func_decl.body = parse_block(parser);
             }
             
-            program->data.program.declarations[program->data.program.decl_count++] = func;
+            parser_program_append_decl(program, &decl_capacity, func);
         }
         /* 结构体声明 */
         /* 修改 aec_parser.c 中结构体声明解析段 */
@@ -5303,7 +5344,7 @@ ASTNode* parser_parse_program(Parser *parser) {
                 }
             }
             
-            program->data.program.declarations[program->data.program.decl_count++] = struct_decl;
+            parser_program_append_decl(program, &decl_capacity, struct_decl);
         }
         /* 枚举声明 */
         else if (check(parser, TK_ENUM)) {
@@ -5403,16 +5444,14 @@ ASTNode* parser_parse_program(Parser *parser) {
                 }
             }
             
-            program->data.program.declarations[program->data.program.decl_count++] = enum_decl;
+            parser_program_append_decl(program, &decl_capacity, enum_decl);
         }
         /* 变量声明 */
         else if (check(parser, TK_VAR) || check(parser, TK_LET)) {
             int pos_before = parser->pos;
             ASTNode *var_decl = parse_statement(parser); // 复用语句解析
             if (var_decl) {
-                if (program->data.program.decl_count < 100) {
-                    program->data.program.declarations[program->data.program.decl_count++] = var_decl;
-                }
+                parser_program_append_decl(program, &decl_capacity, var_decl);
             }
             // 确保位置至少前进了一个token
             if (parser->pos == pos_before && !check(parser, TK_EOF)) {
