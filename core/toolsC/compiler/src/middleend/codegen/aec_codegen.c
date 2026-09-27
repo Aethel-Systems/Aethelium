@@ -6743,6 +6743,44 @@ static int mc_emit_hw_isa_param_call(McCtx *ctx,
     /* LTR AX: 0F 00 D8（ModRM mod=11, reg=011(/3), rm=000）。
      * 装载任务寄存器 TR —— T2.1 的 GDT/TSS 就位后必须执行，否则 Ring 3 中断
      * 没有合法的特权栈可切。操作数 = 段选择子（如 TSS 描述符 0x30）。 */
+    /* WRMSR(msr, value): 带操作数的形式（R-37）。
+     *
+     * 为什么必须有这一形式：`reg<"X"> = expr` 一律经 RAX 中转
+     * （`mov rax,expr; mov X,rax`），且表达式求值会借用 RCX
+     * （`value >> 32` 生成 `mov rax,0x20; pop rcx; xchg; shr rax,cl`，把 RCX 留成 0x20）。
+     * 因此调用方**无法**用 reg<> 把 RCX 与 EDX:EAX 同时装对：
+     * 最后一条赋值必然覆盖 RAX，先装的 RCX 又会被移位计数踩掉。
+     * 实测症状：先装 RCX 会写到 MSR 0x20（不报错、目标 MSR 不动），
+     * 后装 RCX 则 EAX 变成 MSR 地址并写坏 EFER。
+     *
+     * 这里由编译器直接装寄存器，顺序固定且全部用**立即数移位**（`shr rdx, 0x20`，C1 /5 ib），
+     * 不再借用 CL，于是 RCX 装好之后不会被任何人碰：
+     *     value -> RAX ; push
+     *     msr   -> RAX ; mov rcx, rax
+     *     pop rax                       (EAX = 低 32 位)
+     *     mov rdx, rax ; shr rdx, 0x20  (EDX = 高 32 位)
+     *     0F 30                         (wrmsr)
+     */
+    if (strcmp(op, "wrmsr") == 0 && operand_count == 2) {
+        if (!operands || !operands[0] || !operands[1]) return -1;
+        if (mc_emit_expr(ctx, operands[1]) != 0) return -1;      /* value -> RAX */
+        if (mc_emit_u8(&ctx->code, 0x50) != 0) return -1;        /* push rax */
+        if (mc_emit_expr(ctx, operands[0]) != 0) return -1;      /* msr -> RAX */
+        if (mc_emit_u8(&ctx->code, 0x48) != 0) return -1;
+        if (mc_emit_u8(&ctx->code, 0x89) != 0) return -1;
+        if (mc_emit_u8(&ctx->code, 0xC1) != 0) return -1;        /* mov rcx, rax */
+        if (mc_emit_u8(&ctx->code, 0x58) != 0) return -1;        /* pop rax */
+        if (mc_emit_u8(&ctx->code, 0x48) != 0) return -1;
+        if (mc_emit_u8(&ctx->code, 0x89) != 0) return -1;
+        if (mc_emit_u8(&ctx->code, 0xC2) != 0) return -1;        /* mov rdx, rax */
+        if (mc_emit_u8(&ctx->code, 0x48) != 0) return -1;
+        if (mc_emit_u8(&ctx->code, 0xC1) != 0) return -1;
+        if (mc_emit_u8(&ctx->code, 0xEA) != 0) return -1;
+        if (mc_emit_u8(&ctx->code, 0x20) != 0) return -1;        /* shr rdx, 0x20 */
+        if (mc_emit_u8(&ctx->code, 0x0F) != 0) return -1;
+        return mc_emit_u8(&ctx->code, 0x30);                     /* wrmsr */
+    }
+
     if (strcmp(op, "ltr") == 0) {
         if (operand_count != 1 || !operands || !operands[0]) return -1;
         if (mc_emit_expr(ctx, operands[0]) != 0) return -1;

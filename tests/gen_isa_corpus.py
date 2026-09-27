@@ -39,6 +39,7 @@ OPS = [
     ("clac",       "clac",     "",            "clac",                "clac"),
     ("stac",       "stac",     "",            "stac",                "stac"),
     ("ud2",        "ud2",      "",            "ud2",                 "ud2"),
+    ("wrmsr_operand", "wrmsr", "0xC0000081, 0x0018000000000008", "wrmsr", "wrmsr"),
     ("str",        "str",      "",            "str ax",              "str ax"),
     ("rdgsbase",   "rdgsbase", "",            "rdgsbase rax",        "rdgsbase rax"),
     ("wrgsbase",   "wrgsbase", "",            "wrgsbase rax",        "wrgsbase rax"),

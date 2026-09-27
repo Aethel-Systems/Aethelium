@@ -1,0 +1,10 @@
+// T2.5 ISA golden corpus -- wrmsr_operand (wrmsr, 0xC0000081, 0x0018000000000008)
+// Expected bytes are cross-checked against NASM by tests/compiler/isa_golden.py.
+// Do not hand-edit the expected encoding; change gen_isa_corpus.py instead.
+@entry
+func kernel/entry() {
+    hardware {
+        hardware\isa\wrmsr(0xC0000081, 0x0018000000000008)
+        hardware\isa\hlt()
+    }
+}
