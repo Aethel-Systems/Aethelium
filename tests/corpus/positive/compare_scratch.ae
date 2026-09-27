@@ -1,0 +1,24 @@
+// R-38 regression lock: comparisons must NOT borrow RCX as their scratch.
+//
+// SYSCALL hands the kernel its return RIP in RCX, and `reg<"rcx">` values must be
+// able to survive an expression. The pre-fix codegen emitted
+//     push rax; ...; pop rcx; cmp rcx, rax
+// for every comparison, destroying a live RCX (observed: the kernel's syscall
+// entry read back rcx=0 and iretq popped an all-zero frame -> #GP).
+//
+// `run_compiler_tests.sh` asserts the emitted bytes contain `pop r10` + `cmp r10,rax`
+// (41 5A .. 49 39 C2) instead.
+@entry
+func kernel/entry() {
+    hardware {
+        var a: UInt64 = 1
+        var b: UInt64 = 2
+        if a != b {
+            hardware\isa\hlt()
+        }
+        if a < b {
+            hardware\isa\hlt()
+        }
+        hardware\isa\hlt()
+    }
+}

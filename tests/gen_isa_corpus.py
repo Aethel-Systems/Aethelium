@@ -40,6 +40,11 @@ OPS = [
     ("stac",       "stac",     "",            "stac",                "stac"),
     ("ud2",        "ud2",      "",            "ud2",                 "ud2"),
     ("wrmsr_operand", "wrmsr", "0xC0000081, 0x0018000000000008", "wrmsr", "wrmsr"),
+    # NOTE: `jmp rax` (FF E0) is intentionally NOT a golden entry: ndisasm 3.01
+    # fails to decode a bare FF E0 in 64-bit mode (it prints `db 0xff`), so the
+    # capstone/ndisasm cross-check cannot agree on it. The `jmp` intrinsic is
+    # instead covered functionally by the T2.6 SYSCALL round-trip, which executes
+    # it as its return path.
     ("str",        "str",      "",            "str ax",              "str ax"),
     ("rdgsbase",   "rdgsbase", "",            "rdgsbase rax",        "rdgsbase rax"),
     ("wrgsbase",   "wrgsbase", "",            "wrgsbase rax",        "wrgsbase rax"),

@@ -7810,7 +7810,19 @@ static int mc_emit_expr(McCtx *ctx, ASTNode *expr) {
             if (mc_emit_expr(ctx, expr->data.binary_op.left) != 0) return -1;
             if (mc_emit_u8(&ctx->code, 0x50) != 0) return -1;
             if (mc_emit_expr(ctx, expr->data.binary_op.right) != 0) return -1;
-            if (mc_emit_u8(&ctx->code, 0x59) != 0) return -1; /* pop cx/ecx/rcx */
+            /* R-38：比较**不得**借用 RCX。SYSCALL 恰好把返回 RIP 放在 RCX 交给内核，
+             * 而这里原先统一 `pop rcx; cmp rcx, rax` —— 于是入口里第一个 `if`
+             * 就会摧毁返回地址（实测 rcx=0x0、iretq 弹全零帧 → #GP）。
+             * 比较改用 R10 作临时寄存器；其余算术/逻辑仍用 RCX（它们不承担
+             * "调用方寄存器需要跨表达式存活"的语义）。 */
+            if (strcmp(op, "==") == 0 || strcmp(op, "!=") == 0 ||
+                strcmp(op, "<") == 0 || strcmp(op, "<=") == 0 ||
+                strcmp(op, ">") == 0 || strcmp(op, ">=") == 0) {
+                if (mc_emit_u8(&ctx->code, 0x41) != 0) return -1;
+                if (mc_emit_u8(&ctx->code, 0x5A) != 0) return -1; /* pop r10 */
+            } else {
+                if (mc_emit_u8(&ctx->code, 0x59) != 0) return -1; /* pop cx/ecx/rcx */
+            }
 
             if (strcmp(op, "+") == 0) {
                 if (mc_is_x64(ctx) && mc_emit_u8(&ctx->code, 0x48) != 0) return -1;
@@ -7860,8 +7872,9 @@ static int mc_emit_expr(McCtx *ctx, ASTNode *expr) {
                        strcmp(op, "<") == 0 || strcmp(op, "<=") == 0 ||
                        strcmp(op, ">") == 0 || strcmp(op, ">=") == 0) {
                 uint8_t setcc = 0x94;
-                if (mc_is_x64(ctx) && mc_emit_u8(&ctx->code, 0x48) != 0) return -1;
-                if (mc_emit_u8(&ctx->code, 0x39) != 0 || mc_emit_u8(&ctx->code, 0xC1) != 0) return -1;
+                /* cmp r10, rax —— REX.W+B（r/m=r10），reg=rax。 */
+                if (mc_is_x64(ctx) && mc_emit_u8(&ctx->code, 0x49) != 0) return -1;
+                if (mc_emit_u8(&ctx->code, 0x39) != 0 || mc_emit_u8(&ctx->code, 0xC2) != 0) return -1;
                 if (mc_emit_u8(&ctx->code, 0x0F) != 0) return -1;
                 if (strcmp(op, "==") == 0) setcc = 0x94;
                 else if (strcmp(op, "!=") == 0) setcc = 0x95;

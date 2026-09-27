@@ -974,6 +974,18 @@ int hw_generate_isa_opcode(const char *operation, uint8_t *opcode_bytes) {
      * 注意 #UD 是 **fault** 而非 trap：硬件压入的 RIP 指向 UD2 自身，若原样
      * iretq 会无限重复。因此自测的恢复路径**不依赖指令长度**，而是把
      * frame.rip 直接改写为一个预先登记的恢复地址（见 iyabnormal.ae）。 */
+    /* JMP RAX: FF E0 —— 跳转到 RAX 指向的地址。
+     *
+     * 用途（R-39）：SYSCALL 在 Ring 0 内部的返回路径。SYSRET 永远回 Ring 3
+     * （CS = STAR.SYSRET_CS+16|3），IRETQ 又需要一个"位置恰好为 user_rsp-24"的帧，
+     * 而那正好与会通过编译器序言建立自身局部区的入口帧重叠。
+     * 因此 Ring 0 路径改为：恢复 RBP、把 RSP 还原到调用者、再 jmp 回返回地址。 */
+    if (strcmp(operation, "jmp") == 0) {
+        opcode_bytes[0] = 0xFF;
+        opcode_bytes[1] = 0xE0;
+        return 2;
+    }
+
     if (strcmp(operation, "ud2") == 0) {
         opcode_bytes[0] = 0x0F;
         opcode_bytes[1] = 0x0B;

@@ -140,6 +140,18 @@ if [ -f "$CORPUS/positive/const_array_width.ae" ] && command -v od >/dev/null 2>
   fi
 fi
 
+# R-38: comparisons must use R10, never RCX (a live RCX must survive an
+# expression -- SYSCALL delivers the kernel's return RIP in RCX).
+if [ -f "$OUT/compare_scratch.bin" ] && command -v od >/dev/null 2>&1; then
+  hex=$(od -An -tx1 -v "$OUT/compare_scratch.bin" | tr -d ' \n')
+  if printf '%s' "$hex" | grep -q "415a.*4939c2"; then
+    echo "PASS      positive/compare_scratch uses R10 (not RCX) as the compare scratch"
+  else
+    FAIL=$((FAIL + 1))
+    FAILURES+=("compare_scratch: comparison did not use pop r10 + cmp r10,rax (R-38 regression: RCX would be destroyed)")
+  fi
+fi
+
 # ── negative ────────────────────────────────────────────────────────────────
 for src in "$CORPUS"/negative/*.ae; do
   [ -e "$src" ] || continue
