@@ -1,0 +1,20 @@
+// R-30 regression: a CALL to a function that is never emitted must be rejected.
+//
+// Before the fix the compiler silently registered an extern relocation and moved
+// on. A self-contained image (kernel/rom/efi/bin/aki) has no resolver, so the
+// placeholder displacement `0` survived and `call rel32=0` jumped to the
+// instruction immediately after the call -- rc=0, no warning, arbitrary control
+// flow at run time.
+//
+// The call below is spelled with a `g/` prefix, which is exactly the typo that
+// caused the real incident (HANDOVER R-30): `g/...` names a global, so
+// `g/iy/selftest/finish` is not a function at all, yet it compiled cleanly.
+//
+// `&func` on an undefined symbol already errored before this fix; a direct call
+// must behave the same way (T2.0.3 / Q6).
+func kernel/entry() {
+    hardware {
+        g/no/such/function()
+        hardware\isa\hlt()
+    }
+}

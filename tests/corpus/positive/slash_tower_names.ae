@@ -1,0 +1,18 @@
+// Slash-Tower names (`domain/action`) must keep working after the T2.0.3 parser
+// fix: an *unspaced* `/` is part of a name, while a *spaced* `/` is division and
+// is rejected by the paradigm strike (see corpus/negative/slash_division.ae).
+func pmm/sera/random(modulus: UInt64) : UInt64 {
+    return modulus ÷ 2
+}
+
+var g/some/global: UInt64 = 7
+
+@entry
+func kernel/entry() {
+    hardware {
+        var x: UInt64 = pmm/sera/random(100)
+        var y: UInt64 = g/some/global
+        x = x ÷ 4
+        hardware\isa\hlt()
+    }
+}

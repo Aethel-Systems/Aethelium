@@ -1,0 +1,44 @@
+// R-31 regression: a const array whose element width is greater than one byte
+// must emit each initializer at its own stride, full width, little-endian.
+//
+// The pre-fix codegen wrote every element as a single byte at `base + k`
+// (`data[base + k] = (uint8_t)value`), so a [4]UInt64 table came out as the four
+// LOW BYTES of the elements packed into the first 4 bytes of a 32-byte zero
+// region. That is silent wrong data: the program compiles and then reads zeros
+// (or garbage low bytes) forever.
+//
+// The values below are chosen so the byte-wise (broken) form is unambiguous:
+//   correct: 88 77 66 55 44 33 22 11 | 11 10 0f 0e 0d 0c 0b 0a | ...
+//   broken : 88 11 00 ff 00 00 00 00 | ...
+// `run_compiler_tests.sh` asserts the correct byte run is present, and also
+// asserts the UInt8 table is intact (that half worked before the fix, so it
+// proves the assertion is actually inspecting the table).
+const W/TABLE: [4]UInt64 = [
+    0x1122334455667788,
+    0x0A0B0C0D0E0F1011,
+    0x0000000000000000,
+    0x00000000000000FF,
+]
+
+const B/TABLE: [4]UInt8 = [0x22, 0x33, 0x44, 0x55]
+
+// The index must be runtime-opaque: with a constant index the compiler folds the
+// reads away and (correctly) never emits the tables at all, which would make this
+// test silently vacuous.
+var g/index: UInt64 = 0
+
+@entry
+func kernel/entry() {
+    hardware {
+        var i: UInt64 = g/index
+        var wide: UInt64 = W/TABLE[i]
+        var narrow: UInt64 = B/TABLE[i] as UInt64
+        if wide == 0 {
+            hardware\isa\hlt()
+        }
+        if narrow == 0 {
+            hardware\isa\hlt()
+        }
+        hardware\isa\hlt()
+    }
+}

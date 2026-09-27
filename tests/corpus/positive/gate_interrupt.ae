@@ -1,0 +1,16 @@
+var g/probe/idt: UInt64 = 0
+
+@gate(type: \interrupt)
+hardware func probe/handler() {
+    hardware {
+        hardware\isa\hlt()
+    }
+}
+
+@entry
+func kernel/entry() {
+    hardware {
+        hardware\isa\lidt(g/probe/idt)
+        hardware\isa\hlt()
+    }
+}

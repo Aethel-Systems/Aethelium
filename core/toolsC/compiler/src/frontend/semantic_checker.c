@@ -340,6 +340,15 @@ static void analyze_node(const ASTNode *node, SemanticContext *ctx) {
             analyze_list(node->data.block.statements, node->data.block.stmt_count, ctx);
             break;
 
+        /* `hardware { ... }` 块此前**没有**对应 case，导致整块内容被语义检查
+         * 完全跳过：范式 strike（如 `/` 除法禁令）、下划线命名禁令、asm 关键字
+         * 禁令在所有硬件层代码里全部失效。内核代码绝大多数语句都在 hardware
+         * 块内，因此这是一个实质性的范式壁垒缺口（HANDOVER R-22）。 */
+        case AST_HW_BLOCK:
+            analyze_list(node->data.hw_block.statements,
+                         node->data.hw_block.stmt_count, ctx);
+            break;
+
         case AST_IF_STMT:
             analyze_node(node->data.if_stmt.condition, ctx);
             analyze_node(node->data.if_stmt.then_branch, ctx);
@@ -402,8 +411,14 @@ static void analyze_node(const ASTNode *node, SemanticContext *ctx) {
 
         case AST_BINARY_OP:
             if (strcmp(node->data.binary_op.op, "/") == 0) {
+                /* 所有者终版裁定：除法就是 `÷`，`/` 永远不是除法算符。
+                 * `/` 只有一种身份——Slash-Tower 名字里的普通字符
+                 * (pmm/sera/random)；它绝不分隔操作数。措辞按所有者要求从强。 */
                 set_error(ctx,
-                          "[STRIKE] Invalid arithmetic operator '/' at line %d. Use '÷' for division",
+                          "[STRIKE] '/' is NOT a division operator in Aethelium. "
+                          "Division is '÷' and nothing else. '/' is only ever part of a "
+                          "Slash-Tower name and never separates two operands. "
+                          "Offending expression at line %d",
                           node->line);
             }
             analyze_node(node->data.binary_op.left, ctx);

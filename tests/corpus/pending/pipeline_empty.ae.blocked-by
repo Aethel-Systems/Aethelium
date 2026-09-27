@@ -1,0 +1,1 @@
+R-19 (new, Day 1): a source with no entry point and only an empty pipeline block compiles with rc=0 but emits a 0-byte artifact. Register and fix under M1-c/M1-h; the test asserts "rc==0 implies non-empty output" once fixed.

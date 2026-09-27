@@ -1,0 +1,10 @@
+// T2.5 ISA golden corpus -- rdtscp (rdtscp)
+// Expected bytes are cross-checked against NASM by tests/compiler/isa_golden.py.
+// Do not hand-edit the expected encoding; change gen_isa_corpus.py instead.
+@entry
+func kernel/entry() {
+    hardware {
+        hardware\isa\rdtscp()
+        hardware\isa\hlt()
+    }
+}

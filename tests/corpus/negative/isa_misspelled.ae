@@ -1,0 +1,9 @@
+// Negative test: a misspelled hardware\isa\* operation name must make the compile
+// FAIL rather than silently emitting a nop (docs/HANDOVER.md §4.5 T2.5, §7.8).
+@entry
+func kernel/entry() {
+    hardware {
+        hardware\isa\bogusop()
+        hardware\isa\hlt()
+    }
+}

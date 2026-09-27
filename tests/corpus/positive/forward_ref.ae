@@ -1,0 +1,15 @@
+// The T2.0.3 strict undefined-symbol check must not break legitimate forward
+// references: `&helper/later` refers to a function emitted after the caller and
+// must be backpatched, not rejected.
+@entry
+func kernel/entry() {
+    hardware {
+        var h: UInt64 = &helper/later
+        h = h + 1
+        hardware\isa\hlt()
+    }
+}
+
+func helper/later() {
+    hardware { hardware\isa\hlt() }
+}

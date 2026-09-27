@@ -1,0 +1,8 @@
+@entry
+func kernel/entry() {
+    hardware {
+        var h: UInt64 = &no/such/handler
+        hardware\isa\cli()
+        hardware\isa\hlt()
+    }
+}

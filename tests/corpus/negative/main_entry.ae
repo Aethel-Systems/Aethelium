@@ -1,0 +1,4 @@
+@entry
+func main() {
+    hardware { hardware\isa\hlt() }
+}

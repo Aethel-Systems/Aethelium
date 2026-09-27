@@ -18,7 +18,8 @@
 # Migrated from AethelOS core bootstrap compiler chain
 # ============================================================================
 
-.PHONY: all build-dirs compilerCore check-platform clean distclean help status
+.PHONY: all build-dirs compilerCore check-platform clean distclean help status \
+        test test-compiler test-isa
 
 ifeq ($(OS),Windows_NT)
 export UNAME_S := Windows_NT
@@ -327,3 +328,32 @@ help:
 	@echo "make compilerCore   - Build core compiler"
 	@echo "make check-platform - Show platform/toolchain info"
 	@echo "make clean          - Remove build outputs"
+	@echo "make test           - Run the compiler test suite (corpus + ISA goldens)"
+
+# =============================================================================
+# Compiler test suite
+#
+# These tests belong to the COMPILER repository: they exercise aethelc itself
+# (language semantics, instruction encodings, diagnostics), not AethelOS.
+# AethelOS consumes a built compiler exactly like a Python project consumes an
+# installed interpreter -- it neither rebuilds nor re-tests it. Keeping the suite
+# here is what makes `make all` / `make qemu` in AethelOS pure OS operations.
+#
+# Coverage:
+#   tests/gen_isa_corpus.py  -- source of truth for corpus/isa/*.ae + isa_expected.tsv
+#   tests/isa_golden.py      -- byte-level golden; NASM is an independent reference
+#   tests/run_compiler_tests.sh -- positive/negative/pending corpus, bounded time
+# =============================================================================
+PYTHON ?= python3
+
+test: test-compiler
+
+test-compiler: $(COMPILER_CORE)
+	@chmod +x tests/run_compiler_tests.sh tests/gen_isa_corpus.py tests/isa_golden.py
+	@$(PYTHON) tests/gen_isa_corpus.py
+	@$(PYTHON) tests/isa_golden.py --root $(ROOT) --aethelc $(COMPILER_CORE)
+	@tests/run_compiler_tests.sh $(COMPILER_CORE)
+
+# ISA byte-level golden only (fast; same independent NASM reference).
+test-isa: $(COMPILER_CORE)
+	@$(PYTHON) tests/isa_golden.py --root $(ROOT) --aethelc $(COMPILER_CORE)

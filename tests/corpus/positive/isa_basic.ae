@@ -1,0 +1,7 @@
+@entry
+func kernel/entry() {
+    hardware {
+        hardware\isa\cli()
+        hardware\isa\hlt()
+    }
+}

@@ -32,6 +32,28 @@
  * 辅助函数
  * ===================================================================== */
 
+/* Source line of the most recently consumed token.
+ *
+ * ASTNode has a `line` field, but before this tracker every node was created
+ * with `line = 0` (ast_create_node), so codegen diagnostics could not name a
+ * source line -- T2.0.3 requires an undefined-symbol error to report both the
+ * symbol and its line. Tracking the last consumed token's line gives the line of
+ * the construct currently being parsed without touching the hundreds of
+ * ast_create_node call sites. The parser is used single-threaded. */
+static int g_last_token_line = 0;
+
+/* `parse_slash_identifier` already handles Slash-Tower names (adjacency-checked),
+ * and the lexer folds an adjacent `/` into one identifier token. Therefore the
+ * remaining parser-level `/`-continuation paths below are only reachable for a
+ * **whitespace-separated** `/`, which is the division operator. They are kept
+ * (commented, guarded and registered per §8.1.1) but disabled: leaving them on
+ * turned `a / b` into a bogus name/access and made division silently wrong
+ * (HANDOVER R-21). Flip to 1 to restore the legacy spaced-path behaviour. */
+#ifndef AETHEL_LEGACY_SPACED_PATH_CONTINUATION
+#define AETHEL_LEGACY_SPACED_PATH_CONTINUATION 0
+#endif
+
+
 static Token current_token(Parser *parser) {
     if (!parser || !parser->tokens) {
         Token error_token;
@@ -50,6 +72,7 @@ static Token peek_token(Parser *parser, int offset) {
 
 static void advance(Parser *parser) {
     if (current_token(parser).type != TK_EOF) {
+        g_last_token_line = current_token(parser).line;
         parser->pos++;
     }
 }
@@ -205,7 +228,9 @@ static ASTNode* ast_create_node(ASTNodeType type) {
     ASTNode *node = (ASTNode*)safe_malloc(sizeof(ASTNode));
     memset(node, 0, sizeof(ASTNode));
     node->type = type;
-    node->line = 0;
+    /* Populated by advance(): see g_last_token_line. Gives codegen diagnostics a
+     * real source line (T2.0.3) instead of always reporting 0. */
+    node->line = g_last_token_line;
     return node;
 }
 
@@ -270,13 +295,31 @@ static char *parse_slash_identifier(Parser *parser) {
     while (1) {
         Token t = current_token(parser);
         size_t tlen = strlen(t.lexeme);
+        /* Column just past this segment, used to test whether a following `/` is
+         * adjacent (part of a Slash-Tower name) or whitespace-separated (the
+         * division operator). */
+        size_t seg_end_col = (size_t)t.column + tlen;
         if (len + tlen + 2 >= sizeof(buffer)) return NULL;
         memcpy(buffer + len, t.lexeme, tlen);
         len += tlen;
         buffer[len] = '\0';
         advance(parser);
 
+        /* `/` is both the Slash-Tower name separator and the division operator.
+         *
+         * The lexer already folds an **adjacent** `/` into a single identifier
+         * token (aec_lexer.c identifier loop accepts `/` and `-`), so an
+         * unspaced name such as `pmm/sera/random` arrives here as one token and
+         * never reaches this continuation. A TK_SLASH therefore only belongs to
+         * the name when it is *adjacent* to the segment; a whitespace-separated
+         * `/` is division.
+         *
+         * The previous unconditional continuation turned `a / b` into the
+         * identifier `a/b`, and because the code generator had no `/` operator
+         * either, division was **silently compiled to zero** (found by the
+         * T2.0.3 strict undefined-symbol check; HANDOVER R-21). */
         if (!check(parser, TK_SLASH)) break;
+        if ((size_t)current_token(parser).column != seg_end_col) break;
         advance(parser);
         if (!check(parser, TK_IDENT) && !check(parser, TK_PTR) &&
             !check(parser, TK_VIEW) && !check(parser, TK_REG) &&
@@ -2098,6 +2141,7 @@ static ASTNode* parse_postfix(Parser *parser) {
             }
             node = call;
         }
+#if AETHEL_LEGACY_SPACED_PATH_CONTINUATION
         else if (match(parser, TK_SLASH)) {
             while (match(parser, TK_NEWLINE));
             char full_path[512] = "";
@@ -2144,6 +2188,7 @@ static ASTNode* parse_postfix(Parser *parser) {
             access->data.access.member = safe_strdup(full_path);
             node = access;
         }
+#endif
         else if (match(parser, TK_BACKSLASH)) {
             while (match(parser, TK_NEWLINE));
             if (!check(parser, TK_IDENT) && !check(parser, TK_PTR) && !check(parser, TK_VIEW) && !check(parser, TK_METAL) && !check(parser, TK_ASM) && !check(parser, TK_BYTES)) {
@@ -2160,6 +2205,7 @@ static ASTNode* parse_postfix(Parser *parser) {
                 member_name_buf[mlen] = '\0';
             }
             
+#if AETHEL_LEGACY_SPACED_PATH_CONTINUATION
             while (check(parser, TK_SLASH)) {
                 advance(parser);
                 if (check(parser, TK_IDENT) || check(parser, TK_PTR) || check(parser, TK_VIEW)) {
@@ -2174,6 +2220,7 @@ static ASTNode* parse_postfix(Parser *parser) {
                     break;
                 }
             }
+#endif
             
             char *full_member_name = safe_strdup(member_name_buf);
             

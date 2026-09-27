@@ -885,6 +885,136 @@ int hw_generate_isa_opcode(const char *operation, uint8_t *opcode_bytes) {
         return 5;
     }
 
+    /* =================================================================
+     * T2.5（HANDOVER §4.5，Q3 裁定 (a)）：M2 所需的特权/能力指令
+     *
+     * 这些操作名在 Day-1 审计（compiler-matrix §(d)）中**不存在**，而 M2 的
+     * GDT/TSS/IST/SYSCALL/XSAVE/PKRU 路径全部依赖它们。每个操作名都配
+     * tests/compiler/corpus/isa/<op>.ae 的逐字节黄金测试。
+     *
+     * 约定：无操作数的指令只作用于体系结构固定寄存器（与本文件已有的
+     * cpuid/rdtsc 一致），由调用方用 reg<"..."> 别名或普通变量预置。
+     * ================================================================= */
+
+    /* SWAPGS: 0F 01 F8 —— 交换 GS.base 与 IA32_KERNEL_GS_BASE。
+     * SYSCALL 入口换到 per-CPU 结构、SYSRET 出口换回用户 GS 的唯一手段。 */
+    if (strcmp(operation, "swapgs") == 0) {
+        opcode_bytes[0] = 0x0F;
+        opcode_bytes[1] = 0x01;
+        opcode_bytes[2] = 0xF8;
+        return 3;
+    }
+
+    /* MSR 访问：复用本文件早已存在但**从未接线**的 hw_generate_rdmsr/wrmsr
+     * （compiler-matrix §(d) 记为不可达）。约定与 x86 一致：
+     *   ECX = MSR 索引，EDX:EAX = 值。 */
+    if (strcmp(operation, "rdmsr") == 0) {
+        return hw_generate_rdmsr(opcode_bytes);
+    }
+    if (strcmp(operation, "wrmsr") == 0) {
+        return hw_generate_wrmsr(opcode_bytes);
+    }
+
+    /* XGETBV: 0F 01 D0 —— ECX 选择 XCR，结果在 EDX:EAX（T2.8 探测 XCR0）。 */
+    if (strcmp(operation, "xgetbv") == 0) {
+        opcode_bytes[0] = 0x0F;
+        opcode_bytes[1] = 0x01;
+        opcode_bytes[2] = 0xD0;
+        return 3;
+    }
+
+    /* XSETBV: 0F 01 D1 —— ECX 选择 XCR，值取自 EDX:EAX（T2.8 启用 AVX/PKRU）。 */
+    if (strcmp(operation, "xsetbv") == 0) {
+        opcode_bytes[0] = 0x0F;
+        opcode_bytes[1] = 0x01;
+        opcode_bytes[2] = 0xD1;
+        return 3;
+    }
+
+    /* RDPKRU: 0F 01 EE —— ECX 必须为 0，当前 PKRU 读入 EDX:EAX。
+     * 与已有的 wrpkru 配对，用于 T5.4/PDSM 的"写入后回读自证"。 */
+    if (strcmp(operation, "rdpkru") == 0) {
+        opcode_bytes[0] = 0x0F;
+        opcode_bytes[1] = 0x01;
+        opcode_bytes[2] = 0xEE;
+        return 3;
+    }
+
+    /* RDTSCP: 0F 01 F9 —— EDX:EAX = TSC，ECX = 处理器序号（带序列化语义）。 */
+    if (strcmp(operation, "rdtscp") == 0) {
+        opcode_bytes[0] = 0x0F;
+        opcode_bytes[1] = 0x01;
+        opcode_bytes[2] = 0xF9;
+        return 3;
+    }
+
+    /* CLAC: 0F 01 CA —— 清除 RFLAGS.AC（SMAP 关闭窗口的开始）。 */
+    if (strcmp(operation, "clac") == 0) {
+        opcode_bytes[0] = 0x0F;
+        opcode_bytes[1] = 0x01;
+        opcode_bytes[2] = 0xCA;
+        return 3;
+    }
+
+    /* STAC: 0F 01 CB —— 置位 RFLAGS.AC（SMAP 允许窗口）。 */
+    if (strcmp(operation, "stac") == 0) {
+        opcode_bytes[0] = 0x0F;
+        opcode_bytes[1] = 0x01;
+        opcode_bytes[2] = 0xCB;
+        return 3;
+    }
+
+    /* UD2: 0F 0B —— 保证触发 #UD(6) 的未定义指令。
+     *
+     * 存在的理由：异常自测（T2.3）必须能**确定性地**触发向量 6。软件没有
+     * 任何"故意执行非法指令"的手段，而恰好拼出一段垃圾字节是不可复现的
+     * （不同编码/不同 CPU 可能变成合法指令）。UD2 是 Intel/AMD 共同保证
+     * 永远非法的编码，因此它是唯一可移植的 #UD 触发点。
+     *
+     * 注意 #UD 是 **fault** 而非 trap：硬件压入的 RIP 指向 UD2 自身，若原样
+     * iretq 会无限重复。因此自测的恢复路径**不依赖指令长度**，而是把
+     * frame.rip 直接改写为一个预先登记的恢复地址（见 iyabnormal.ae）。 */
+    if (strcmp(operation, "ud2") == 0) {
+        opcode_bytes[0] = 0x0F;
+        opcode_bytes[1] = 0x0B;
+        return 2;
+    }
+
+    /* STR AX: 66 0F 00 C8 —— 读取任务寄存器 TR 到 AX。
+     * ModRM: mod=11, reg=001(/1), rm=000；`66` 是 16 位操作数宽度前缀
+     * （没有它 `0F 00 C8` 是 `str eax`）。NASM 交叉核对确认。
+     * T2.1 验收要求内核能自证 TR 已指向 TSS（gdb 之外的运行时证据）。 */
+    if (strcmp(operation, "str") == 0) {
+        opcode_bytes[0] = 0x66;
+        opcode_bytes[1] = 0x0F;
+        opcode_bytes[2] = 0x00;
+        opcode_bytes[3] = 0xC8;
+        return 4;
+    }
+
+    /* RDGSBASE RAX: F3 48 0F AE C8 —— GS.base 读入 RAX（per-CPU 结构访问的快路径）。
+     * 扩展位是 /1（不是 /0：/0 是 RDFSBASE，/2、/3 是 WRFSBASE/WRGSBASE）；
+     * REX.W 决定 64 位操作数。首版实现用了 /0 且漏了 REX.W，是 NASM 交叉核对
+     * 抓出来的真实编码错误。 */
+    if (strcmp(operation, "rdgsbase") == 0) {
+        opcode_bytes[0] = 0xF3;
+        opcode_bytes[1] = 0x48;
+        opcode_bytes[2] = 0x0F;
+        opcode_bytes[3] = 0xAE;
+        opcode_bytes[4] = 0xC8;
+        return 5;
+    }
+
+    /* WRGSBASE RAX: F3 48 0F AE D8 —— RAX 写入 GS.base（扩展位 /3）。 */
+    if (strcmp(operation, "wrgsbase") == 0) {
+        opcode_bytes[0] = 0xF3;
+        opcode_bytes[1] = 0x48;
+        opcode_bytes[2] = 0x0F;
+        opcode_bytes[3] = 0xAE;
+        opcode_bytes[4] = 0xD8;
+        return 5;
+    }
+
     /* 未识别的操作 */
     return -1;
 }

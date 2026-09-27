@@ -1,0 +1,11 @@
+// Aethelium has no C integer suffixes (`UL`/`ULL`/`L`). `0x0FUL` used to be lexed
+// as `0x0F` + the undefined identifier `UL`, which silently became 0 and turned
+// `x & ~0x0FUL` into `x & 0` (HANDOVER R-21 family). It must now be rejected.
+@entry
+func kernel/entry() {
+    hardware {
+        var a: UInt64 = 0x1234
+        var b: UInt64 = a & ~0x0FUL
+        hardware\isa\hlt()
+    }
+}

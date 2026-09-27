@@ -1,0 +1,9 @@
+// T2.5 negative test: the INVPCID type is encoded in the ModRM reg field, so it
+// must be a compile-time constant in 0..3. Anything else must be rejected.
+@entry
+func kernel/entry() {
+    hardware {
+        hardware\isa\invpcid(9, 0x1000)
+        hardware\isa\hlt()
+    }
+}

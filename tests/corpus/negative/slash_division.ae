@@ -1,0 +1,14 @@
+// Owner ruling (2026-01-30 follow-up): division is `÷` and nothing else. `/` is
+// never an arithmetic operator; it is only ever part of a Slash-Tower name.
+// This must be STRIKED, including inside a `hardware { }` block -- the semantic
+// checker previously had no AST_HW_BLOCK case and skipped the entire block
+// (HANDOVER R-22), which let the rule be bypassed exactly where kernel code lives.
+@entry
+func kernel/entry() {
+    hardware {
+        var a: UInt64 = 10
+        var b: UInt64 = 2
+        var c: UInt64 = a / b
+        hardware\isa\hlt()
+    }
+}

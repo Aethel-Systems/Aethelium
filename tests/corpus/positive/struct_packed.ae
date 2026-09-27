@@ -1,0 +1,16 @@
+@packed
+struct Probe/Pack {
+    a: UInt8
+    b: UInt64
+}
+
+var g/probe: Probe/Pack
+
+@entry
+func kernel/entry() {
+    hardware {
+        g/probe\a = 7
+        g/probe\b = 9
+        hardware\isa\hlt()
+    }
+}

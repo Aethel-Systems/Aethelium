@@ -1,0 +1,10 @@
+// T2.5 negative test: `movcr` must reject a control-register number that does not
+// exist (only CR0/CR2/CR3/CR4/CR8 do) instead of silently emitting a ModRM that
+// addresses an undefined register.
+@entry
+func kernel/entry() {
+    hardware {
+        hardware\isa\movcr(9)
+        hardware\isa\hlt()
+    }
+}

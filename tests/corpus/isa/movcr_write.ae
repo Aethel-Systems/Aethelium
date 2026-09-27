@@ -1,0 +1,10 @@
+// T2.5 ISA golden corpus -- movcr_write (movcr, 3, 0x1000)
+// Expected bytes are cross-checked against NASM by tests/compiler/isa_golden.py.
+// Do not hand-edit the expected encoding; change gen_isa_corpus.py instead.
+@entry
+func kernel/entry() {
+    hardware {
+        hardware\isa\movcr(3, 0x1000)
+        hardware\isa\hlt()
+    }
+}

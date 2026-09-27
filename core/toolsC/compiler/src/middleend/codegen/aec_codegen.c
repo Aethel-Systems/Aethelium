@@ -1811,8 +1811,33 @@ typedef struct {
     /* === 新增：支持 break 的最内层循环退出 label === */
     int break_label;
     uint64_t pulse_memory_size;    /* 新增：代表 PulseMemory (BSS) 段的大小 */
+    /* First hard codegen error, with source line. Set by mc_error() and folded
+     * into the CodeGenerator error message by the top-level emitter, so a
+     * compiler-generated diagnostic names the offending symbol and line instead
+     * of surfacing as a generic "Failed to emit function machine code" (T2.0.3,
+     * closes R-02: undefined value/address symbols must never become `mov rax,0`). */
+    char err[256];
 } McCtx;
 /* ---------------- 替换结束 ---------------- */
+
+/* Record the first hard codegen error together with its source line.
+ *
+ * Only the first error is kept: a single undefined symbol can be referenced from
+ * several places, and the useful diagnostic is the first occurrence, not a
+ * cascade. The message is folded into the CodeGenerator error by the top-level
+ * emitter (see mc.emitter error handling). */
+static void mc_error(McCtx *ctx, const ASTNode *node, const char *fmt, ...) {
+    va_list args;
+    size_t used;
+    if (!ctx || ctx->err[0]) return;
+    va_start(args, fmt);
+    vsnprintf(ctx->err, sizeof(ctx->err), fmt, args);
+    va_end(args);
+    used = strlen(ctx->err);
+    if (node && used + 16 < sizeof(ctx->err)) {
+        snprintf(ctx->err + used, sizeof(ctx->err) - used, " (line %d)", node->line);
+    }
+}
 
 static int mc_emit_mov_acc_arg(McCtx *ctx, int arg_idx);
 static int mc_emit_mov_acc_from_reg_id(McCtx *ctx, int reg_id);
@@ -3410,6 +3435,10 @@ static int mc_resolve_func_addr_fixups(McCtx *ctx) {
         int64_t disp;
         if (mc_ctx_find_func(ctx, ctx->func_addr_fixups[i].target_name, &func_off) != 0 ||
             func_off == MC_FUNC_OFFSET_PENDING) {
+            /* 前向引用回填失败 = 该函数从未被发射 = 未定义函数符号。
+             * 必须报错并给出符号名（T2.0.3 / Q6），不得静默留 0 位移。 */
+            mc_error(ctx, NULL, "Undefined function '%s' referenced by address",
+                     ctx->func_addr_fixups[i].target_name);
             return -1;
         }
         disp = (int64_t)func_off - (int64_t)(ctx->func_addr_fixups[i].disp_off + 4);
@@ -6666,6 +6695,78 @@ static int mc_emit_hw_isa_param_call(McCtx *ctx,
         return mc_emit_modejump64_auto(ctx, imm, (uint32_t)imm2);
     }
 
+    /* =================================================================
+     * T2.5（HANDOVER §4.5，Q3 裁定 (a)）：带操作数的特权指令
+     *
+     * 统一约定（与 invlpg/lgdt 一致）：先 mc_emit_expr 把操作数装入 RAX，
+     * 再发射固定 ModRM。调用方负责保证值已就绪。
+     * ================================================================= */
+
+    /* LTR AX: 0F 00 D8（ModRM mod=11, reg=011(/3), rm=000）。
+     * 装载任务寄存器 TR —— T2.1 的 GDT/TSS 就位后必须执行，否则 Ring 3 中断
+     * 没有合法的特权栈可切。操作数 = 段选择子（如 TSS 描述符 0x30）。 */
+    if (strcmp(op, "ltr") == 0) {
+        if (operand_count != 1 || !operands || !operands[0]) return -1;
+        if (mc_emit_expr(ctx, operands[0]) != 0) return -1;
+        if (mc_emit_u8(&ctx->code, 0x0F) != 0) return -1;
+        if (mc_emit_u8(&ctx->code, 0x00) != 0) return -1;
+        return mc_emit_u8(&ctx->code, 0xD8);
+    }
+
+    /* MOVCR: 0F 20 /r (读) 与 0F 22 /r (写)。
+     *
+     * 既有语法 `CPU/Current\Control\CRn` 已能读写控制寄存器，但那**不覆盖**
+     * 任意寄存器与软件选择 CR 的组合。本操作名给出一个显式、可测的形式：
+     *   movcr(cr)         -> MOV RAX, CRn   （结果在 RAX）
+     *   movcr(cr, value)  -> MOV CRn, RAX   （value 先装入 RAX）
+     * cr 必须是编译期常量 0/2/3/4/8；其余值明确拒绝（而不是静默写错寄存器）。
+     * ModRM: mod=11, reg=CRn, rm=000(RAX) -> 0xC0 | (cr << 3)。 */
+    if (strcmp(op, "movcr") == 0) {
+        if (operand_count != 1 && operand_count != 2) return -1;
+        if (!operands || !operands[0]) return -1;
+        if (mc_eval_const_expr(ctx, operands[0], &imm) != 0) return -1;
+        if (imm != 0 && imm != 2 && imm != 3 && imm != 4 && imm != 8) {
+            mc_error(ctx, NULL,
+                     "movcr: unsupported control register CR%llu "
+                     "(only CR0/CR2/CR3/CR4/CR8 exist)",
+                     (unsigned long long)imm);
+            return -1;
+        }
+        if (operand_count == 2) {
+            if (!operands[1]) return -1;
+            if (mc_emit_expr(ctx, operands[1]) != 0) return -1;   /* value -> RAX */
+            if (mc_emit_u8(&ctx->code, 0x0F) != 0) return -1;
+            if (mc_emit_u8(&ctx->code, 0x22) != 0) return -1;     /* MOV CRn, r64 */
+        } else {
+            if (mc_emit_u8(&ctx->code, 0x0F) != 0) return -1;
+            if (mc_emit_u8(&ctx->code, 0x20) != 0) return -1;     /* MOV r64, CRn */
+        }
+        return mc_emit_u8(&ctx->code, (uint8_t)(0xC0 | ((uint8_t)imm << 3)));
+    }
+
+    /* INVPCID [RAX], type: 66 0F 38 82 /r。
+     * 按 PCID/全局/单地址/全地址四种类型失效 TLB（M4/M8 的 APGP 剪除需要）。
+     *   invpcid(type, desc_ptr) —— desc_ptr 装入 RAX，type 必须是常量 0..3，
+     *   因为它编码在 ModRM 的 reg 字段里。 */
+    if (strcmp(op, "invpcid") == 0) {
+        if (operand_count != 2 || !operands || !operands[0] || !operands[1]) return -1;
+        if (mc_eval_const_expr(ctx, operands[0], &imm) != 0) return -1;
+        if (imm > 3) {
+            mc_error(ctx, NULL,
+                     "invpcid: invalid type %llu (valid: 0=individual-address, "
+                     "1=single-context, 2=all-context, 3=all-context-including-globals)",
+                     (unsigned long long)imm);
+            return -1;
+        }
+        if (mc_emit_expr(ctx, operands[1]) != 0) return -1;        /* desc -> RAX */
+        if (mc_emit_u8(&ctx->code, 0x66) != 0) return -1;
+        if (mc_emit_u8(&ctx->code, 0x0F) != 0) return -1;
+        if (mc_emit_u8(&ctx->code, 0x38) != 0) return -1;
+        if (mc_emit_u8(&ctx->code, 0x82) != 0) return -1;
+        /* ModRM: mod=00 (memory, [RAX]), reg=type, rm=000 */
+        return mc_emit_u8(&ctx->code, (uint8_t)(((uint8_t)imm & 0x7) << 3));
+    }
+
     return -1;
 }
 
@@ -7500,7 +7601,11 @@ static int mc_emit_expr(McCtx *ctx, ASTNode *expr) {
                 return mc_emit_func_addr_lea(ctx, name, 0);
             }
 
-            return mc_emit_mov_acc_imm(ctx, 0);
+            /* 未定义的标识符绝不允许静默编译为 `mov rax, 0`（R-02 的成因）：
+             * 那会把符号解析失败伪装成合法常量，导致缺页/调用即三击。
+             * T2.0.3 / Q6 裁定 (a)：未定义引用必须报错并给出符号名与行号。 */
+            mc_error(ctx, expr, "Undefined symbol '%s' referenced", name);
+            return -1;
         }
         case AST_REFERENCE: {
             ASTNode *operand = expr->data.reference.operand;
@@ -7559,8 +7664,29 @@ static int mc_emit_expr(McCtx *ctx, ASTNode *expr) {
                     /* 支持前向引用：目标函数尚未发射时登记修正，稍后回填 */
                     return mc_emit_func_addr_lea(ctx, name, 0);
                 }
+                /* `&<global>` 过去会落到静默的 `mov rax,0`（与 R-05 同源）。
+                 * 正确行为是取该全局/脉动内存符号的物理地址。 */
+                {
+                    McSymbol *gsym = mc_find_symbol(ctx->global_symbols,
+                                                    ctx->global_symbol_count, name);
+                    if (gsym && (gsym->kind == MC_SYM_GLOBAL ||
+                                 gsym->kind == MC_SYM_PULSE_MEM)) {
+                        return mc_emit_global_addr(ctx, gsym, 0);
+                    }
+                    if (mc_find_symbol(ctx->const_symbols, ctx->const_symbol_count, name)) {
+                        mc_error(ctx, expr,
+                                 "Cannot take the address of constant '%s'", name);
+                        return -1;
+                    }
+                    /* 未定义符号：绝不静默为 0（T2.0.3 / Q6 裁定 (a)）。 */
+                    mc_error(ctx, expr,
+                             "Undefined symbol '%s' in address-of expression", name);
+                    return -1;
+                }
             }
-            return mc_emit_mov_acc_imm(ctx, 0);
+            /* 非标识符取址（如 `&(a+b)`）没有合法物理语义：明确报错而不是静默为 0。 */
+            mc_error(ctx, expr, "Unsupported address-of operand");
+            return -1;
         }
         case AST_TYPECAST: {
             if (mc_emit_expr(ctx, expr->data.typecast.expr) != 0) return -1;
@@ -7722,7 +7848,11 @@ static int mc_emit_expr(McCtx *ctx, ASTNode *expr) {
                 }
                 return 0;
             }
-            return 0;
+            /* 未支持/拼错的二元算符绝不静默返回（§8.1.4：不得让失败静默通过）。
+             * 这里曾经是 `return 0`，把未实现的算符悄悄变成"只算右操作数"；
+             * 除法 `/` 正是这样被静默吞掉的（HANDOVER R-21）。 */
+            mc_error(ctx, expr, "Unsupported binary operator '%s'", op);
+            return -1;
         case AST_CALL: {
             if (expr->data.call.func && expr->data.call.func->type == AST_ACCESS &&
                 expr->data.call.func->data.access.member &&
@@ -7737,6 +7867,52 @@ static int mc_emit_expr(McCtx *ctx, ASTNode *expr) {
                     obj_name = expr->data.call.func->data.access.object->data.ident.name;
                 }
                 port_sym = obj_name ? mc_find_symbol(ctx->const_symbols, ctx->const_symbol_count, obj_name) : NULL;
+
+                /* 端口号也可以直接写成**类型转换**：`0x21 as port<UInt8>\read()`。
+                 * Entry.ae 的 PIC 掩码读写正是这一形式。原实现只认"标识符 → const port"，
+                 * 于是这类调用既不匹配 in/out 特例、又落到通用调用路径，被静默编成
+                 * `call rel32=0`（R-33）。这里把类型转换形式也解成端口号，
+                 * 使两种写法生成同一条 in/out 指令。 */
+                {
+                    uint64_t port_cast = 0;
+                    if (!port_sym &&
+                        expr->data.call.func->data.access.object->type == AST_TYPECAST &&
+                        mc_eval_const_expr(ctx, expr->data.call.func->data.access.object, &port_cast) == 0) {
+                        if (member && strstr(member, "read") != NULL) {
+                            uint64_t port = port_cast;
+                            if (port <= 0xFF) {
+                                if (mc_emit_u8(&ctx->code, 0xE4) != 0) return -1; /* in al, imm8 */
+                                if (mc_emit_u8(&ctx->code, (uint8_t)port) != 0) return -1;
+                            } else {
+                                if (mc_emit_u8(&ctx->code, 0x66) != 0) return -1; /* mov dx, imm16 */
+                                if (mc_emit_u8(&ctx->code, 0xBA) != 0) return -1;
+                                if (mc_emit_u16(&ctx->code, (uint16_t)port) != 0) return -1;
+                                if (mc_emit_u8(&ctx->code, 0xEC) != 0) return -1; /* in al, dx */
+                            }
+                            if (mc_emit_u8(&ctx->code, 0x0F) != 0) return -1; /* movzx eax, al */
+                            if (mc_emit_u8(&ctx->code, 0xB6) != 0) return -1;
+                            if (mc_emit_u8(&ctx->code, 0xC0) != 0) return -1;
+                            return 0;
+                        }
+                        if (member && strstr(member, "write") != NULL) {
+                            uint64_t port = port_cast;
+                            if (expr->data.call.arg_count < 1 || !expr->data.call.args || !expr->data.call.args[0]) {
+                                return -1;
+                            }
+                            if (mc_emit_expr(ctx, expr->data.call.args[0]) != 0) return -1; /* value -> RAX/AL */
+                            if (port <= 0xFF) {
+                                if (mc_emit_u8(&ctx->code, 0xE6) != 0) return -1; /* out imm8, al */
+                                if (mc_emit_u8(&ctx->code, (uint8_t)port) != 0) return -1;
+                            } else {
+                                if (mc_emit_u8(&ctx->code, 0x66) != 0) return -1; /* mov dx, imm16 */
+                                if (mc_emit_u8(&ctx->code, 0xBA) != 0) return -1;
+                                if (mc_emit_u16(&ctx->code, (uint16_t)port) != 0) return -1;
+                                if (mc_emit_u8(&ctx->code, 0xEE) != 0) return -1; /* out dx, al */
+                            }
+                            return 0;
+                        }
+                    }
+                }
                 if (obj_name && member &&
                     strcmp(obj_name, "hardware/state") == 0 &&
                     strstr(member, "snapshot") != NULL &&
@@ -9839,13 +10015,38 @@ static int mc_resolve_calls(McCtx *ctx) {
                 if (mc_patch_rel32(&ctx->code, rel_off, (int32_t)disp) != 0) return -1;
             }
         } else {
-            uint32_t sym_idx = mc_find_or_add_extern_symbol(ctx->aetb, target_name);
-            if (mc_is_aarch64(ctx)) {
-                /* 动态向 AETB 编织器中追加 AArch64 R_AARCH64_CALL26 类型的绝对外部重定位条目，彻底消除 MVP 限制 */
-                aetb_gen_add_relocation_ex(ctx->aetb, rel_off, sym_idx, 26u, (int16_t)(-addend));
+            /*
+             * 调用一个既不是已发射函数、也不是 cast/ptr 桩的目标 —— 这就是
+             * "未定义函数"，必须报错（与 `&func` 路径同一把尺子，T2.0.3 / Q6）。
+             *
+             * 修复前这里会**静默**登记一个外部重定位然后继续。对自包含镜像
+             * （kernel/rom/efi/bin/aki…）根本没有解析者，占位位移 `0` 被原样留下，
+             * 于是 `call` 跳转到自己的**下一条指令**。
+             *
+             * 真实事故（HANDOVER R-30）：一处把函数名误写成 `g/...` 的调用
+             * 编译通过（rc=0、无告警），使异常自测的恢复链跳到垃圾地址，
+             * 表现为"RIP 变成刚读过的局部变量值"。这正是 R-16 的最坏一类：
+             * 编译通过、运行期乱跳。同一份代码里 `&func` 的未定义早已报错，
+             * 两条路径必须一致。
+             *
+             * 保留例外：EXE/WSYS 这类宿主目标确实存在由链接器/加载器解析的
+             * 外部符号，故仍然登记外部重定位。
+             */
+            if (ctx->target_format == FORMAT_EXE || ctx->target_format == FORMAT_WSYS) {
+                uint32_t sym_idx = mc_find_or_add_extern_symbol(ctx->aetb, target_name);
+                if (mc_is_aarch64(ctx)) {
+                    /* 动态向 AETB 编织器中追加 AArch64 R_AARCH64_CALL26 类型的绝对外部重定位条目，彻底消除 MVP 限制 */
+                    aetb_gen_add_relocation_ex(ctx->aetb, rel_off, sym_idx, 26u, (int16_t)(-addend));
+                } else {
+                    /* call rel32 uses target - (P + 4); linker formula is S - P + A, so A = -4 */
+                    aetb_gen_add_relocation_ex(ctx->aetb, rel_off, sym_idx, RELOC_PC32, (int16_t)(-addend));
+                }
             } else {
-                /* call rel32 uses target - (P + 4); linker formula is S - P + A, so A = -4 */
-                aetb_gen_add_relocation_ex(ctx->aetb, rel_off, sym_idx, RELOC_PC32, (int16_t)(-addend));
+                mc_error(ctx, NULL,
+                         "Undefined function '%s' called (no such function is emitted; "
+                         "check for a typo such as a 'g/' namespace prefix)",
+                         target_name);
+                return -1;
             }
         }
     }
@@ -10343,12 +10544,39 @@ int codegen_generate(CodeGenerator *gen, ASTNode *ast) {
             if (decl->data.var_decl.init) {
                 if (decl->data.var_decl.init->type == AST_ARRAY_LITERAL) {
                     ASTNode *arr = decl->data.var_decl.init;
+                    /*
+                     * 元素宽度修复（R-31，2025 轮次 7）。
+                     *
+                     * 原实现无条件把每个元素当作 **1 字节** 写出：
+                     *     data[base + k] = (uint8_t)value;
+                     * 于是任何元素宽度 > 1 的常量数组都只把**前 N 个元素的最低字节**
+                     * 依次写进数组头部，其余全为 0 —— 编译通过、运行期静默读到错数据，
+                     * 属 R-16"静默错误代码生成"的最坏一类。
+                     *
+                     * 真实事故：`const IY/VEC/NAMES: [32]UInt64`（异常向量名）读出来是
+                     *     23 23 4E 23 23 23 23 23  ==  "##N#####"
+                     * 即 8 个元素的低字节；向量名因此整列为空或乱码。
+                     * `UInt8` 常量数组（HAS/ERROR、IST、SEVERITY）恰好正确，所以
+                     * 这个缺陷长期只表现为"某一个表神秘为空"。
+                     *
+                     * 现在按**声明类型推导的元素宽度**与 stride 写入，小端逐元素 memcpy：
+                     *   * 元素宽度取自 `[N]T` 的 T（复用既有 helper，带 1 字节回退）；
+                     *   * 边界以 `off + elem_size <= storage_size` 判定，越界即停；
+                     *   * 非字面量元素（表达式）跳过，沿用既有行为。
+                     * 对 `UInt8` 数组，elem_size == 1，生成结果与修复前逐字节一致。
+                     */
+                    uint32_t elem_size = mc_array_elem_size_from_type_name(&mc, type_name, 1);
                     int k;
-                    for (k = 0; k < arr->data.array_literal.element_count && k < (int)storage_size; k++) {
+                    if (elem_size == 0 || elem_size > storage_size) elem_size = 1;
+                    for (k = 0; k < arr->data.array_literal.element_count; k++) {
                         ASTNode *elem = arr->data.array_literal.elements[k];
-                        if (elem && elem->type == AST_LITERAL) {
-                            mc.truth.data[mc.truth.size + k] = (uint8_t)elem->data.literal.value.int_value; // 此时这里将成功获取非零初值并写入
-                        }
+                        size_t off;
+                        uint64_t elem_value;
+                        if (!elem || elem->type != AST_LITERAL) continue;
+                        off = (size_t)k * (size_t)elem_size;
+                        if (off + (size_t)elem_size > (size_t)storage_size) break;
+                        elem_value = (uint64_t)elem->data.literal.value.int_value;
+                        memcpy(mc.truth.data + mc.truth.size + off, &elem_value, elem_size);
                     }
                 } else if (mc_eval_const_expr(&mc, decl->data.var_decl.init, &init_value) == 0 &&
                            storage_size <= 8) {
@@ -10487,10 +10715,20 @@ int codegen_generate(CodeGenerator *gen, ASTNode *ast) {
             }
 
             if (mc_emit_function(&mc, decl) != 0) {
-                snprintf(gen->error, sizeof(gen->error),
-                         "Failed to emit function machine code: %s (line %d)",
-                         decl->data.func_decl.name ? decl->data.func_decl.name : "<anonymous>",
-                         decl->line);
+                /* Prefer the precise diagnostic recorded by mc_error() (symbol name
+                 * + source line). The generic message is the fallback for failures
+                 * that have no better explanation. (T2.0.3) */
+                if (mc.err[0]) {
+                    snprintf(gen->error, sizeof(gen->error),
+                             "Failed to emit function machine code: %s: %s",
+                             decl->data.func_decl.name ? decl->data.func_decl.name : "<anonymous>",
+                             mc.err);
+                } else {
+                    snprintf(gen->error, sizeof(gen->error),
+                             "Failed to emit function machine code: %s (line %d)",
+                             decl->data.func_decl.name ? decl->data.func_decl.name : "<anonymous>",
+                             decl->line);
+                }
                 mc_ctx_free(&mc);
                 aetb_gen_destroy(aetb);
                 free(reachable_flags);
@@ -10543,7 +10781,9 @@ int codegen_generate(CodeGenerator *gen, ASTNode *ast) {
     }
 
     if (mc_resolve_calls(&mc) != 0) {
-        strcpy(gen->error, "Failed to resolve/relocate call sites");
+        snprintf(gen->error, sizeof(gen->error), "%s%s",
+                 "Failed to resolve/relocate call sites",
+                 mc.err[0] ? mc.err : "");
         mc_ctx_free(&mc);
         aetb_gen_destroy(aetb);
         free(reachable_flags);
@@ -10552,7 +10792,9 @@ int codegen_generate(CodeGenerator *gen, ASTNode *ast) {
 
     /* 全部函数发射完毕：回填 &func / func 形式的前向引用位移 */
     if (mc_resolve_func_addr_fixups(&mc) != 0) {
-        strcpy(gen->error, "Failed to resolve forward function address references");
+        snprintf(gen->error, sizeof(gen->error), "%s: %s",
+                 "Failed to resolve forward function address references",
+                 mc.err[0] ? mc.err : "<unknown symbol>");
         mc_ctx_free(&mc);
         aetb_gen_destroy(aetb);
         free(reachable_flags);

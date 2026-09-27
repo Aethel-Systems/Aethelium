@@ -1,0 +1,192 @@
+#!/usr/bin/env bash
+# =============================================================================
+# run_compiler_tests.sh -- compiler corpus, negative tests and hang guards.
+#
+# Compiler-owned test suite. Lives in the COMPILER repository on purpose: these
+# tests exercise `aethelc` itself (language, encodings, diagnostics), not
+# AethelOS. AethelOS consumes a built compiler the same way a Python project
+# consumes an installed interpreter -- it does not rebuild or re-test it.
+#
+# Implements HANDOVER §7.8 and the bounded-time requirement for R-07
+# (`pipeline(...)` used to hang the compiler forever). `timeout`/`gtimeout` do
+# not exist on this host, so every compile runs in the background and is bounded
+# by a 1 s-granularity poll loop.
+#
+# Corpus layout:
+#   corpus/positive/*.ae  must compile (rc 0) and produce a non-empty artifact;
+#                         if golden/<name>.bin exists, the bytes must match;
+#   corpus/negative/*.ae  must FAIL (rc != 0) with a diagnostic;
+#   corpus/pending/*.ae   blocked by a named task; reported, never silently green.
+#
+# Usage: tests/run_compiler_tests.sh [path-to-aethelc]
+# Exit:  0 = PASS, 1 = FAIL.
+# =============================================================================
+set -u
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"   # Aethelium repo root
+AETHELC="${1:-$ROOT/build/output/aethelc}"
+CORPUS="$ROOT/tests/corpus"
+GOLDEN="$ROOT/tests/golden"
+OUT="${TMPDIR:-/tmp}/aethelium-compiler-tests.$$"
+BOUND_SECS=15
+
+mkdir -p "$OUT"
+trap 'rm -rf "$OUT"' EXIT
+
+[ -x "$AETHELC" ] || { echo "run_compiler_tests: ERROR: no compiler at $AETHELC" >&2
+                       echo "RESULT: FAIL"; exit 1; }
+
+PASS=0
+FAIL=0
+PENDING=0
+FAILURES=()
+
+# compile <src> <outfile> -> prints rc, writes log to $OUT/<name>.log
+compile() {
+  local src="$1" out="$2" log="$3"
+  "$AETHELC" "$src" -o "$out" --emit bin --bin-flat \
+      --isa x86_64 --target kernel --mode architect >"$log" 2>&1 &
+  local pid=$!
+  local i=1
+  while [ "$i" -le "$BOUND_SECS" ]; do
+    sleep 1
+    kill -0 "$pid" 2>/dev/null || break
+    i=$((i + 1))
+  done
+  if kill -0 "$pid" 2>/dev/null; then
+    kill -KILL "$pid" 2>/dev/null
+    wait "$pid" 2>/dev/null
+    return 124   # bounded-timeout sentinel
+  fi
+  wait "$pid" 2>/dev/null
+  return $?
+}
+
+echo "== compiler: $AETHELC"
+"$AETHELC" --version >/dev/null 2>&1 || true
+shasum -a 256 "$AETHELC"
+
+# ── positive ────────────────────────────────────────────────────────────────
+for src in "$CORPUS"/positive/*.ae; do
+  [ -e "$src" ] || continue
+  name="$(basename "$src" .ae)"
+  out="$OUT/$name.bin"
+  log="$OUT/$name.log"
+  if compile "$src" "$out" "$log"; then
+    if [ ! -s "$out" ]; then
+      FAIL=$((FAIL + 1)); FAILURES+=("$name: compiled but produced an empty artifact")
+      continue
+    fi
+    gold="$GOLDEN/$name.bin"
+    if [ -f "$gold" ]; then
+      if ! cmp -s "$gold" "$out"; then
+        FAIL=$((FAIL + 1))
+        FAILURES+=("$name: machine code differs from $gold (bytes: "
+                   "$(wc -c < "$gold") vs $(wc -c < "$out"))")
+        continue
+      fi
+    fi
+    PASS=$((PASS + 1))
+    echo "PASS      positive/$name ($(wc -c < "$out") bytes)"
+  else
+    rc=$?
+    FAIL=$((FAIL + 1)); FAILURES+=("$name: expected success (rc=0), got rc=$rc")
+    sed -n '1,3p' "$log" | sed 's/^/          /'
+  fi
+done
+
+# gate_interrupt must actually emit an IRETQ epilogue.
+if [ -f "$OUT/gate_interrupt.bin" ] && command -v ndisasm >/dev/null 2>&1; then
+  n=$(ndisasm -b64 "$OUT/gate_interrupt.bin" 2>/dev/null | grep -c 'iret')
+  if [ "$n" -lt 1 ]; then
+    FAIL=$((FAIL + 1)); FAILURES+=("gate_interrupt: no IRETQ epilogue in the emitted gate")
+  else
+    echo "PASS      positive/gate_interrupt emits $n IRETQ epilogue(s)"
+  fi
+fi
+
+# R-31: const arrays with element width > 1 byte must emit FULL-width
+# little-endian initializers. The pre-fix codegen emitted only each element's low
+# byte, packed at base+k, which made [N]UInt64 tables read back as zeros.
+#
+# Why this compiles the source a SECOND time with `--emit aki`: the `--bin-flat`
+# image used by the positive loop above carries CODE ONLY (168 bytes here) -- the
+# ConstantTruth/MirrorState data section is not appended, so the initializer bytes
+# are simply not observable in it. The .aki container does carry that section,
+# which is exactly the container the kernel ships, i.e. the one that regressed.
+# Both halves are asserted: the UInt64 run must be present (the fix) AND the
+# UInt8 run must still be present (that half held before the fix, so its presence
+# proves this check is really inspecting the emitted table).
+if [ -f "$CORPUS/positive/const_array_width.ae" ] && command -v od >/dev/null 2>&1; then
+  "$AETHELC" "$CORPUS/positive/const_array_width.ae" -o "$OUT/const_array_width.aki" \
+      --emit aki --isa x86_64 --target kernel --mode architect \
+      >"$OUT/const_array_width.aki.log" 2>&1
+  if [ -s "$OUT/const_array_width.aki" ]; then
+    hex=$(od -An -tx1 -v "$OUT/const_array_width.aki" | tr -d ' \n')
+    want_u64="887766554433221111100f0e0d0c0b0a"
+    want_u8="22334455"
+    if ! printf '%s' "$hex" | grep -q "$want_u64"; then
+      FAIL=$((FAIL + 1))
+      FAILURES+=("const_array_width: UInt64 initializers not emitted at full width (R-31 byte-wise write regression)")
+    elif ! printf '%s' "$hex" | grep -q "$want_u8"; then
+      FAIL=$((FAIL + 1))
+      FAILURES+=("const_array_width: UInt8 table missing -- assertion is not inspecting the table")
+    else
+      echo "PASS      positive/const_array_width emits full-width UInt64 + intact UInt8 initializers"
+    fi
+  else
+    FAIL=$((FAIL + 1))
+    FAILURES+=("const_array_width: could not produce the .aki container for the data-section check")
+  fi
+fi
+
+# ── negative ────────────────────────────────────────────────────────────────
+for src in "$CORPUS"/negative/*.ae; do
+  [ -e "$src" ] || continue
+  name="$(basename "$src" .ae)"
+  out="$OUT/neg_$name.bin"
+  log="$OUT/neg_$name.log"
+  compile "$src" "$out" "$log"
+  rc=$?
+  if [ "$rc" -eq 124 ]; then
+    FAIL=$((FAIL + 1)); FAILURES+=("$name: HUNG for ${BOUND_SECS}s (R-07 class bug)")
+    continue
+  fi
+  if [ "$rc" -eq 0 ]; then
+    FAIL=$((FAIL + 1)); FAILURES+=("$name: expected failure, but the compile succeeded")
+    continue
+  fi
+  PASS=$((PASS + 1))
+  echo "PASS      negative/$name rejected as required (rc=$rc)"
+done
+
+# ── pending (blocked) ───────────────────────────────────────────────────────
+for src in "$CORPUS"/pending/*.ae; do
+  [ -e "$src" ] || continue
+  name="$(basename "$src" .ae)"
+  out="$OUT/pend_$name.bin"
+  log="$OUT/pend_$name.log"
+  marker="$src.blocked-by"
+  reason="unrecorded"
+  [ -f "$marker" ] && reason="$(tr -d '\n' < "$marker")"
+  compile "$src" "$out" "$log"
+  rc=$?
+  if [ "$rc" -ne 0 ]; then
+    echo "PENDING   pending/$name: now rejected (rc=$rc) -- flip to negative/ and drop the"
+    echo "          '$reason' blocker"
+  else
+    echo "PENDING   pending/$name: still accepted (rc=0), blocked by $reason"
+  fi
+  PENDING=$((PENDING + 1))
+done
+
+echo "run_compiler_tests: pass=$PASS fail=$FAIL pending=$PENDING"
+for f in "${FAILURES[@]:-}"; do
+  [ -n "$f" ] && echo "run_compiler_tests: FAIL: $f" >&2
+done
+if [ "$FAIL" -gt 0 ]; then
+  echo "RESULT: FAIL"
+  exit 1
+fi
+echo "RESULT: PASS"
+exit 0
