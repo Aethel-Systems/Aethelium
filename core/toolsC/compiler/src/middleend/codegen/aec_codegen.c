@@ -7180,10 +7180,11 @@ static int mc_emit_expr_a64(McCtx *ctx, ASTNode *expr) {
             if (strcmp(op, "+") == 0) return mc_emit_a64_insn(&ctx->code, a64_insn_add_reg(0, 1, 0));
             if (strcmp(op, "-") == 0) return mc_emit_a64_insn(&ctx->code, a64_insn_sub_reg(0, 1, 0));
             if (strcmp(op, "*") == 0) return mc_emit_a64_insn(&ctx->code, a64_insn_mul(0, 1, 0));
-            if (strcmp(op, "÷") == 0) return mc_emit_a64_insn(&ctx->code, a64_insn_sdiv(0, 1, 0));
+            /* R-25：同为无符号语义（见 x86-64 分支的说明）。 */
+            if (strcmp(op, "÷") == 0) return mc_emit_a64_insn(&ctx->code, a64_insn_udiv_reg(0, 1, 0));
             if (strcmp(op, "%") == 0) {
                 /* ARM64需要多指令求余: X9 = X1 / X0; X0 = X1 - X9 * X0 */
-                if (mc_emit_a64_insn(&ctx->code, a64_insn_sdiv(9, 1, 0)) != 0) return -1;
+                if (mc_emit_a64_insn(&ctx->code, a64_insn_udiv_reg(9, 1, 0)) != 0) return -1;
                 return mc_emit_a64_insn(&ctx->code, a64_insn_msub_reg(0, 9, 0, 1));
             }
             if (strcmp(op, "&") == 0) return mc_emit_a64_insn(&ctx->code, a64_insn_and_reg(0, 1, 0));
@@ -7885,11 +7886,29 @@ static int mc_emit_expr(McCtx *ctx, ASTNode *expr) {
                 if (mc_is_x64(ctx) && mc_emit_u8(&ctx->code, 0x48) != 0) return -1;
                 return (mc_emit_u8(&ctx->code, 0x89) || mc_emit_u8(&ctx->code, 0xC8)) ? -1 : 0;
             } else if (strcmp(op, "÷") == 0 || strcmp(op, "%") == 0) {
+                /* R-25：`÷`/`%` 是**无符号**除法。
+                 *
+                 * 旧实现用 `cqo`/`cdq`/`cwd` + `idiv`（**有符号**）。对语言里占绝对
+                 * 主导地位的 `UInt64` 来说这是**静默算错**：任何 ≥ 0x8000_0000_0000_0000
+                 * 的被除数（地址、物理帧号、位掩码、哈希）都会被当成负数，
+                 * 商会变成负数、余数会带符号 —— 例如
+                 *     0xFFFF_FFFF_FFFF_F000 ÷ 0x1000
+                 * 有符号除法给出 0（甚至触发 #DE 商溢出），无符号给出 0xF_FFFF_FFFF_FFFF。
+                 * ARFD 的 `paddr ÷ PAGE_SIZE`（帧号推导）与 PDN 索引正是这个形状。
+                 *
+                 * 修正：把符号扩展换成**零扩展**（RDX/EDX/DX = 0），并把 `idiv` 换成
+                 * `div`。语言里 `UInt8/16/32/64` 全部因此得到正确语义。
+                 *
+                 * 已知限制（已登记 R-44）：`Int64`/`Int32` 这类有符号类型目前同样走
+                 * 这条路，因而得到无符号商。在此之前的规避方式是显式转成无符号语义
+                 * 计算；类型定向的除法（有符号类型仍用 `idiv`）需要二元算符携带类型
+                 * 信息，归 M1 编译器专项。**不得**在未做类型定向之前对有符号类型
+                 * 使用 `÷`/`%`。 */
                 if (mc_is_x64(ctx)) {
                     if (mc_emit_u8(&ctx->code, 0x49) != 0 || mc_emit_u8(&ctx->code, 0x89) != 0 || mc_emit_u8(&ctx->code, 0xC2) != 0) return -1; /* mov r10, rax */
                     if (mc_emit_u8(&ctx->code, 0x48) != 0 || mc_emit_u8(&ctx->code, 0x89) != 0 || mc_emit_u8(&ctx->code, 0xC8) != 0) return -1; /* mov rax, rcx */
-                    if (mc_emit_u8(&ctx->code, 0x48) != 0 || mc_emit_u8(&ctx->code, 0x99) != 0) return -1; /* cqo */
-                    if (mc_emit_u8(&ctx->code, 0x49) != 0 || mc_emit_u8(&ctx->code, 0xF7) != 0 || mc_emit_u8(&ctx->code, 0xFA) != 0) return -1; /* idiv r10 */
+                    if (mc_emit_u8(&ctx->code, 0x31) != 0 || mc_emit_u8(&ctx->code, 0xD2) != 0) return -1; /* xor edx, edx（零扩展 -> RDX = 0） */
+                    if (mc_emit_u8(&ctx->code, 0x49) != 0 || mc_emit_u8(&ctx->code, 0xF7) != 0 || mc_emit_u8(&ctx->code, 0xF2) != 0) return -1; /* div r10 */
                     if (strcmp(op, "%") == 0) {
                         return (mc_emit_u8(&ctx->code, 0x48) || mc_emit_u8(&ctx->code, 0x89) || mc_emit_u8(&ctx->code, 0xD0)) ? -1 : 0; /* mov rax, rdx */
                     }
@@ -7898,8 +7917,8 @@ static int mc_emit_expr(McCtx *ctx, ASTNode *expr) {
                 if (ctx->machine_bits == 32) {
                     if (mc_emit_u8(&ctx->code, 0x89) != 0 || mc_emit_u8(&ctx->code, 0xC3) != 0) return -1; /* mov ebx, eax */
                     if (mc_emit_u8(&ctx->code, 0x89) != 0 || mc_emit_u8(&ctx->code, 0xC8) != 0) return -1; /* mov eax, ecx */
-                    if (mc_emit_u8(&ctx->code, 0x99) != 0) return -1; /* cdq */
-                    if (mc_emit_u8(&ctx->code, 0xF7) != 0 || mc_emit_u8(&ctx->code, 0xFB) != 0) return -1; /* idiv ebx */
+                    if (mc_emit_u8(&ctx->code, 0x31) != 0 || mc_emit_u8(&ctx->code, 0xD2) != 0) return -1; /* xor edx, edx */
+                    if (mc_emit_u8(&ctx->code, 0xF7) != 0 || mc_emit_u8(&ctx->code, 0xF3) != 0) return -1; /* div ebx */
                     if (strcmp(op, "%") == 0) {
                         return (mc_emit_u8(&ctx->code, 0x89) || mc_emit_u8(&ctx->code, 0xD0)) ? -1 : 0; /* mov eax, edx */
                     }
@@ -7907,8 +7926,8 @@ static int mc_emit_expr(McCtx *ctx, ASTNode *expr) {
                 }
                 if (mc_emit_u8(&ctx->code, 0x89) != 0 || mc_emit_u8(&ctx->code, 0xC3) != 0) return -1; /* mov bx, ax */
                 if (mc_emit_u8(&ctx->code, 0x89) != 0 || mc_emit_u8(&ctx->code, 0xC8) != 0) return -1; /* mov ax, cx */
-                if (mc_emit_u8(&ctx->code, 0x99) != 0) return -1; /* cwd */
-                if (mc_emit_u8(&ctx->code, 0xF7) != 0 || mc_emit_u8(&ctx->code, 0xFB) != 0) return -1; /* idiv bx */
+                if (mc_emit_u8(&ctx->code, 0x31) != 0 || mc_emit_u8(&ctx->code, 0xD2) != 0) return -1; /* xor dx, dx */
+                if (mc_emit_u8(&ctx->code, 0xF7) != 0 || mc_emit_u8(&ctx->code, 0xF3) != 0) return -1; /* div bx */
                 if (strcmp(op, "%") == 0) {
                     return (mc_emit_u8(&ctx->code, 0x89) || mc_emit_u8(&ctx->code, 0xD0)) ? -1 : 0; /* mov ax, dx */
                 }

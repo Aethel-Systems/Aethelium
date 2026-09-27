@@ -171,6 +171,24 @@ if [ -f "$OUT/reg_alias_acc_guard.bin" ] && command -v od >/dev/null 2>&1; then
   fi
 fi
 
+# R-25: `÷` and `%` must be UNSIGNED. The pre-fix codegen emitted `cqo` + `idiv`,
+# which silently gives wrong answers for any UInt64 dividend >= 0x8000_0000_0000_0000
+# (addresses, frame numbers, masks) -- e.g. `0xFFFFFFFFFFFFF000 / 0x1000` yields a
+# negative quotient or #DE instead of 0xFFFFFFFFFFFFF.
+if [ -f "$OUT/unsigned_division.bin" ] && command -v od >/dev/null 2>&1; then
+  hex=$(od -An -tx1 -v "$OUT/unsigned_division.bin" | tr -d ' \n')
+  # xor edx,edx ; div r10   (zero-extend the dividend, then unsigned divide)
+  if ! printf '%s' "$hex" | grep -q "31d249f7f2"; then
+    FAIL=$((FAIL + 1))
+    FAILURES+=("unsigned_division: no 'xor edx,edx ; div r10' pair (R-25: division is not unsigned)")
+  elif printf '%s' "$hex" | grep -qE "4899|f7fa|f7fb"; then
+    FAIL=$((FAIL + 1))
+    FAILURES+=("unsigned_division: signed division survived (cqo/idiv present -- R-25 regression)")
+  else
+    echo "PASS      positive/unsigned_division uses xor edx,edx + div (R-25)"
+  fi
+fi
+
 # ── negative ────────────────────────────────────────────────────────────────
 for src in "$CORPUS"/negative/*.ae; do
   [ -e "$src" ] || continue

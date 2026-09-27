@@ -1,0 +1,27 @@
+// R-25 regression lock: `÷` and `%` are UNSIGNED.
+//
+// The pre-fix codegen emitted `cqo` + `idiv` (signed). For the language's
+// dominant type -- UInt64 -- that is a silent wrong answer for any dividend at
+// or above 0x8000_0000_0000_0000: addresses, physical frame numbers, bit masks
+// and hashes all live up there. ARFD derives frame numbers with
+// `paddr ÷ PAGE_SIZE`, which is exactly that shape.
+//
+// run_compiler_tests.sh asserts the emitted bytes contain `xor edx,edx` (31 D2)
+// followed by `div r10` (49 F7 F2) and that no `cqo` (48 99) / `idiv` (F7 /7)
+// survives.
+@entry
+func kernel/entry() {
+    hardware {
+        var a: UInt64 = 0xFFFFFFFFFFFFF000
+        var b: UInt64 = 0x1000
+        var q: UInt64 = a ÷ b
+        var r: UInt64 = a % b
+        if q == 0 {
+            hardware\isa\hlt()
+        }
+        if r == 0 {
+            hardware\isa\hlt()
+        }
+        hardware\isa\hlt()
+    }
+}
