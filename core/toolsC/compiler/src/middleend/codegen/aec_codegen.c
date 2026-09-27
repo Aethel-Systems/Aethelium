@@ -3774,6 +3774,51 @@ static int mc_emit_mov_reg_id_from_acc(McCtx *ctx, int reg_id) {
     }
 }
 
+/*
+ * R-41：`reg<"X"> = expr` / `var x: reg<"X", T> = expr` 的 RAX 保护原语。
+ *
+ * 缺陷（实测）：这类赋值的代码形如
+ *     <expression> -> RAX
+ *     mov X, RAX
+ * 表达式求值把 RAX 当累加器，赋值结束后 RAX 里留下的是**表达式的值**。
+ * 作者写的
+ *     var q/rcx: reg<"rcx", UInt64> = 0
+ *     var q/rax: reg<"rax", UInt64> = 1
+ * 第一行会静默把 RAX 清零 —— 第二行想装 RAX 已经晚了。任何"多寄存器入口
+ * 参数"的指令（CPUID、MONITOR/MWAIT、AAM、IN/OUT 的组合赋值……）都会装错。
+ * 实测取证：内核里的 CPUID 能力探测以 EAX=0 执行（拿到叶 0 的结果），
+ * 能力位读成 0x6 而不是真值 0xD；同一族缺陷此前以 R-37/R-38/R-39 的形式
+ * 反复出现（wrmsr 装不对、比较踩掉 RCX、reg<"rax"> 读成 per-CPU 地址）。
+ *
+ * 修复：目标是固定寄存器且既不是 RAX（值本来就在 RAX）也不是 RSP
+ * （改 RSP 之后再 pop 会落在**新的**栈上，会破坏调用方刚构造好的帧，
+ * 例如 ring3/enter 的 iretq 帧）时，求值前 `push rax`、赋值后 `pop rax`。
+ * 栈严格成对；局部变量一律经 RBP 寻址（RSP 不参与），因此不改变任何偏移；
+ * 被调用者的栈传参位于其 RBP 之上，也不受这一次额外压栈影响。
+ * 16/32 位模式语义相同（push/pop 累加器）。aarch64 不受影响：
+ * `mov X, x0` 不破坏 x0。
+ */
+#define MC_ACC_GUARD_RAX 0
+#define MC_ACC_GUARD_RSP 4
+
+static int mc_acc_guard_needed(McCtx *ctx, int reg_id) {
+    if (!ctx || mc_is_aarch64(ctx)) return 0;
+    if (reg_id < 0) return 0;
+    if (reg_id == MC_ACC_GUARD_RAX) return 0;   /* 目标就是 RAX：无需保存 */
+    if (reg_id == MC_ACC_GUARD_RSP) return 0;   /* 目标含 RSP：pop 会落在新栈上，禁止 */
+    return 1;
+}
+
+static int mc_emit_preserve_acc_begin(McCtx *ctx, int reg_id) {
+    if (!mc_acc_guard_needed(ctx, reg_id)) return 0;
+    return mc_emit_u8(&ctx->code, 0x50);        /* push rax */
+}
+
+static int mc_emit_preserve_acc_end(McCtx *ctx, int reg_id) {
+    if (!mc_acc_guard_needed(ctx, reg_id)) return 0;
+    return mc_emit_u8(&ctx->code, 0x58);        /* pop rax */
+}
+
 static int mc_emit_load_acc_from_stack(McCtx *ctx, int32_t stack_offset) {
     if (!ctx || stack_offset >= 0) return -1;
     if (mc_is_aarch64(ctx)) {
@@ -8717,8 +8762,11 @@ static int mc_emit_stmt(McCtx *ctx, ASTNode *stmt) {
                     if (mc_add_local_symbol(ctx, &sym) != 0) return -1;
                 }
                 if (stmt->data.var_decl.init) {
+                    /* R-41: reg<"X"> 初始化不得静默毁掉 RAX（见 mc_emit_preserve_acc_begin）。 */
+                    if (mc_emit_preserve_acc_begin(ctx, reg_id) != 0) return -1;
                     if (mc_emit_expr(ctx, stmt->data.var_decl.init) != 0) return -1;
                     if (reg_id >= 0 && mc_emit_mov_reg_id_from_acc(ctx, reg_id) != 0) return -1;
+                    if (mc_emit_preserve_acc_end(ctx, reg_id) != 0) return -1;
                 }
                 return 0;
             }
@@ -9035,6 +9083,7 @@ static int mc_emit_stmt(McCtx *ctx, ASTNode *stmt) {
                 McSymbol *sym;
                 char reg_name[64];
                 int reg_id;
+                int acc_guard = -1;   /* R-41: 见 mc_emit_preserve_acc_begin */
                 McStructInfo *st = NULL;
                 
                 if (mc_is_struct_init_call(ctx, stmt->data.assignment.right, &st)) {
@@ -9059,13 +9108,32 @@ static int mc_emit_stmt(McCtx *ctx, ASTNode *stmt) {
                     }
                 }
 
+                /* R-41: 左值必须先解析，才能决定要不要保住 RAX。
+                 * 表达式求值以 RAX 为累加器，`mov X, RAX` 之后 RAX 里留的是表达式值，
+                 * 于是 `reg<"rcx"> = 0` 会静默清掉作者刚装好的 RAX。
+                 * 详见 mc_emit_preserve_acc_begin 上方的取证说明。 */
+                acc_guard = -1;
+                if (left_name) {
+                    McSymbol *pre_sym = mc_find_symbol(ctx->local_symbols, ctx->local_symbol_count, left_name);
+                    if (pre_sym && pre_sym->kind == MC_SYM_REG_ALIAS) {
+                        acc_guard = pre_sym->reg_id;
+                    } else if (!pre_sym) {
+                        int pre_id = mc_reg_id_from_name(left_name);
+                        if (pre_id < 0 && mc_parse_reg_pseudo(left_name, reg_name, sizeof(reg_name)) == 0) {
+                            pre_id = mc_reg_id_from_name(reg_name);
+                        }
+                        if (pre_id >= 0) acc_guard = pre_id;
+                    }
+                }
+                if (mc_emit_preserve_acc_begin(ctx, acc_guard) != 0) return -1;
+
                 if (mc_emit_expr(ctx, stmt->data.assignment.right) != 0) return -1;
 
                 if (left_name) {
                     if (mc_parse_reg_pseudo_any(left_name, reg_name, sizeof(reg_name)) == 0) {
                         if (strcmp(reg_name, "ss") == 0) {
                             if (mc_emit_u8(&ctx->code, 0x8E) != 0 || mc_emit_u8(&ctx->code, 0xD0) != 0) return -1; /* mov ss, ax */
-                            return 0;
+                            return mc_emit_preserve_acc_end(ctx, acc_guard);
                         }
                         if (strcmp(reg_name, "cs") == 0) {
                             if (stmt->data.assignment.right &&
@@ -9076,15 +9144,21 @@ static int mc_emit_stmt(McCtx *ctx, ASTNode *stmt) {
                             } else {
                                 ctx->pending_cs_valid = 0;
                             }
-                            return 0;
+                            return mc_emit_preserve_acc_end(ctx, acc_guard);
                         }
                     }
 
                         sym = mc_find_symbol(ctx->local_symbols, ctx->local_symbol_count, left_name);
                         if (sym) {
-                            if (sym->kind == MC_SYM_STACK) return mc_emit_store_acc_to_stack(ctx, sym->stack_offset);
-                            if (sym->kind == MC_SYM_REG_ALIAS) return mc_emit_mov_reg_id_from_acc(ctx, sym->reg_id);
-                            if (sym->kind == MC_SYM_VEC_ALIAS) return 0;
+                            if (sym->kind == MC_SYM_STACK) {
+                                if (mc_emit_store_acc_to_stack(ctx, sym->stack_offset) != 0) return -1;
+                                return mc_emit_preserve_acc_end(ctx, acc_guard);
+                            }
+                            if (sym->kind == MC_SYM_REG_ALIAS) {
+                                if (mc_emit_mov_reg_id_from_acc(ctx, sym->reg_id) != 0) return -1;
+                                return mc_emit_preserve_acc_end(ctx, acc_guard);
+                            }
+                            if (sym->kind == MC_SYM_VEC_ALIAS) return mc_emit_preserve_acc_end(ctx, acc_guard);
                         }
 
                         sym = mc_find_symbol(ctx->global_symbols, ctx->global_symbol_count, left_name);
@@ -9094,19 +9168,26 @@ static int mc_emit_stmt(McCtx *ctx, ASTNode *stmt) {
                             if (mc_emit_u8(&ctx->code, 0x50) != 0) return -1; /* save RHS */
                             if (mc_emit_global_addr(ctx, sym, 0) != 0) return -1;
                             if (mc_emit_u8(&ctx->code, 0x59) != 0) return -1; /* RHS -> RCX */
-                            return mc_emit_store_rcx_to_rax_disp(ctx, 0, width);
+                            if (mc_emit_store_rcx_to_rax_disp(ctx, 0, width) != 0) return -1;
+                            return mc_emit_preserve_acc_end(ctx, acc_guard);
                         }
 
                         reg_id = mc_reg_id_from_name(left_name);
-                    if (reg_id >= 0) return mc_emit_mov_reg_id_from_acc(ctx, reg_id);
+                    if (reg_id >= 0) {
+                        if (mc_emit_mov_reg_id_from_acc(ctx, reg_id) != 0) return -1;
+                        return mc_emit_preserve_acc_end(ctx, acc_guard);
+                    }
 
                     if (mc_parse_reg_pseudo(left_name, reg_name, sizeof(reg_name)) == 0) {
                         reg_id = mc_reg_id_from_name(reg_name);
-                        if (reg_id >= 0) return mc_emit_mov_reg_id_from_acc(ctx, reg_id);
+                        if (reg_id >= 0) {
+                            if (mc_emit_mov_reg_id_from_acc(ctx, reg_id) != 0) return -1;
+                            return mc_emit_preserve_acc_end(ctx, acc_guard);
+                        }
                     }
                 }
 
-                return 0;
+                return mc_emit_preserve_acc_end(ctx, acc_guard);
             }
 
             /* 普通赋值处理 */

@@ -152,6 +152,25 @@ if [ -f "$OUT/compare_scratch.bin" ] && command -v od >/dev/null 2>&1; then
   fi
 fi
 
+# R-41: `reg<"X"> = expr` (X != RAX, X != RSP) must preserve RAX. Before the fix
+# the accumulator was left holding the expression value, so `reg<"rcx"> = 0`
+# silently zeroed an already-loaded RAX (in-guest proof: CPUID.01H ran with
+# EAX = 0 and the capability matrix read 0x6 instead of 0xD).
+if [ -f "$OUT/reg_alias_acc_guard.bin" ] && command -v od >/dev/null 2>&1; then
+  hex=$(od -An -tx1 -v "$OUT/reg_alias_acc_guard.bin" | tr -d ' \n')
+  # push rax ; mov rax,0 ; mov rcx,rax ; pop rax
+  if ! printf '%s' "$hex" | grep -q "5048c7c0000000004889c158"; then
+    FAIL=$((FAIL + 1))
+    FAILURES+=("reg_alias_acc_guard: reg<\"rcx\"> is not RAX-guarded (R-41 regression: RAX silently destroyed)")
+  # and a store to RAX itself must NOT be guarded (pop immediately before it)
+  elif ! printf '%s' "$hex" | grep -q "5848c7c001000000"; then
+    FAIL=$((FAIL + 1))
+    FAILURES+=("reg_alias_acc_guard: reg<\"rax\"> store was needlessly guarded (guard must skip RAX/RSP)")
+  else
+    echo "PASS      positive/reg_alias_acc_guard preserves RAX across reg<> stores (R-41)"
+  fi
+fi
+
 # ── negative ────────────────────────────────────────────────────────────────
 for src in "$CORPUS"/negative/*.ae; do
   [ -e "$src" ] || continue

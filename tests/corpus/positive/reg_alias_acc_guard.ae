@@ -1,0 +1,29 @@
+// R-41 regression lock: `reg<"X"> = expr` must NOT silently destroy RAX.
+//
+// Before the fix the codegen emitted
+//     <expression> -> RAX ; mov X, RAX
+// which leaves RAX holding the *expression value*. So the author's
+//     var q/rcx: reg<"rcx", UInt64> = 0
+//     var q/rax: reg<"rax", UInt64> = 1
+// silently zeroed RAX and the second line could not repair it. Proven in-guest:
+// CPUID.01H executed with EAX = 0 (returning leaf 0's result) and the kernel's
+// CPU capability matrix read 0x6 instead of the true 0xD. The same codegen
+// family produced R-37 (wrmsr operands), R-38 (comparisons eating RCX) and
+// R-39 (`reg<"rax">` reads yielding a per-CPU address).
+//
+// Fix: when the destination is a fixed register that is neither RAX (the value
+// is already there) nor RSP (a pop after `mov rsp, ...` would land on the NEW
+// stack and corrupt a frame the caller just built, e.g. ring3/enter's iretq
+// frame), wrap the expression in `push rax` / `pop rax`.
+//
+// run_compiler_tests.sh asserts the emitted bytes contain
+//     push rax (50) ... mov rcx,rax (48 89 C1) ... pop rax (58)
+// and that the following RAX store is NOT wrapped.
+@entry
+func kernel/entry() {
+    hardware {
+        var q/rcx: reg<"rcx", UInt64> = 0
+        var q/rax: reg<"rax", UInt64> = 1
+        hardware\isa\hlt()
+    }
+}
