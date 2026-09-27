@@ -434,6 +434,44 @@ static int has_entry_decorator(const ASTNode *node) {
  *   "exception" - @gate(type: \exception)
  *   "rom"       - @gate(type: \rom)
  */
+/*
+ * get_gate_error_frame - @gate(type: \interrupt, frame: \error) ?
+ *
+ * 带错误码的向量（#DF/#TS/#NP/#SS/#GP/#PF/#AC/#CP/#VC/#SX）由 CPU 在 RIP 之前
+ * **额外压入 64 位错误码**。因此门的收尾必须在弹完 GPR 之后再 `add rsp, 8`，
+ * 否则 iretq 会把错误码当作 RIP 弹出（R-29 的根因）。
+ *
+ * 顺序很关键：GPR 在错误码**下面**，所以必须"先弹 GPR、再跳错误码、最后 iretq"。
+ * 这也是为什么这件事必须由编译器在收尾里做，而不能留给门体里的最后一条语句。
+ */
+/* @gate(...) 里是否声明了 frame:（任何形态）——只有声明了才保存 GPR。
+ * 抢占 ISR 自行快照 GPR 与入口 RSP，必须保持旧布局，所以这里必须"按门选择"。 */
+static int get_gate_declares_frame(const ASTNode *node) {
+    int i;
+    if (!node || node->type != AST_FUNC_DECL) return 0;
+    if (!node->data.func_decl.attributes) return 0;
+    for (i = 0; i < node->data.func_decl.attr_count; i++) {
+        const char *attr = node->data.func_decl.attributes[i];
+        if (!attr) continue;
+        if (strncmp(attr, "@gate", 5) != 0) continue;
+        if (strstr(attr, "frame:")) return 1;
+    }
+    return 0;
+}
+
+static int get_gate_error_frame(const ASTNode *node) {
+    int i;
+    if (!node || node->type != AST_FUNC_DECL) return 0;
+    if (!node->data.func_decl.attributes) return 0;
+    for (i = 0; i < node->data.func_decl.attr_count; i++) {
+        const char *attr = node->data.func_decl.attributes[i];
+        if (!attr) continue;
+        if (strncmp(attr, "@gate", 5) != 0) continue;
+        if (strstr(attr, "frame:") && strstr(attr, "error")) return 1;
+    }
+    return 0;
+}
+
 static const char* get_gate_type(const ASTNode *node) {
     if (!node || node->type != AST_FUNC_DECL) return NULL;
     if (!node->data.func_decl.attributes) return NULL;
@@ -9878,25 +9916,75 @@ static int mc_emit_function(McCtx *ctx, ASTNode *decl) {
         if (mc_spill_function_params(ctx) != 0) return -1;
     }
 
+    /* ------------------------------------------------------------------
+     * R-24：中断/异常门必须**在任何调用之前**保存通用寄存器。
+     *
+     * 硬件只压中断帧（RIP/CS/RFLAGS[+error]），**不压 GPR**。不做这一步，
+     * 门体里任何函数调用都会覆盖被中断代码的寄存器；等处理函数修好缺页、
+     * iretq "重试"那条指令时，用的就是被踩烂的寄存器 —— T2.4 实测表现为一个
+     * 按需分页的写操作把 0 写到了别处（`got=0x0 want=0x1234...`）。
+     * 计划书 §4.3 原本就要求 15 个 GPR 的完整帧，这里补上。
+     *
+     * 顺序固定为 r15,r14,r13,r12,r11,r10,r9,r8,rbp,rdi,rsi,rdx,rcx,rbx,rax
+     * （共 120 字节）。收尾逆序弹出，因此门体看到的 RSP 与以往一致地指向
+     * "GPR 之下的硬件帧"；`iyabnormal/trap/entry` 的帧偏移随之 +120。
+     * ------------------------------------------------------------------ */
+    int gate_saves_gprs = 0;
+    int gate_error_frame = 0;
+    if (gate_type && (strcmp(gate_type, "interrupt") == 0 ||
+                      strcmp(gate_type, "exception") == 0) &&
+        get_gate_declares_frame(decl)) {
+        static const uint8_t gate_push_bytes[15][2] = {
+            {0x41, 0x57}, {0x41, 0x56}, {0x41, 0x55}, {0x41, 0x54},
+            {0x41, 0x53}, {0x41, 0x52}, {0x41, 0x51}, {0x41, 0x50},
+            {0x55},       {0x57},       {0x56},       {0x52},
+            {0x51},       {0x53},       {0x50}
+        };
+        int gi;
+        gate_saves_gprs = 1;
+        gate_error_frame = get_gate_error_frame(decl);
+        for (gi = 0; gi < 15; gi++) {
+            if (mc_emit_u8(&ctx->code, gate_push_bytes[gi][0]) != 0) return -1;
+            if (gate_push_bytes[gi][1] != 0) {
+                if (mc_emit_u8(&ctx->code, gate_push_bytes[gi][1]) != 0) return -1;
+            }
+        }
+    }
+
     /* 生成函数体 */
     if (decl->data.func_decl.body && mc_emit_stmt(ctx, decl->data.func_decl.body) != 0) return -1;
 
     if (mc_patch_branches(ctx) != 0) return -1;
 
     /* 生成函数后续 */
-    if (gate_type && strcmp(gate_type, "interrupt") == 0) {
+    if (gate_type && (strcmp(gate_type, "interrupt") == 0 ||
+                      strcmp(gate_type, "exception") == 0)) {
         if (!ctx->has_explicit_return) {
-            /* 硬件中断处理后续：IRETQ 返回
-             * IRETQ: 48 CF
-             * x86-64 硬件自动 POPALL（从 PUSHALL by CPU 对应）
-             */
-            if (mc_emit_u8(&ctx->code, 0x48) != 0) return -1;
-            if (mc_emit_u8(&ctx->code, 0xCF) != 0) return -1;
-        }
-    }
-    else if (gate_type && strcmp(gate_type, "exception") == 0) {
-        if (!ctx->has_explicit_return) {
-            /* 异常处理后续：IRETQ 返回 */
+            /* 先逆序弹回 GPR，再（带错误码的向量）跳过错误码，最后 IRETQ。
+             * 次序不能颠倒：GPR 在错误码之下。 */
+            if (gate_saves_gprs) {
+                static const uint8_t gate_pop_bytes[15][2] = {
+                    {0x58},       {0x5B},       {0x59},       {0x5A},
+                    {0x5E},       {0x5F},       {0x5D},       {0x41, 0x58},
+                    {0x41, 0x59}, {0x41, 0x5A}, {0x41, 0x5B}, {0x41, 0x5C},
+                    {0x41, 0x5D}, {0x41, 0x5E}, {0x41, 0x5F}
+                };
+                int pi;
+                for (pi = 0; pi < 15; pi++) {
+                    if (mc_emit_u8(&ctx->code, gate_pop_bytes[pi][0]) != 0) return -1;
+                    if (gate_pop_bytes[pi][1] != 0) {
+                        if (mc_emit_u8(&ctx->code, gate_pop_bytes[pi][1]) != 0) return -1;
+                    }
+                }
+                if (gate_error_frame) {
+                    /* add rsp, 8 */
+                    if (mc_emit_u8(&ctx->code, 0x48) != 0) return -1;
+                    if (mc_emit_u8(&ctx->code, 0x83) != 0) return -1;
+                    if (mc_emit_u8(&ctx->code, 0xC4) != 0) return -1;
+                    if (mc_emit_u8(&ctx->code, 0x08) != 0) return -1;
+                }
+            }
+            /* IRETQ: 48 CF */
             if (mc_emit_u8(&ctx->code, 0x48) != 0) return -1;
             if (mc_emit_u8(&ctx->code, 0xCF) != 0) return -1;
         }
