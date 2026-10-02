@@ -189,6 +189,34 @@ if [ -f "$OUT/unsigned_division.bin" ] && command -v od >/dev/null 2>&1; then
   fi
 fi
 
+# R-53: relational comparison must use the UNSIGNED condition codes.
+#
+# The pre-fix codegen emitted setl/setle/setg/setge (0F 9C/9E/9F/9D), which is a
+# silent wrong answer for any UInt64 operand at or above 2^63 -- addresses, frame
+# numbers, masks and hashes all live up there. Caught for real in AethelOS: the
+# bootstrap-stack window check reported "below the window" AND "above the window"
+# for the same rsp, which is arithmetically impossible.
+#
+# Both halves are asserted: all four unsigned opcodes must be present, and no
+# signed relational setcc may survive. `==`/`!=` are sign-agnostic and untouched.
+if [ -f "$OUT/unsigned_comparison.bin" ] && command -v od >/dev/null 2>&1; then
+  hex=$(od -An -tx1 -v "$OUT/unsigned_comparison.bin" | tr -d ' \n')
+  missing=""
+  for pair in "0f92:<" "0f96:<=" "0f97:>" "0f93:>="; do
+    code="${pair%%:*}"; op="${pair##*:}"
+    printf '%s' "$hex" | grep -q "$code" || missing="$missing '$op'"
+  done
+  if [ -n "$missing" ]; then
+    FAIL=$((FAIL + 1))
+    FAILURES+=("unsigned_comparison: no unsigned setcc for$missing (R-53: comparison is signed)")
+  elif printf '%s' "$hex" | grep -qE "0f9c|0f9e|0f9f|0f9d"; then
+    FAIL=$((FAIL + 1))
+    FAILURES+=("unsigned_comparison: signed relational setcc survived (R-53 regression)")
+  else
+    echo "PASS      positive/unsigned_comparison uses unsigned setcc for < <= > >= (R-53)"
+  fi
+fi
+
 # ── negative ────────────────────────────────────────────────────────────────
 for src in "$CORPUS"/negative/*.ae; do
   [ -e "$src" ] || continue

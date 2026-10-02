@@ -7936,16 +7936,30 @@ static int mc_emit_expr(McCtx *ctx, ASTNode *expr) {
                        strcmp(op, "<") == 0 || strcmp(op, "<=") == 0 ||
                        strcmp(op, ">") == 0 || strcmp(op, ">=") == 0) {
                 uint8_t setcc = 0x94;
-                /* cmp r10, rax —— REX.W+B（r/m=r10），reg=rax。 */
+                /* R-53：关系比较必须用**无符号**条件码。
+                 *
+                 * 旧实现发的是有符号的 setl/setle/setg/setge（0x9C/0x9E/0x9F/0x9D）。
+                 * 对语言里占绝对主导的 UInt64 而言这是**静默算错**：任何 ≥ 2^63 的
+                 * 操作数（地址、物理帧号、位掩码、哈希）都会被当成负数。实测触发点：
+                 * 引导栈迁移的区间校验 `rsp >= 0x50000 && rsp < 0x60000`，在 rsp 恰好
+                 * 等于 0x60000 时被有符号 setl 判成"小于下界"，于是产品自证误报 FAIL。
+                 * 这与 R-25（`÷`/`%` 用 idiv）是同一族缺陷、同一种修法。
+                 *
+                 * `Int64`/`Int32` 这类有符号类型目前同样得到无符号比较，这是本修复的
+                 * 已知代价（与除法的 R-44 同源）：类型定向的比较需要二元算符携带类型
+                 * 信息，归 M1 编译器专项。**在做类型定向之前，不得对有符号类型使用关系
+                 * 比较。**（AethelOS 内核与 AELibrary 均零处使用有符号类型。）
+                 *
+                 * 注意 `==`/`!=` 与符号无关，保持 sete/setne。 */
                 if (mc_is_x64(ctx) && mc_emit_u8(&ctx->code, 0x49) != 0) return -1;
                 if (mc_emit_u8(&ctx->code, 0x39) != 0 || mc_emit_u8(&ctx->code, 0xC2) != 0) return -1;
                 if (mc_emit_u8(&ctx->code, 0x0F) != 0) return -1;
-                if (strcmp(op, "==") == 0) setcc = 0x94;
-                else if (strcmp(op, "!=") == 0) setcc = 0x95;
-                else if (strcmp(op, "<") == 0) setcc = 0x9C;
-                else if (strcmp(op, "<=") == 0) setcc = 0x9E;
-                else if (strcmp(op, ">") == 0) setcc = 0x9F;
-                else if (strcmp(op, ">=") == 0) setcc = 0x9D;
+                if (strcmp(op, "==") == 0) setcc = 0x94;      /* sete  */
+                else if (strcmp(op, "!=") == 0) setcc = 0x95; /* setne */
+                else if (strcmp(op, "<") == 0) setcc = 0x92;  /* setb  (unsigned below) */
+                else if (strcmp(op, "<=") == 0) setcc = 0x96; /* setbe (unsigned below-or-equal) */
+                else if (strcmp(op, ">") == 0) setcc = 0x97;  /* seta  (unsigned above) */
+                else if (strcmp(op, ">=") == 0) setcc = 0x93; /* setae (unsigned above-or-equal) */
                 if (mc_emit_u8(&ctx->code, setcc) != 0) return -1;
                 if (mc_emit_u8(&ctx->code, 0xC0) != 0) return -1;
                 return (mc_emit_u8(&ctx->code, 0x0F) || mc_emit_u8(&ctx->code, 0xB6) || mc_emit_u8(&ctx->code, 0xC0)) ? -1 : 0;

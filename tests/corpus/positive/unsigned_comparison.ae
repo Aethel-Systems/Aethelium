@@ -1,0 +1,41 @@
+// R-53 regression lock: relational comparison must be UNSIGNED.
+//
+// The pre-fix codegen emitted the signed condition codes
+//   `<`  -> setl  (0F 9C)      `<=` -> setle (0F 9E)
+//   `>`  -> setg  (0F 9F)      `>=` -> setge (0F 9D)
+// For the language's dominant type -- UInt64 -- that is a silent wrong answer for
+// any operand >= 2^63: addresses, physical frame numbers, bit masks and hashes all
+// live up there. It was caught for real in AethelOS: the bootstrap-stack range
+// check `rsp >= 0x50000 && rsp < 0x60000` reported BOTH "below the window" and
+// "above the window" for the same rsp (0x60000), which is numerically impossible.
+//
+// Post-fix bytes: `cmp r10,rax` then setb/setbe/seta/setae
+//   `c8` -> setb  (0F 92)      `<=` -> setbe (0F 96)
+//   `>`  -> seta  (0F 97)      `>=` -> setae (0F 93)
+// run_compiler_tests.sh asserts all four unsigned opcodes are present and that no
+// signed relational setcc survives. `==`/`!=` (sete/setne) are sign-agnostic and
+// are deliberately not constrained.
+@entry
+func kernel/entry() {
+    hardware {
+        var a: UInt64 = 0xFFFFFFFFFFFFF000
+        var b: UInt64 = 0x1000
+        var c: UInt64 = 0
+        if a < b {
+            c = c | 1
+        }
+        if a <= b {
+            c = c | 2
+        }
+        if a > b {
+            c = c | 4
+        }
+        if a >= b {
+            c = c | 8
+        }
+        if c == 0 {
+            hardware\isa\hlt()
+        }
+        hardware\isa\hlt()
+    }
+}
