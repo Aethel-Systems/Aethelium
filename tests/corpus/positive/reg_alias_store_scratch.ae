@@ -1,0 +1,135 @@
+// R-47 regression lock: a live `reg<"X">` binding must survive an lvalue store.
+//
+// Every lvalue store (global struct field, `[index]`, plain global) moves the
+// already-evaluated right-hand side off the stack into memory with
+//
+//     <value> -> RAX ; push rax ; <address> -> RAX ; pop SCRATCH ; mov [rax], SCRATCH
+//
+// Two things in that sequence are hostile to a live `reg<"X">` binding:
+//
+//   * it needs a scratch register, and it used to be hard-coded to RCX
+//     (`pop rcx`). `var v: reg<"rcx", UInt64>` aliases the *physical* RCX, and the
+//     codegen for reading `reg<"rcx">` is exactly one `mov rax, rcx` -- so the
+//     next read returned the previous store's value instead of the hardware
+//     register;
+//   * it destroys RAX (which ends up holding the destination address), and the
+//     codegen for reading `reg<"rax">` is `mov rax, rax` -- so a `reg<"rax">`
+//     binding was destroyed by any preceding store.
+//
+// In AethelOS both happened at once: `RAX` carries the incoming EightCC intent
+// and `RCX` carries SYSCALL's return RIP, so the store that captured the return
+// RIP destroyed the intent, and the later `g/cpu/0\syscall/intent = intent/reg`
+// stored the previous store's destination address -- a kernel address. `sysretq`
+// then returned to it (#PF -> #DF); the ICC entry died with #DB in the same way.
+//
+// Fix:
+//   * the store scratch is chosen outside the set of registers the function has
+//     bound with `reg<"X">`. The pool is {RCX, R10} -- the two registers this
+//     backend already uses as expression scratch -- so the ICC four-register
+//     matrix inputs (RAX/RDI/RSI/RDX) are never touched;
+//   * if both are bound the store keeps RCX but saves and restores it;
+//   * a live-bound RAX is protected around the whole assignment statement
+//     (`push rax` / `pop rax`), so no store can destroy it.
+//
+// run_compiler_tests.sh asserts, byte for byte:
+//   * probe one   (RCX bound)         -> `pop r10 (41 5a) ; mov [rax+0], r10
+//                                        (4c 89 50 00)` right before the clean
+//                                        `mov rax, rcx` (48 8b c1) read;
+//   * probe two   (RCX and R10 bound) -> the RCX protection precedes the value
+//                                        save (51 50 ..) and the store is followed
+//                                        by the binding restore (59 48 89 48 00 59)
+//                                        before the same clean read;
+//   * probe widths                    -> the R10 store is correctly REX-encoded for
+//                                        UInt8/UInt16/UInt32/UInt64 fields;
+//   * probe both  (RAX and RCX bound) -> each store restores RAX (`.. 4c 89 50 00
+//                                        58`) and the `reg<"rax">` read happens while
+//                                        RAX is intact (`58 50 48 8b c0`), in both
+//                                        statement orders;
+//   * and the old `pop rcx ; mov [rax+0], rcx` clobber is gone.
+@packed
+struct R47/Cell {
+    byte: UInt8
+    word: UInt16
+    dword: UInt32
+    qword: UInt64
+}
+
+@packed
+struct R47/Both {
+    from/rax: UInt64
+    from/rcx: UInt64
+}
+
+var g/r47/cell: R47/Cell
+var g/r47/both: R47/Both
+
+// RCX is bound: the store must step over it and use R10.
+@entry
+func r47/probe/one() {
+    hardware {
+        var bind/rcx: reg<"rcx", UInt64>
+        g/r47/cell\qword = cast<UInt64>(&g/r47/cell)
+        g/r47/cell\qword = bind/rcx
+    }
+}
+
+// RCX and R10 are both bound: every candidate is taken, so the store must keep
+// RCX and hand it back with push/pop -- a live binding must still survive.
+func r47/probe/two() {
+    hardware {
+        var bind/rcx: reg<"rcx", UInt64>
+        var bind/r10: reg<"r10", UInt64>
+        g/r47/cell\qword = cast<UInt64>(&g/r47/cell)
+        g/r47/cell\qword = bind/rcx
+    }
+}
+
+// Every field width goes through the same scratch selection, so the REX encoding
+// of the R10 store is part of the lock.
+func r47/probe/widths() {
+    hardware {
+        var bind/rcx: reg<"rcx", UInt64>
+        g/r47/cell\byte = 0x12
+        g/r47/cell\word = 0x1234
+        g/r47/cell\dword = 0x12345678
+        g/r47/cell\qword = bind/rcx
+    }
+}
+
+// The exact AethelOS shape: RAX (intent) and RCX (return RIP) are both live while
+// RCX is stored first. The store must not destroy RAX, and the later
+// `mov rax, rax` read of the RAX binding must still see the hardware RAX.
+func r47/probe/both() {
+    hardware {
+        var bind/rax: reg<"rax", UInt64>
+        var bind/rcx: reg<"rcx", UInt64>
+        g/r47/both\from/rcx = bind/rcx
+        g/r47/both\from/rax = bind/rax
+    }
+}
+
+// ... and the mirror order, because "no emission order works" was the R-47
+// symptom: with the binding protected, both orders capture bit-exact values.
+func r47/probe/both/reverse() {
+    hardware {
+        var bind/rax: reg<"rax", UInt64>
+        var bind/rcx: reg<"rcx", UInt64>
+        g/r47/both\from/rax = bind/rax
+        g/r47/both\from/rcx = bind/rcx
+    }
+}
+
+// A `reg<"rsp"> = ...` assignment moves the stack pointer itself, so it must NOT
+// be bracketed by the live-RAX guard: the `pop rax` would land on the NEW stack
+// (R-52). The statement after it is a normal store, so it must still be guarded --
+// which is what makes the assertion below non-vacuous.
+func r47/probe/rsp() {
+    hardware {
+        var bind/rax: reg<"rax", UInt64>
+        var new/stack: UInt64 = 0x60000
+        g/r47/cell\qword = bind/rax
+        reg<"rsp"> = new/stack
+        var here/rsp: reg<"rsp", UInt64>
+        g/r47/cell\qword = here/rsp
+    }
+}

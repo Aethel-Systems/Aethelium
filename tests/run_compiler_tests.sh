@@ -217,6 +217,68 @@ if [ -f "$OUT/unsigned_comparison.bin" ] && command -v od >/dev/null 2>&1; then
   fi
 fi
 
+# R-47: a live `reg<"X">` binding must survive an lvalue store.
+#
+# The store sequence is
+#     <value> -> RAX ; push rax ; <address> -> RAX ; pop SCRATCH ; mov [rax], SCRATCH
+# and it is hostile to a live `reg<"X">` binding in two ways: SCRATCH used to be
+# hard-coded to RCX (`reg<"rcx">` aliases the physical RCX, whose read is exactly
+# `mov rax, rcx`), and RAX itself is destroyed (it ends up holding the destination
+# address, while the read of `reg<"rax">` is a bare `mov rax, rax`). In AethelOS
+# both bit at once -- RAX carried the EightCC intent, RCX carried SYSCALL's return
+# RIP -- so the store that captured the return RIP destroyed the intent, and the
+# later `g/cpu/0\syscall/intent = intent/reg` saved the previous store's address:
+# a kernel address. sysretq returned to it (#PF -> #DF).
+#
+# The corpus file holds five probes. All halves are asserted:
+#   * the RCX-clobbering form `59 48 89 48 00 48 8b c1` must be gone;
+#   * a bound RCX is stepped over with R10 (`41 5a ; 4c 89 50 00`) and the clean
+#     `mov rax, rcx` read still follows;
+#   * when RCX *and* R10 are bound, RCX is protected before the value is saved
+#     (`51 50 ..`) and restored before the read (`59 48 89 48 00 59 48 8b c1`);
+#   * the R10 store is REX-encoded for UInt8/UInt16/UInt32 fields too;
+#   * a live-bound RAX is restored by the store (`4c 89 50 00 58`) and the
+#     `reg<"rax">` read then sees an intact RAX (`58 50 48 8b c0`) -- i.e. the
+#     intent survives the store that captures the return RIP, in both orders;
+#   * a `reg<"rsp"> = ...` write is NOT bracketed (`48 89 c4 50 48 8b c4`: the
+#     stack-pointer write is followed by the next statement's guard, not by a
+#     `pop rax`), while the statement after it still is.
+if [ -f "$OUT/reg_alias_store_scratch.bin" ] && command -v od >/dev/null 2>&1; then
+  hex=$(od -An -tx1 -v "$OUT/reg_alias_store_scratch.bin" | tr -d ' \n')
+  if printf '%s' "$hex" | grep -q "5948894800488bc1"; then
+    FAIL=$((FAIL + 1))
+    FAILURES+=("reg_alias_store_scratch: the store before the reg<\"rcx\"> read still pops into RCX (R-47 regression: a live RCX binding is destroyed)")
+  elif ! printf '%s' "$hex" | grep -q "415a4c895000488bc1"; then
+    FAIL=$((FAIL + 1))
+    FAILURES+=("reg_alias_store_scratch: no 'pop r10; mov [rax],r10' before 'mov rax,rcx' (R-47: the store scratch did not step over the RCX binding)")
+  elif ! printf '%s' "$hex" | grep -q "5150488d05"; then
+    FAIL=$((FAIL + 1))
+    FAILURES+=("reg_alias_store_scratch: the all-bound store did not protect RCX before saving the value (R-47: the fallback is missing)")
+  elif ! printf '%s' "$hex" | grep -q "594889480059488bc1"; then
+    FAIL=$((FAIL + 1))
+    FAILURES+=("reg_alias_store_scratch: the all-bound store did not restore RCX before the reg<\"rcx\"> read (R-47: the fallback lost the live binding)")
+  elif ! printf '%s' "$hex" | grep -q "415a44885000" \
+    || ! printf '%s' "$hex" | grep -q "415a6644895000" \
+    || ! printf '%s' "$hex" | grep -q "415a44895000"; then
+    FAIL=$((FAIL + 1))
+    FAILURES+=("reg_alias_store_scratch: R10 store is not REX-encoded for UInt8/UInt16/UInt32 fields (R-47: 8/16/32-bit stores lost the protection)")
+  elif ! printf '%s' "$hex" | grep -q "415a4c89500058"; then
+    FAIL=$((FAIL + 1))
+    FAILURES+=("reg_alias_store_scratch: a store did not restore a live-bound RAX (R-47: the store destroyed the reg<\"rax\"> binding)")
+  elif ! printf '%s' "$hex" | grep -q "5850488bc0"; then
+    FAIL=$((FAIL + 1))
+    FAILURES+=("reg_alias_store_scratch: the reg<\"rax\"> read did not see an intact RAX (R-47/R-39: the saved intent is the previous store's address)")
+  elif printf '%s' "$hex" | grep -q "4889c458"; then
+    FAIL=$((FAIL + 1))
+    FAILURES+=("reg_alias_store_scratch: a reg<\"rsp\"> write is bracketed by push rax/pop rax (R-52: the pop lands on the new stack)")
+  elif ! printf '%s' "$hex" | grep -q "4889c450488bc4"; then
+    FAIL=$((FAIL + 1))
+    FAILURES+=("reg_alias_store_scratch: the store after the reg<\"rsp\"> write is not guarded (R-47: the assertion is not inspecting the statements)")
+  else
+    echo "PASS      positive/reg_alias_store_scratch keeps the store scratch off every bound reg<> (R-47)"
+  fi
+fi
+
 # ── negative ────────────────────────────────────────────────────────────────
 for src in "$CORPUS"/negative/*.ae; do
   [ -e "$src" ] || continue

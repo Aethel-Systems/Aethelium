@@ -1841,6 +1841,11 @@ typedef struct {
     size_t struct_cap;
     int pending_cs_valid;
     uint16_t pending_cs_selector;
+    /* R-47: bit i is set once the current function has bound physical register i
+     * with a `reg<"X">` declaration (or a bare `reg<"X"> = ...` store). The
+     * lvalue-store sequences must never use a bound register as their scratch.
+     * The set is per-function and conservative: a binding is never removed. */
+    uint32_t bound_reg_mask;
     int32_t stack_allocated;
     int32_t planned_local_bytes;
     int target_format;
@@ -2476,6 +2481,169 @@ static int mc_emit_store_rcx_to_rax_disp(McCtx *ctx, int32_t disp, uint32_t widt
     }
 }
 
+/* ===========================================================================
+ * R-47: a live `reg<"X">` binding must survive the lvalue-store sequences.
+ *
+ * Every lvalue store moves the already-evaluated right-hand side off the stack
+ * into memory with
+ *
+ *     <value> -> RAX ; push rax ; <address> -> RAX ; pop SCRATCH ; mov [rax], SCRATCH
+ *
+ * That sequence needs one general-purpose scratch register, and it used to be
+ * hard-coded to RCX (`pop rcx`; `mov [rax], rcx`). But `var v: reg<"rcx", UInt64>`
+ * aliases the *physical* RCX, so the store silently destroyed a live binding: the
+ * next `mov rax, rcx` -- the codegen for reading `reg<"rcx">` -- then yielded the
+ * value of the previous store instead of the hardware register. In AethelOS that
+ * turned
+ *
+ *     var ret/rip: reg<"rcx", UInt64>
+ *     g/cpu/0\syscall/rcx = ret/rip      // must capture SYSCALL's return RIP
+ *
+ * into "store the address of a global", and `sysretq` returned to that kernel
+ * address (#PF -> #DF, R-47). The same hazard applies to ANY bound register, so
+ * the scratch is chosen outside the set of registers this function has bound.
+ *
+ * Scope: these two helpers serve all four `mc_emit_store_rcx_to_rax_disp` call
+ * sites (global struct path, `[index]`, member/field, plain global). Registers
+ * that are bound are skipped, in a fixed preference order, so the emitted bytes
+ * are unchanged for every function that binds nothing (all pre-existing corpus
+ * and ISA goldens). If every candidate is bound the sequence keeps RCX but hands
+ * it back with `push rcx` / `pop rcx`, so a live binding is never lost.
+ *
+ * The candidate pool is deliberately just {RCX, R10}: the two registers this
+ * backend already uses as expression scratch (RCX for arithmetic/logic, R10 for
+ * comparisons since R-38). Adding RDX/RDI/RSI would destroy the ICC four-register
+ * matrix inputs (`RAX`=EightCC, `RDI`=op1, `RSI`=ctrl, `RDX`=op2) at exactly the
+ * point where `syscall/entry` has not saved them yet; adding RBX/R8-R15 would be
+ * new scratch pressure on the registers the ICC ABI reserves.
+ *
+ * Not covered here (same defect family, different site, registered separately):
+ * RAX is the accumulator plus the address base, so a live `reg<"rax">` binding
+ * still cannot survive a store/expression (R-39), and the arithmetic/shift
+ * scratch helpers still borrow RCX inside an expression (R-38 family).
+ * =========================================================================== */
+static int mc_reg_is_bound(const McCtx *ctx, int reg_id) {
+    if (!ctx || reg_id < 0 || reg_id > 15) return 0;
+    return (ctx->bound_reg_mask & (1u << reg_id)) != 0;
+}
+
+static void mc_note_reg_binding(McCtx *ctx, int reg_id) {
+    if (!ctx || reg_id < 0 || reg_id > 15) return;
+    ctx->bound_reg_mask |= (1u << reg_id);
+}
+
+/* Width-preserving `mov [rax+disp], src` for the scratch registers the store
+ * sequences may use, including R8-R15 (REX.R) so that R10 is encodable for every
+ * field width. REX.B is never needed: the base is always RAX. */
+static int mc_emit_store_scratch_to_rax_disp(McCtx *ctx, int src_reg_id, int32_t disp, uint32_t width) {
+    uint8_t rex_r = (src_reg_id > 7) ? 0x04 : 0x00;
+    uint8_t modrm;
+    if (!ctx || !mc_is_x64(ctx)) return -1;
+    if (src_reg_id < 0 || src_reg_id > 15) return -1;
+    modrm = (uint8_t)((src_reg_id & 0x7) << 3);  /* rm = 000 = [rax] */
+    switch (width) {
+        case 1:
+            /* SPL/BPL/SIL/DIL (4-7) and R8B-R15B need a REX to avoid AH/CH/DH/BH. */
+            if (src_reg_id > 3) {
+                if (mc_emit_u8(&ctx->code, (uint8_t)(0x40 | rex_r)) != 0) return -1;
+            }
+            if (mc_emit_u8(&ctx->code, 0x88) != 0) return -1;
+            break;
+        case 2:
+            if (mc_emit_u8(&ctx->code, 0x66) != 0) return -1;
+            if (src_reg_id > 7 && mc_emit_u8(&ctx->code, (uint8_t)(0x40 | rex_r)) != 0) return -1;
+            if (mc_emit_u8(&ctx->code, 0x89) != 0) return -1;
+            break;
+        case 4:
+            if (src_reg_id > 7 && mc_emit_u8(&ctx->code, (uint8_t)(0x40 | rex_r)) != 0) return -1;
+            if (mc_emit_u8(&ctx->code, 0x89) != 0) return -1;
+            break;
+        case 8:
+        default:
+            if (mc_emit_u8(&ctx->code, (uint8_t)(0x48 | rex_r)) != 0) return -1;
+            if (mc_emit_u8(&ctx->code, 0x89) != 0) return -1;
+            break;
+    }
+    if (disp >= -128 && disp <= 127) return mc_emit_modrm_disp8(&ctx->code, modrm, disp);
+    return mc_emit_modrm_disp32(&ctx->code, modrm, disp);
+}
+
+static int mc_emit_pop_reg_id(McCtx *ctx, int reg_id) {
+    if (!ctx || !mc_is_x64(ctx) || reg_id < 0 || reg_id > 15) return -1;
+    if (reg_id > 7 && mc_emit_u8(&ctx->code, 0x41) != 0) return -1;   /* REX.B */
+    return mc_emit_u8(&ctx->code, (uint8_t)(0x58 | (reg_id & 0x7)));
+}
+
+/* ---------------------------------------------------------------------------
+ * R-47 store guard: the three calls bracket the emission of an lvalue store.
+ *
+ *   mc_store_guard_begin(ctx, &g);            // before the right-hand side
+ *       <value> -> RAX
+ *       push rax                              // save the value
+ *       <address> -> RAX
+ *   mc_store_guard_commit(ctx, &g, disp, w);  // pop the value, move it to memory
+ *   mc_store_guard_end(ctx, &g);              // restore anything we protected
+ *
+ * The sequence destroys RAX (it ends up holding the destination address) and
+ * needs a scratch register to carry the value into memory. Both are hazards for a
+ * live `reg<"X">` binding:
+ *
+ *   * RCX (or whatever scratch is picked) must not be a bound register, so the
+ *     scratch is chosen outside `bound_reg_mask`;
+ *   * RAX is destroyed by every store, so if `reg<"rax">` is live-bound the whole
+ *     sequence is wrapped in `push rax` / `pop rax`.
+ *
+ * The RAX guard is what makes the AethelOS entry possible at all: `RAX` carries
+ * the incoming EightCC intent while `RCX` carries SYSCALL's return RIP, and the
+ * store that captures RCX must not destroy RAX on its way. Without it, the later
+ * `g/cpu/0\syscall/intent = intent/reg` (a `mov rax, rax` read) stored the
+ * previous store's destination address -- a kernel address (R-39/R-47).
+ *
+ * If every candidate scratch is bound as well, RCX is saved and restored around
+ * the sequence instead (`push rcx` in begin, `pop rcx` in end): a live binding is
+ * never destroyed no matter how many registers the function binds.
+ * ------------------------------------------------------------------------- */
+typedef struct {
+    int rcx_guarded;   /* no scratch was free: RCX was pushed; end must pop it */
+    int scratch;       /* register that carries the value, or -1 to use RCX */
+} McStoreGuard;
+
+static int mc_store_guard_begin(McCtx *ctx, McStoreGuard *g) {
+    static const int candidates[] = { 1 /*rcx*/, 10 /*r10*/ };
+    size_t i;
+    if (!ctx || !g) return -1;
+    g->rcx_guarded = 0;
+    g->scratch = -1;
+    if (!mc_is_x64(ctx)) return 0;   /* 16/32-bit keeps the historical RCX scratch */
+    for (i = 0; i < sizeof(candidates) / sizeof(candidates[0]); i++) {
+        if (mc_reg_is_bound(ctx, candidates[i])) continue;
+        g->scratch = candidates[i];
+        break;
+    }
+    if (g->scratch < 0) {
+        if (mc_emit_u8(&ctx->code, 0x51) != 0) return -1;   /* push rcx: protect the binding */
+        g->rcx_guarded = 1;
+    }
+    return 0;
+}
+
+/* `pop SCRATCH ; mov [rax+disp], SCRATCH`. RAX must already hold the address. */
+static int mc_store_guard_commit(McCtx *ctx, const McStoreGuard *g, int32_t disp, uint32_t width) {
+    if (!ctx || !g) return -1;
+    if (g->scratch < 0) {
+        if (mc_emit_u8(&ctx->code, 0x59) != 0) return -1;   /* pop rcx (value) */
+        return mc_emit_store_rcx_to_rax_disp(ctx, disp, width);
+    }
+    if (mc_emit_pop_reg_id(ctx, g->scratch) != 0) return -1;
+    return mc_emit_store_scratch_to_rax_disp(ctx, g->scratch, disp, width);
+}
+
+static int mc_store_guard_end(McCtx *ctx, const McStoreGuard *g) {
+    if (!ctx || !g) return -1;
+    if (g->rcx_guarded && mc_emit_u8(&ctx->code, 0x59) != 0) return -1;   /* restore live RCX */
+    return 0;
+}
+
 static const char *mc_trim_type_prefixes(const char *type_name) {
     while (type_name && *type_name == ' ') type_name++;
     if (!type_name) return NULL;
@@ -2644,6 +2812,8 @@ static void mc_reset_locals(McCtx *ctx) {
     ctx->stack_allocated = 0;
     ctx->planned_local_bytes = 0;
     ctx->uefi_system_table_offset = 0;
+    /* R-47: `reg<"X">` bindings are function-scoped; start each function clean. */
+    ctx->bound_reg_mask = 0;
 }
 
 static McStructInfo *mc_find_struct(McCtx *ctx, const char *name) {
@@ -8641,7 +8811,66 @@ static int mc_emit_expr(McCtx *ctx, ASTNode *expr) {
     }
 }
 
+static int mc_emit_stmt_inner(McCtx *ctx, ASTNode *stmt);
+
+/* R-47: a live `reg<"rax">` binding must survive a statement.
+ *
+ * RAX is the code generator's accumulator: every right-hand side is evaluated
+ * into it, and every lvalue store also uses it as the destination-address
+ * register. `var v: reg<"rax", UInt64>` aliases the *physical* RAX, so without
+ * protection the binding was already destroyed by the time a later
+ * `g/struct\field = v` read (`mov rax, rax`) ran, and the program stored whatever
+ * RAX happened to hold -- in AethelOS the destination address of the previous
+ * store, i.e. a kernel address (R-39/R-47).
+ *
+ * Wrap every assignment that does NOT target the RAX binding itself in
+ * `push rax` / `pop rax`. An assignment to `reg<"rax">` is excluded because there
+ * the write *is* the update of the binding. The guard lives at statement level
+ * rather than in the store helper because inside `hardware { }` blocks the
+ * right-hand side is evaluated before the store is classified, and because every
+ * early return of those hardware-write paths has to be covered.
+ */
+static int mc_assignment_targets_reg_binding(McCtx *ctx, const ASTNode *stmt) {
+    const char *left_name;
+    char reg_name[64];
+    McSymbol *sym;
+    int target_id = -1;
+    if (!ctx || !stmt || stmt->type != AST_ASSIGNMENT || !stmt->data.assignment.left) return 0;
+    if (stmt->data.assignment.left->type != AST_IDENT) return 0;
+    left_name = stmt->data.assignment.left->data.ident.name;
+    if (!left_name) return 0;
+    sym = mc_find_symbol(ctx->local_symbols, ctx->local_symbol_count, left_name);
+    if (sym) {
+        if (sym->kind != MC_SYM_REG_ALIAS) return 0;
+        target_id = sym->reg_id;
+    } else if (mc_parse_reg_pseudo_any(left_name, reg_name, sizeof(reg_name)) == 0) {
+        target_id = mc_reg_id_from_name(reg_name);
+    } else {
+        target_id = mc_reg_id_from_name(left_name);
+    }
+    /* Skip the guard whenever the assignment writes a physical register:
+     *   * `reg<"rax"> = ...` IS the update of the RAX binding, so a pop would
+     *     undo the write;
+     *   * `reg<"rsp"> = ...` moves the stack pointer itself, so a push/pop pair
+     *     around it would land the pop on the new stack (R-52);
+     *   * for every other `reg<"X"> = expr` the R-41 accumulator guard already
+     *     emits exactly this push rax / pop rax around the expression. */
+    return target_id >= 0;
+}
+
 static int mc_emit_stmt(McCtx *ctx, ASTNode *stmt) {
+    int guard_rax;
+    if (!ctx || !stmt) return 0;
+    guard_rax = (stmt->type == AST_ASSIGNMENT) && mc_is_x64(ctx) &&
+                mc_reg_is_bound(ctx, 0 /*rax*/) &&
+                !mc_assignment_targets_reg_binding(ctx, stmt);
+    if (!guard_rax) return mc_emit_stmt_inner(ctx, stmt);
+    if (mc_emit_u8(&ctx->code, 0x50) != 0) return -1;   /* push rax: protect the binding */
+    if (mc_emit_stmt_inner(ctx, stmt) != 0) return -1;
+    return mc_emit_u8(&ctx->code, 0x58);                /* pop rax */
+}
+
+static int mc_emit_stmt_inner(McCtx *ctx, ASTNode *stmt) {
     int l_else, l_end, l_loop, l_break;
     int i;
     if (!ctx || !stmt) return 0;
@@ -8787,6 +9016,8 @@ static int mc_emit_stmt(McCtx *ctx, ASTNode *stmt) {
                 if (reg_id >= 0) {
                     sym.kind = MC_SYM_REG_ALIAS;
                     sym.reg_id = reg_id;
+                    /* R-47: X is now a live alias of physical register X. */
+                    mc_note_reg_binding(ctx, reg_id);
                 } else {
                     sym.kind = MC_SYM_VEC_ALIAS;
                     sym.vec_reg_id = vec_reg_id;
@@ -9077,37 +9308,49 @@ static int mc_emit_stmt(McCtx *ctx, ASTNode *stmt) {
                     McSymbol *gsym = mc_find_symbol(ctx->global_symbols, ctx->global_symbol_count, access_global_path);
                     if (gsym && gsym->kind == MC_SYM_GLOBAL) {
                         uint32_t width = mc_type_size_from_name(ctx, gsym->type_name);
+                        McStoreGuard sg;
                         if (width == 0 || width > 8) width = 8;
+                        if (mc_store_guard_begin(ctx, &sg) != 0) return -1;
                         if (!right_emitted && stmt->data.assignment.right && mc_emit_expr(ctx, stmt->data.assignment.right) != 0) return -1;
                         if (mc_emit_u8(&ctx->code, 0x50) != 0) return -1;
                         if (mc_emit_global_addr(ctx, gsym, 0) != 0) return -1;
-                        if (mc_emit_u8(&ctx->code, 0x59) != 0) return -1;
-                        return mc_emit_store_rcx_to_rax_disp(ctx, 0, width);
+                        if (mc_store_guard_commit(ctx, &sg, 0, width) != 0) return -1;
+                        return mc_store_guard_end(ctx, &sg);
                     }
                 }
                 if (stmt->data.assignment.left->data.access.member &&
                     strcmp(stmt->data.assignment.left->data.access.member, "[index]") == 0 &&
                     stmt->data.assignment.left->data.access.index_expr) {
                     uint32_t elem_size = mc_access_index_elem_size(ctx, stmt->data.assignment.left);
+                    McStoreGuard sg;
+                    if (mc_store_guard_begin(ctx, &sg) != 0) return -1;
                     if (stmt->data.assignment.right && mc_emit_expr(ctx, stmt->data.assignment.right) != 0) return -1;
                     if (mc_emit_u8(&ctx->code, 0x50) != 0) return -1; /* value */
                     if (mc_emit_indexed_address(ctx, stmt->data.assignment.left) != 0) {
+                        /* unresolved lvalue: drop the saved value, restore the guards
+                         * (the old code left both on the stack), keep the pipeline
+                         * alive and report success as before. */
+                        if (mc_emit_u8(&ctx->code, 0x58) != 0) return -1;
+                        if (mc_store_guard_end(ctx, &sg) != 0) return -1;
                         return 0;
-                    } /* unresolved lvalue: ignore store to keep pipeline alive */
-                    if (mc_emit_u8(&ctx->code, 0x59) != 0) return -1; /* value -> RCX */
-                    return mc_emit_store_rcx_to_rax_disp(ctx, 0, elem_size);
+                    }
+                    if (mc_store_guard_commit(ctx, &sg, 0, elem_size) != 0) return -1;
+                    return mc_store_guard_end(ctx, &sg);
                 }
 
                 {
                     const char *field_type = NULL;
                     uint32_t field_size = 0;
+                    McStoreGuard sg;
+                    if (mc_store_guard_begin(ctx, &sg) != 0) return -1;
                     if (!right_emitted && stmt->data.assignment.right && mc_emit_expr(ctx, stmt->data.assignment.right) != 0) return -1;
                     if (mc_emit_u8(&ctx->code, 0x50) != 0) return -1; /* save value in RAX */
                     if (mc_emit_address_of_access(ctx, stmt->data.assignment.left, &field_type, &field_size) == 0) {
-                        if (mc_emit_u8(&ctx->code, 0x59) != 0) return -1; /* restore value into RCX */
-                        return mc_emit_store_rcx_to_rax_disp(ctx, 0, field_size);
+                        if (mc_store_guard_commit(ctx, &sg, 0, field_size) != 0) return -1;
+                        return mc_store_guard_end(ctx, &sg);
                     }
                     if (mc_emit_u8(&ctx->code, 0x58) != 0) return -1; /* discard saved value on unresolved lvalue */
+                    if (mc_store_guard_end(ctx, &sg) != 0) return -1;
                 }
             }
             
@@ -9197,11 +9440,18 @@ static int mc_emit_stmt(McCtx *ctx, ASTNode *stmt) {
                         sym = mc_find_symbol(ctx->global_symbols, ctx->global_symbol_count, left_name);
                         if (sym && sym->kind == MC_SYM_GLOBAL) {
                             uint32_t width = mc_type_size_from_name(ctx, sym->type_name);
+                            McStoreGuard sg;
                             if (width == 0 || width > 8) width = 8;
+                            /* The right-hand side was already evaluated above (its value is
+                             * in RAX), so only the scratch protection can still apply here.
+                             * Keep the RAX guard anyway: it costs nothing when RAX is not
+                             * bound and it leaves RAX holding the expression value instead
+                             * of the destination address. */
+                            if (mc_store_guard_begin(ctx, &sg) != 0) return -1;
                             if (mc_emit_u8(&ctx->code, 0x50) != 0) return -1; /* save RHS */
                             if (mc_emit_global_addr(ctx, sym, 0) != 0) return -1;
-                            if (mc_emit_u8(&ctx->code, 0x59) != 0) return -1; /* RHS -> RCX */
-                            if (mc_emit_store_rcx_to_rax_disp(ctx, 0, width) != 0) return -1;
+                            if (mc_store_guard_commit(ctx, &sg, 0, width) != 0) return -1;
+                            if (mc_store_guard_end(ctx, &sg) != 0) return -1;
                             return mc_emit_preserve_acc_end(ctx, acc_guard);
                         }
 
@@ -9215,6 +9465,9 @@ static int mc_emit_stmt(McCtx *ctx, ASTNode *stmt) {
                         reg_id = mc_reg_id_from_name(reg_name);
                         if (reg_id >= 0) {
                             if (mc_emit_mov_reg_id_from_acc(ctx, reg_id) != 0) return -1;
+                            /* R-47: a bare `reg<"X"> = ...` binds X just as a declaration does,
+                             * so later store sequences must keep their scratch off X. */
+                            mc_note_reg_binding(ctx, reg_id);
                             return mc_emit_preserve_acc_end(ctx, acc_guard);
                         }
                     }
