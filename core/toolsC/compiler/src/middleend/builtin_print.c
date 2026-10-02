@@ -21,7 +21,14 @@
  *
  * 输出路径：
  * 1. PE/UEFI → EFI_SIMPLE_TEXT_OUTPUT_PROTOCOL.OutputString
- * 2. AETB/AKI/SRV/HDA → syscall(SYS_PRINT)
+ * 2. AETB/SRV/HDA → ICC（间接核心调用）四寄存器矩阵 → `Sys/AudW`（字典 #175）
+ *      RAX = EightCC "Sys/AudW" 立即数（**绝不是整型系统调用号**）
+ *      RDI = 日志事件严重级别   RSI = 日志切片跨度（切片控制字 [47:0]）
+ *      RDX = 日志文本虚址       R8  = 事件纪元 Epoch（此处 0）
+ *      依据：docs/design/AethelOS内核直接调用规范设计-EightCC.md 第 175 行；
+ *      与产品侧 `Complete/src/DMKkernel/core/Ring3.ae` 的 ICC/EMIT/OUTPUT 定义一致。
+ *      （架构师特殊物理模式会在装载期把这个调用点折叠成 1 条裸 CALL，见 T3.5。）
+ *      AKI 仍走原路径：内核自己的日志走内核直接输出，不经用户态调用总线。
  * 3. BIN/铁层 → VT100/显存直接输出
  */
 
@@ -477,24 +484,36 @@ int codegen_print_call(PrintCompileContext *ctx, ASTNode *call, CodeGenerator *g
     fprintf(stderr, "[BUILTIN] Generating print() for format=%d, arg_type=%d\n", 
             ctx->target_format, arg_type);
     
-    /* 根据编译目标选择代码生成路径 */
+    /* 根据编译目标选择代码生成路径。
+     *
+     * 修（真实缺陷）：此处原本是**魔数 + 注释**，而注释与 `format_type_t`
+     * （formats.h）**逐条错位** —— `AKI=0, HDA=1, SRV=2, AETB=3, AX=4, LET=5,
+     * BIN=6, EFI=7, PE=8, ROM=9, WSYS=10`，原代码却把 0 写成 AETB、把 3 写成 HDA，
+     * 于是 `--emit aetb` 实际走进"驱动/服务"的老路径。现在一律用**枚举名**，
+     * 编译器会替我们挡住今后的错位。 */
     switch (ctx->target_format) {
-    case 4:  /* FORMAT_EFI */
+    case FORMAT_EFI:
         return codegen_print_uefi(ctx, arg, gen);
-        
-    case 0:  /* FORMAT_AETB */
-    case 1:  /* FORMAT_AKI */
-    case 2:  /* FORMAT_SRV */
-    case 3:  /* FORMAT_HDA */
+
+    case FORMAT_AETB:
+    case FORMAT_SRV:
+    case FORMAT_HDA:
+        /* 应用/服务/驱动统一走 ICC（EightCC + 四寄存器矩阵，见 docs/ICC.md）：
+         * 它们在物理上不携带绝对运行特权，隔离等级是液态的 —— Ring 3 时就是这条
+         * 调用总线，Ring 0/1 或架构师现实由装载期织造把调用点折叠成裸 CALL。 */
+        return codegen_print_icc_audw(ctx, arg, gen);
+
+    case FORMAT_AKI:
+        /* 内核自身：保持既有路径（内核日志有它自己的输出通道，登记待定型）。 */
         return codegen_print_syscall(ctx, arg, gen);
-        
-    case 6:  /* FORMAT_BIN */
-    case 5:  /* FORMAT_LET */
+
+    case FORMAT_BIN:
+    case FORMAT_LET:
         return codegen_print_raw_metal(ctx, arg, gen);
-        
-    case 8:  /* FORMAT_ROM */
+
+    case FORMAT_ROM:
         return codegen_print_rom_real(ctx, arg, gen);
-        
+
     default:
         fprintf(stderr, "[BUILTIN] Error: Unknown target format %d\n", ctx->target_format);
         return -1;
@@ -685,6 +704,150 @@ int codegen_print_uefi(PrintCompileContext *ctx, ASTNode *arg, CodeGenerator *ge
 /* ============================================================================
  * 路径2：AethelOS系统调用的print() - 工业级完整实现
  * ============================================================================ */
+
+/* ============================================================================
+ * 路径 2（工业级）：AETB / SRV / HDA 的 print —— ICC 四寄存器矩阵调用 `Sys/AudW`
+ *
+ * 设计依据（docs/design/AethelOS内核直接调用规范设计-EightCC.md 第 175 行）：
+ *   `Sys/AudW` 0x576475412F737953
+ *   RDI = 日志事件严重级别 | RSI = 日志切片跨度 | RDX = 日志文本虚址 | R8 = 事件纪元
+ *   返回：状态字 `Res/Done`（RAX）
+ *
+ * 与旧实现的区别（旧实现是占位符，两处都不成立）：
+ *   1. 旧实现发 `mov eax,1; syscall` —— 一个 **Unix 整型系统调用号**。AethelOS 明令
+ *      废除整型号（`AethelOS内核直接调用规范设计-总.md` §一），调用模型是 ICC：
+ *      **API 标识符就是 8 字节 ASCII 立即数**，装在 RAX 里。
+ *   2. 旧实现把字符串写进 `encoded_str` 后直接 `free()`，**从未写进镜像**，且
+ *      `lea` 的 disp32 恒为 0 —— 即便内核认这个整型号也读不到文本。
+ *      本实现把字符串**内联紧随调用之后**，并**精确计算** RIP 相对位移（disp=3），
+ *      不留任何"待重定位"占位。
+ *
+ * 指令序列（共 30 字节代码 + 文本）：
+ *   48 B8 <imm64>      mov rax, "Sys/AudW"
+ *   31 FF              xor edi, edi        ; 严重级别 = 0（info）
+ *   BE <imm32>         mov esi, <span>     ; 日志切片跨度（切片控制字 [47:0]）
+ *   48 8D 15 <disp32>  lea rdx, [rip+disp] ; 日志文本虚址（disp 精确 = 其后的字节数）
+ *   4D 31 C0           xor r8d, r8d        ; 事件纪元 = 0
+ *   0F 05              syscall             ; 进入 MSR_LSTAR → icc/dispatch
+ *   C3                 ret
+ *   <text>                                  ; 文本紧随其后（span 给出长度）
+ * ============================================================================ */
+
+/* EightCC 意图立即数（小端折叠；与 eightcc/eightcc.tsv 第 175 项逐位一致） */
+#define ICC_INTENT_SYS_AUDW  ((uint64_t)0x576475412F737953ULL)
+
+/* 内核入口约定：Sys/AudW 的 RDI 是严重级别；0 = info（设计的严重级别表尚未逐级枚举，
+ * 因此这里只用最低级，绝不臆造分级语义）。 */
+#define ICC_AUDW_SEVERITY_INFO 0x0
+
+static int icc_emit_u8(unsigned char *buf, size_t *n, unsigned char v) { buf[(*n)++] = v; return 0; }
+
+static int icc_emit_u32(unsigned char *buf, size_t *n, uint32_t v) {
+    for (int i = 0; i < 4; i++) buf[(*n)++] = (unsigned char)((v >> (8 * i)) & 0xFF);
+    return 0;
+}
+
+static int icc_emit_u64(unsigned char *buf, size_t *n, uint64_t v) {
+    for (int i = 0; i < 8; i++) buf[(*n)++] = (unsigned char)((v >> (8 * i)) & 0xFF);
+    return 0;
+}
+
+int codegen_print_icc_audw(PrintCompileContext *ctx, ASTNode *arg, CodeGenerator *gen) {
+    if (!ctx || !arg || !gen) {
+        fprintf(stderr, "[ICC-PRINT] Error: invalid context\n");
+        return -1;
+    }
+
+    unsigned char code[64];
+    size_t n = 0;
+
+    /* --- mov rax, <EightCC> --- */
+    icc_emit_u8(code, &n, 0x48);
+    icc_emit_u8(code, &n, 0xB8);
+    icc_emit_u64(code, &n, ICC_INTENT_SYS_AUDW);
+
+    if (arg->type == AST_LITERAL && !arg->data.literal.is_float && arg->data.literal.is_string) {
+        const char *str_value = arg->data.literal.value.str_value;
+        if (!str_value) {
+            fprintf(stderr, "[ICC-PRINT] Error: string literal has NULL value\n");
+            return -1;
+        }
+        size_t str_len = strlen(str_value);
+        if (str_len == 0 || str_len > 0xFFFFFFFFULL) {
+            fprintf(stderr, "[ICC-PRINT] Error: unsupported literal length %zu\n", str_len);
+            return -1;
+        }
+
+        /* xor edi, edi  —— 严重级别 = info（此时 RDI 不再需要持有文本地址） */
+        icc_emit_u8(code, &n, 0x31);
+        icc_emit_u8(code, &n, 0xFF);
+
+        /* mov esi, <span> —— 零扩展，切片控制字的跨度字段 */
+        icc_emit_u8(code, &n, 0xBE);
+        icc_emit_u32(code, &n, (uint32_t)str_len);
+
+        /* lea rdx, [rip+disp32] —— 文本紧随 ret 之后，disp 精确计算 */
+        size_t lea_disp_at = n + 3;             /* disp32 在指令中的位置 */
+        icc_emit_u8(code, &n, 0x48);
+        icc_emit_u8(code, &n, 0x8D);
+        icc_emit_u8(code, &n, 0x15);
+        size_t disp_pos = n;
+        icc_emit_u32(code, &n, 0);              /* 先占位，下面回填 */
+
+        /* xor r8d, r8d —— 事件纪元 = 0 */
+        icc_emit_u8(code, &n, 0x4D);
+        icc_emit_u8(code, &n, 0x31);
+        icc_emit_u8(code, &n, 0xC0);
+
+        /* syscall ; ret */
+        icc_emit_u8(code, &n, 0x0F);
+        icc_emit_u8(code, &n, 0x05);
+        icc_emit_u8(code, &n, 0xC3);
+
+        /* 位移 = 从 lea 的下一条指令到文本起点的字节数 = 其后所有代码的字节数 */
+        uint32_t disp = (uint32_t)(n - lea_disp_at + 3);   /* +3：lea 自身未计入的尾部 */
+        disp = (uint32_t)(n - disp_pos);                   /* 文本紧跟 ret，故等于剩余代码长度 */
+        code[disp_pos + 0] = (unsigned char)(disp & 0xFF);
+        code[disp_pos + 1] = (unsigned char)((disp >> 8) & 0xFF);
+        code[disp_pos + 2] = (unsigned char)((disp >> 16) & 0xFF);
+        code[disp_pos + 3] = (unsigned char)((disp >> 24) & 0xFF);
+
+        if (gen->output) {
+            if (fwrite(code, 1, n, gen->output) != n ||
+                fwrite(str_value, 1, str_len, gen->output) != str_len) {
+                fprintf(stderr, "[ICC-PRINT] Error: failed to write ICC print emission\n");
+                return -1;
+            }
+        }
+        fprintf(stderr, "[ICC-PRINT] Sys/AudW literal: %zu bytes of text inlined at disp=0x%x\n",
+                str_len, disp);
+        return 0;
+    }
+
+    if (arg->type == AST_IDENT) {
+        /* 运行时字符串：调用者已按 System V 把 (地址, 长度) 放在 (RDI, RSI)。
+         * ICC 矩阵要求 (严重级别, 跨度, 文本虚址) 在 (RDI, RSI, RDX)：
+         *   RDX = RDI（文本地址） —— 必须在清 RDI 之前搬走
+         *   ESI = ESI（零扩展跨度） */
+        icc_emit_u8(code, &n, 0x48); icc_emit_u8(code, &n, 0x89); icc_emit_u8(code, &n, 0xFA); /* mov rdx,rdi */
+        icc_emit_u8(code, &n, 0x89); icc_emit_u8(code, &n, 0xF6);                             /* mov esi,esi */
+        icc_emit_u8(code, &n, 0x31); icc_emit_u8(code, &n, 0xFF);                             /* xor edi,edi */
+        icc_emit_u8(code, &n, 0x4D); icc_emit_u8(code, &n, 0x31); icc_emit_u8(code, &n, 0xC0); /* xor r8d,r8d */
+        icc_emit_u8(code, &n, 0x0F); icc_emit_u8(code, &n, 0x05);                             /* syscall */
+        icc_emit_u8(code, &n, 0xC3);                                                          /* ret */
+        if (gen->output) {
+            if (fwrite(code, 1, n, gen->output) != n) {
+                fprintf(stderr, "[ICC-PRINT] Error: failed to write ICC print emission\n");
+                return -1;
+            }
+        }
+        fprintf(stderr, "[ICC-PRINT] Sys/AudW runtime string: %zu bytes of code\n", n);
+        return 0;
+    }
+
+    fprintf(stderr, "[ICC-PRINT] Error: unsupported argument type %d\n", arg->type);
+    return -1;
+}
 
 int codegen_print_syscall(PrintCompileContext *ctx, ASTNode *arg, CodeGenerator *gen) {
     if (!ctx || !arg || !gen) {

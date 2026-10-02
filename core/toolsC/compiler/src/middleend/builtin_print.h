@@ -38,6 +38,10 @@
 
 #include "../frontend/parser/aec_parser.h"
 #include "codegen/aec_codegen.h"
+/* 输出格式枚举的唯一权威定义（`format_type_t`）。此前 builtin_print.c 用魔数并
+ * 把注释写错位，导致 `--emit aetb` 走进别的格式分支；引入权威枚举后编译器会
+ * 直接挡住这类错位。 */
+#include "../formats.h"
 #include <stdio.h>
 #include <stdint.h>
 
@@ -111,6 +115,10 @@ int codegen_print_uefi(PrintCompileContext *ctx, ASTNode *arg, CodeGenerator *ge
  * - 响应模型：IPC到Aura Shell或调试输出服务
  */
 int codegen_print_syscall(PrintCompileContext *ctx, ASTNode *arg, CodeGenerator *gen);
+
+/* 路径 2（工业级）：AETB/SRV/HDA 的 print 走 ICC 四寄存器矩阵调用 `Sys/AudW`
+ * （字典 #175）；设计和产品侧的定义见 builtin_print.c 内该函数的注释。 */
+int codegen_print_icc_audw(PrintCompileContext *ctx, ASTNode *arg, CodeGenerator *gen);
 
 /**
  * 生成纯机器码的print()（完全铁层实现）
