@@ -4903,9 +4903,48 @@ static int mc_emit_syscall_print_call(McCtx *ctx) {
         if (mc_emit_a64_move_reg(ctx, 8, 0) != 0) return -1;
         return mc_emit_a64_insn(&ctx->code, A64_INSN_SVC_0);
     }
-    if (mc_emit_u8(&ctx->code, 0xB8) != 0) return -1; /* mov eax, SYS_PRINT */
-    if (mc_emit_u32(&ctx->code, 1) != 0) return -1;
-    return (mc_emit_u8(&ctx->code, 0x0F) || mc_emit_u8(&ctx->code, 0x05)) ? -1 : 0; /* syscall */
+    /* ========================================================================
+     * AethelOS ICC 调用（八字符立即数 + 四寄存器矩阵），替代 Unix 整型系统调用号
+     *
+     * 旧实现发 `mov eax, 1; syscall` —— 一个**整型系统调用号**。AethelOS 明令废除整型号
+     * （`AethelOS内核直接调用规范设计-总.md` §一："API 即 64 位立即数"），并且
+     * `SYS_PRINT = 1` 从来只是占位值，内核里没有任何一处接受它。
+     *
+     * 调用点的既有约定（本函数入口状态）：RDI = 文本虚址，RSI = 文本长度。
+     * 设计对 `Sys/AudW`（#175）的约定是：RAX = EightCC、RDI = 日志严重级别、
+     * RSI = 日志切片跨度、RDX = 日志文本虚址、R8 = 事件纪元。于是本函数把
+     * (地址, 长度) 从 (RDI, RSI) 重排到 (RDX, RSI)，再把严重级别与纪元清零：
+     *
+     *   48 89 FA           mov rdx, rdi      ; 文本虚址 → RDX（必须在清 RDI 之前）
+     *   89 F6              mov esi, esi      ; 长度零扩展 → 切片跨度
+     *   31 FF              xor edi, edi      ; 严重级别 = 0（info）
+     *   4D 31 C0           xor r8d, r8d      ; 事件纪元 = 0
+     *   48 B8 <imm64>      mov rax, "Sys/AudW"
+     *   0F 05              syscall
+     *
+     * 架构师现实由装载期织造把这个调用点覆写成一条裸 CALL（T3.5），调用语义不变。
+     * ======================================================================== */
+    if (ctx->machine_bits == 16 || ctx->machine_bits == 32) {
+        /* 非 AethelOS 目标（16/32 位平面二进制）保留旧的整型号路径：ICC 矩阵是
+         * x86-64 的约定，不能在这两种位宽上冒充。 */
+        if (mc_emit_u8(&ctx->code, 0xB8) != 0) return -1;
+        if (mc_emit_u32(&ctx->code, 1) != 0) return -1;
+        return (mc_emit_u8(&ctx->code, 0x0F) || mc_emit_u8(&ctx->code, 0x05)) ? -1 : 0;
+    }
+
+    /* mov rdx, rdi（48 89 FA） */
+    if (mc_emit_u8(&ctx->code, 0x48) || mc_emit_u8(&ctx->code, 0x89) || mc_emit_u8(&ctx->code, 0xFA)) return -1;
+    /* mov esi, esi（89 F6） */
+    if (mc_emit_u8(&ctx->code, 0x89) || mc_emit_u8(&ctx->code, 0xF6)) return -1;
+    /* xor edi, edi（31 FF） */
+    if (mc_emit_u8(&ctx->code, 0x31) || mc_emit_u8(&ctx->code, 0xFF)) return -1;
+    /* xor r8d, r8d（4D 31 C0） */
+    if (mc_emit_u8(&ctx->code, 0x4D) || mc_emit_u8(&ctx->code, 0x31) || mc_emit_u8(&ctx->code, 0xC0)) return -1;
+    /* mov rax, imm64 = "Sys/AudW"（小端折叠，与 eightcc/eightcc.tsv 第 175 项逐位一致） */
+    if (mc_emit_u8(&ctx->code, 0x48) || mc_emit_u8(&ctx->code, 0xB8)) return -1;
+    if (mc_emit_u32(&ctx->code, (uint32_t)0x2F737953u) != 0) return -1;   /* "Sys/" */
+    if (mc_emit_u32(&ctx->code, (uint32_t)0x57647541u) != 0) return -1;   /* "AudW" */
+    return (mc_emit_u8(&ctx->code, 0x0F) || mc_emit_u8(&ctx->code, 0x05)) ? -1 : 0;
 }
 
 static int mc_emit_inline_blob_and_lea_reg(McCtx *ctx, const uint8_t *blob, size_t blob_len, int dst_reg_low3) {

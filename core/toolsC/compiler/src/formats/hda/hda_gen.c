@@ -67,28 +67,51 @@ AethelID hda_generate_aethel_id(const char *category, const char *type,
 /**
  * 初始化HDA头部
  */
+/* ============================================================================
+ * HDA 头部：**按设计规范逐偏移写**（docs/design/AethelOS 二进制及目录结构.txt 第三部分）
+ *
+ *   0x00 magic "HDA!"        0x04 version   0x08 flags   0x0C machine_type
+ *   0x10 binding/id  (AethelID, 32B)
+ *   0x30 contract/pt (u64)   —— 硬件契约协商入口
+ *   0x38 hw/blueprint (u64[4]) —— 硬件逻辑特征指纹
+ *   0x58 sip/requirement (u32)   0x5C mode/support (u8: bit0 沙盒 / bit1 架构师)
+ *   0x60 act/flow  [offset, size] —— 硬件控制行为（寄存器级操作序列）
+ *   0x70 mirror/state [offset, size] —— 状态镜像区
+ *   0x80 bridge/id (AethelID, 32B) —— 要求的内核桥接协议 ID
+ *   0xFC header/crc (u32)
+ *
+ * 旧实现走的是 `format_specific[]`（0x70 起）与 `extended_metadata[]`（0x80 起），
+ * 于是 SIP 落在 0x78、mode 落在 0x7C、contract 落在 0x80 —— **整体错位**，
+ * 任何按设计读取该文件的装载器都会读错。这里改为显式偏移写字节，杜绝结构体布局
+ * 再一次悄悄决定线格式。
+ * ============================================================================ */
+static void hda_poke_u8(uint8_t *h, size_t off, uint8_t v)  { h[off] = v; }
+static void hda_poke_u32(uint8_t *h, size_t off, uint32_t v) { memcpy(h + off, &v, 4); }
+static void hda_poke_u64(uint8_t *h, size_t off, uint64_t v) { memcpy(h + off, &v, 8); }
+
 void hda_header_init(AethelBinaryHeader *hdr) {
     if (!hdr) return;
-    
-    aethel_header_init(hdr, MAGIC_HDA);
-    
-    /* 设置HDA默认参数 */
-    
-    /* 在format_specific中设置设备类型ID (offset 0x70-0x73) */
-    uint32_t *device_type = (uint32_t *)&hdr->format_specific[0];
-    *device_type = 0x00000000;
-    
-    /* 硬件指纹 (offset 0x74-0x77) */
-    uint32_t *hw_finger = (uint32_t *)&hdr->format_specific[4];
-    *hw_finger = 0x00000000;
-    
-    /* SIP要求等级 (offset 0x78-0x7B) */
-    uint32_t *sip_req = (uint32_t *)&hdr->format_specific[8];
-    *sip_req = 0x00000000;
-    
-    /* 模式支持 (offset 0x7C-0x7D) - 默认支持两种模式 */
-    uint16_t *mode_sup = (uint16_t *)&hdr->format_specific[12];
-    *mode_sup = 0x0003;  /* Bit0=沙盒, Bit1=架构师 */
+
+    aethel_header_init(hdr, HDA_MAGIC);
+
+    uint8_t *h = (uint8_t *)hdr;
+    hda_poke_u32(h, 0x04, 1);            /* version */
+    hda_poke_u32(h, 0x08, 0);            /* flags */
+    hda_poke_u32(h, 0x0C, 0x3E);         /* machine_type: x86-64（与产品既有约定一致） */
+    hda_poke_u64(h, 0x30, 0);            /* contract/pt：由 hda_header_set_contract_entry 填 */
+    for (int k = 0; k < 4; k++) {
+        hda_poke_u64(h, 0x38 + 8 * (size_t)k, 0);   /* hw/blueprint[0..3] */
+    }
+    hda_poke_u32(h, 0x58, 0);            /* sip/requirement */
+    hda_poke_u8 (h, 0x5C, 0x03);         /* mode/support: 沙盒 + 架构师都可装载 */
+    hda_poke_u8 (h, 0x5D, 0); hda_poke_u8(h, 0x5E, 0); hda_poke_u8(h, 0x5F, 0);
+    hda_poke_u64(h, 0x60, 0);            /* act/flow offset */
+    hda_poke_u64(h, 0x68, 0);            /* act/flow size   */
+    hda_poke_u64(h, 0x70, 0);            /* mirror/state offset */
+    hda_poke_u64(h, 0x78, 0);            /* mirror/state size   */
+    memset(h + 0x80, 0, 32);             /* bridge/id（AethelID） */
+    memset(h + 0xA0, 0, 0xFC - 0xA0);    /* 0xA0-0xFB 保留（v1 规范未定义，保持零） */
+    hda_poke_u32(h, 0xFC, 0);            /* header/crc：最后计算 */
 }
 
 /**
@@ -97,13 +120,12 @@ void hda_header_init(AethelBinaryHeader *hdr) {
 void hda_header_set_device_info(AethelBinaryHeader *hdr,
                                 uint32_t device_type_id,
                                 uint32_t hw_fingerprint) {
+    /* 设计规范里 HDA 头没有"设备类型"槽；与硬件身份有关的是 `hw/blueprint[4]`
+     * （硬件逻辑特征指纹）。因此：blueprint[0] = 设备类型字，blueprint[1] = 指纹。 */
     if (!hdr) return;
-    
-    uint32_t *dev_type = (uint32_t *)&hdr->format_specific[0];
-    *dev_type = device_type_id;
-    
-    uint32_t *hw_finger = (uint32_t *)&hdr->format_specific[4];
-    *hw_finger = hw_fingerprint;
+    uint8_t *h = (uint8_t *)hdr;
+    hda_poke_u64(h, 0x38, (uint64_t)device_type_id);
+    hda_poke_u64(h, 0x40, (uint64_t)hw_fingerprint);
 }
 
 /**
@@ -129,8 +151,7 @@ void hda_header_set_mode_support(AethelBinaryHeader *hdr, uint16_t modes) {
  */
 void hda_header_set_contract_entry(AethelBinaryHeader *hdr, uint64_t entry) {
     if (!hdr) return;
-    uint64_t *contract_ent = (uint64_t *)&hdr->extended_metadata[0];
-    *contract_ent = entry;
+    hda_poke_u64((uint8_t *)hdr, 0x30, entry);   /* 设计的 contract/pt 在 0x30 */
 }
 
 /**
@@ -138,8 +159,7 @@ void hda_header_set_contract_entry(AethelBinaryHeader *hdr, uint64_t entry) {
  */
 void hda_header_set_init_entry(AethelBinaryHeader *hdr, uint64_t entry) {
     if (!hdr) return;
-    uint64_t *init_ent = (uint64_t *)&hdr->extended_metadata[8];
-    *init_ent = entry;
+    hda_poke_u64((uint8_t *)hdr, 0x30, entry);
 }
 
 /**
@@ -173,29 +193,29 @@ int hda_generate_image(const char *output_file,
     /* 计算各Zone的偏移和大小 */
     uint64_t current_offset = AETHEL_HEADER_SIZE;
     
-    /* ActFlow Zone - 硬件控制行为 + 寄存器操作 */
-    hdr.act_flow_offset = current_offset;
-    hdr.act_flow_size = code_size;
+    /* ActFlow Zone - 硬件控制行为（寄存器级操作序列）：设计的 act/flow 在 0x60/0x68 */
+    hda_poke_u64((uint8_t *)&hdr, 0x60, current_offset);
+    hda_poke_u64((uint8_t *)&hdr, 0x68, (uint64_t)code_size);
     current_offset += code_size;
     
     /* MirrorState Zone - 硬件状态镜像 */
     if (mirror_data && mirror_size > 0) {
-        hdr.mirror_state_offset = current_offset;
-        hdr.mirror_state_size = mirror_size;
+        hda_poke_u64((uint8_t *)&hdr, 0x70, current_offset);
+        hda_poke_u64((uint8_t *)&hdr, 0x78, (uint64_t)mirror_size);
         current_offset += mirror_size;
     } else {
-        hdr.mirror_state_offset = 0;
-        hdr.mirror_state_size = 0;
+        hda_poke_u64((uint8_t *)&hdr, 0x70, 0);
+        hda_poke_u64((uint8_t *)&hdr, 0x78, 0);
     }
     
-    /* ConstantTruth Zone - 硬件配置表、契约元数据 */
+    /* 设计规范的 HDA 头**没有** ConstantTruth 槽（0x80 是 bridge/id）。因此 v1 不再
+     * 往头里写未定义字段；若有配置表数据，它紧随 MirrorState 之后写出，其位置可由
+     * 装载器按 [act/flow, mirror/state] 两段推得。数据库规范补出字段前不臆造偏移。 */
+    uint64_t constant_offset = current_offset;
     if (constant_data && constant_size > 0) {
-        hdr.constant_truth_offset = current_offset;
-        hdr.constant_truth_size = constant_size;
         current_offset += constant_size;
     } else {
-        hdr.constant_truth_offset = 0;
-        hdr.constant_truth_size = 0;
+        constant_offset = 0;
     }
     
     /* 生成并设置AethelID */
@@ -208,8 +228,15 @@ int hda_generate_image(const char *output_file,
     AethelID driver_id = hda_generate_aethel_id("hardware", "generic", payload);
     memcpy(hdr.aethel_id, driver_id.bytes, AETHEL_ID_SIZE);
     
-    /* 计算并设置CRC */
-    aethel_header_calculate_crc(&hdr);
+    /* bridge/id（0x80，AethelID）：v1 置零，表示"未要求特定内核桥接协议"。 */
+    memset((uint8_t *)&hdr + 0x80, 0, 32);
+
+    /* header/crc：设计规范在 **0xFC**，覆盖 0x00..0xFB。
+     * 通用助手把 CRC 放在 0xD8，属另一套布局，这里必须自己算，否则按规范读校验的
+     * 装载器永远验不过。 */
+    hda_poke_u32((uint8_t *)&hdr, 0xFC, 0);
+    uint32_t hda_crc = calculate_crc32((const uint8_t *)&hdr, 0xFC);
+    hda_poke_u32((uint8_t *)&hdr, 0xFC, hda_crc);
     
     /* 写入头部 */
     if (aethel_header_write(out, &hdr) != 0) {
@@ -234,8 +261,8 @@ int hda_generate_image(const char *output_file,
         }
     }
     
-    /* 写入ConstantTruth段（若存在） */
-    if (constant_data && constant_size > 0) {
+    /* 写出配置表段（不写进头的未定义字段；位置紧随 MirrorState） */
+    if (constant_data && constant_size > 0 && constant_offset != 0) {
         if (fwrite(constant_data, 1, constant_size, out) != constant_size) {
             fprintf(stderr, "[HDA] Error: Failed to write ConstantTruth\n");
             fclose(out);
@@ -250,6 +277,9 @@ int hda_generate_image(const char *output_file,
     fprintf(stderr, "      MirrorState: %zu bytes\n", mirror_size);
     fprintf(stderr, "      ConstantTruth: %zu bytes\n", constant_size);
     fprintf(stderr, "      Total Size: %zu bytes\n", current_offset);
+    fprintf(stderr, "      [HDA] header layout: contract/pt@0x30 blueprint@0x38 sip@0x58 "
+                    "mode@0x5C act/flow@0x60 mirror@0x70 bridge@0x80 crc@0xFC (=0x%08x)\n",
+            hda_crc);
     
     return 0;
 }
