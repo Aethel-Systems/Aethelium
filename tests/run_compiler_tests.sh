@@ -16,6 +16,8 @@
 #   corpus/positive/*.ae  must compile (rc 0) and produce a non-empty artifact;
 #                         if golden/<name>.bin exists, the bytes must match;
 #   corpus/negative/*.ae  must FAIL (rc != 0) with a diagnostic;
+#   corpus/multifile/*    compiled as an ordered input list (project file first,
+#                         later-file struct definitions after it);
 #   corpus/pending/*.ae   blocked by a named task; reported, never silently green.
 #
 # Usage: tests/run_compiler_tests.sh [path-to-aethelc]
@@ -131,6 +133,106 @@ for src in "$CORPUS"/positive/*.ae; do
     sed -n '1,3p' "$log" | sed 's/^/          /'
   fi
 done
+
+# ── late struct definition (deferred-codegen regression) ────────────────────
+# A project file may use a struct that is declared in a LATER input (the AethelOS
+# shape: project sources first, AELibrary model files last).  Code generation is
+# deferred until every input has been parsed, so the layout table must already
+# contain the later definition.  The golden pins the resolved offsets (8/12/16),
+# not merely rc=0: a "scalar base" mis-resolution would change the image.
+LATE_DIR="$CORPUS/multifile"
+if [ -f "$LATE_DIR/late_struct_use.ae" ] && [ -f "$LATE_DIR/late_struct_types.ae" ]; then
+  late_out="$OUT/late_struct_use.bin"
+  late_log="$OUT/late_struct_use.log"
+  "$AETHELC" "$LATE_DIR/late_struct_use.ae" "$LATE_DIR/late_struct_types.ae" \
+      -o "$late_out" --emit bin --bin-flat --isa x86_64 --target kernel --mode architect \
+      >"$late_log" 2>&1
+  late_rc=$?
+  late_gold="$GOLDEN/late_struct_use.bin"
+  if [ "$late_rc" -ne 0 ] || [ ! -s "$late_out" ]; then
+    FAIL=$((FAIL + 1))
+    FAILURES+=("late_struct_use: later-file struct definition was not resolved at codegen (rc=$late_rc)")
+    sed -n '1,3p' "$late_log" | sed 's/^/          /'
+  elif [ -f "$late_gold" ] && ! cmp -s "$late_gold" "$late_out"; then
+    FAIL=$((FAIL + 1))
+    FAILURES+=("late_struct_use: machine code differs from $late_gold; field offsets are wrong")
+  else
+    PASS=$((PASS + 1))
+    echo "PASS      multifile/late_struct_use resolves a struct declared in a later input"
+  fi
+fi
+
+# ── SIMD intrinsic emission ─────────────────────────────────────────────────
+# The golden above already pins every byte.  This block additionally names the
+# instructions, so a future VEX/EVEX encoding regression fails with a readable
+# message instead of only "bytes differ".
+if [ -f "$OUT/simd_avx2.bin" ] && command -v ndisasm >/dev/null 2>&1; then
+  dis="$OUT/simd_avx2.dis"
+  ndisasm -b64 "$OUT/simd_avx2.bin" >"$dis" 2>/dev/null
+  missing=""
+  for want in \
+      "vmovqqu ymm0,yword" \
+      "vmovqqa ymm0,yword" \
+      "vpbroadcastd ymm0,dword" \
+      "vpaddd ymm2,ymm0,ymm1" \
+      "vpsubd ymm2,ymm0,ymm1" \
+      "vpmulld ymm2,ymm0,ymm1" \
+      "vpand ymm2,ymm0,ymm1" \
+      "vpor ymm2,ymm0,ymm1" \
+      "vpxor ymm2,ymm0,ymm1" \
+      "vpslld ymm1,ymm0,byte" \
+      "vpslld ymm1,ymm0,xmm3" \
+      "vpminud ymm2,ymm0,ymm1" \
+      "vpmaxud ymm2,ymm0,ymm1" \
+      "vpcmpeqd ymm2,ymm0,ymm1" \
+      "vpblendd ymm2,ymm0,ymm1,byte" \
+      "vpackssdw ymm2,ymm0,ymm1" \
+      "vpackusdw ymm2,ymm0,ymm1" \
+      "vpunpckldq ymm2,ymm0,ymm1" \
+      "vpunpckhdq ymm2,ymm0,ymm1" \
+      "vphaddd ymm2,ymm0,ymm1" \
+      "vpaddd xmm2,xmm0,xmm1" \
+      "vmovdqu32 zmm0,zword" \
+      "vpaddd zmm2,zmm0,zmm1" \
+      "vpmulld zmm2,zmm0,zmm1" \
+      "vpternlogd zmm0" \
+      "vpslld zmm1,zmm0,byte" ; do
+    if ! grep -qF -- "$want" "$dis"; then
+      missing="$missing '$want'"
+    fi
+  done
+  if [ -n "$missing" ]; then
+    FAIL=$((FAIL + 1))
+    FAILURES+=("simd_avx2: expected instruction(s) not emitted:$missing")
+  else
+    PASS=$((PASS + 1))
+    echo "PASS      positive/simd_avx2 emits the expected AVX2/AVX-512 instructions"
+  fi
+fi
+
+# Signed-lane predicates must choose the signed opcode family.
+if [ -f "$OUT/simd_signed.bin" ] && command -v ndisasm >/dev/null 2>&1; then
+  dis="$OUT/simd_signed.dis"
+  ndisasm -b64 "$OUT/simd_signed.bin" >"$dis" 2>/dev/null
+  missing=""
+  for want in \
+      "vpminsd ymm2,ymm0,ymm1" \
+      "vpmaxsd ymm2,ymm0,ymm1" \
+      "vpcmpgtd ymm2,ymm0,ymm1" \
+      "vpsrad ymm1,ymm0,byte" \
+      "vpsrad zmm1,zmm0,byte" ; do
+    if ! grep -qF -- "$want" "$dis"; then
+      missing="$missing '$want'"
+    fi
+  done
+  if [ -n "$missing" ]; then
+    FAIL=$((FAIL + 1))
+    FAILURES+=("simd_signed: expected signed instruction(s) not emitted:$missing")
+  else
+    PASS=$((PASS + 1))
+    echo "PASS      positive/simd_signed emits signed min/max/compare/shift opcodes"
+  fi
+fi
 
 # gate_interrupt must actually emit an IRETQ epilogue.
 if [ -f "$OUT/gate_interrupt.bin" ] && command -v ndisasm >/dev/null 2>&1; then

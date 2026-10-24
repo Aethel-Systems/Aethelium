@@ -1,0 +1,35 @@
+// Signed-lane half of the SIMD emitter: VPMINSD/VPMaxSD, VPCMPGTD, VPSRAD.
+// Kept separate from simd_avx2.ae so the signed/unsigned predicate choice is
+// visible in the golden bytes rather than implicit in one large image.
+var g/simd/in: [32]Int32
+var g/simd/out: [32]Int32
+
+@entry
+func simd/signed() : UInt64 {
+    var a: vector<Int32, 32>
+    var b: vector<Int32, 32>
+    var c: vector<Int32, 32>
+    var p: ptr<Int32> = g/simd/in
+    var q: ptr<Int32> = g/simd/out
+    var count: UInt64 = 4
+
+    vintrin<load,Int32,32>(a, p)
+    vintrin<load,Int32,32>(b, p)
+    vintrin<min,Int32,32>(c, a, b)
+    vintrin<max,Int32,32>(c, a, b)
+    vintrin<lt,Int32,32>(c, a, b)
+    vintrin<gt,Int32,32>(c, a, b)
+    vintrin<sar,Int32,32>(c, a, 3)
+    vintrin<sarv,Int32,32>(c, a, count)
+    vintrin<store,Int32,32>(q, c)
+
+    var z: vector<Int32, 64>
+    var w: vector<Int32, 64>
+    vintrin<load,Int32,64>(z, p)
+    vintrin<load,Int32,64>(w, p)
+    vintrin<min,Int32,64>(z, z, w)
+    vintrin<max,Int32,64>(z, z, w)
+    vintrin<sar,Int32,64>(z, z, 3)
+    vintrin<store,Int32,64>(q, z)
+    return 0
+}

@@ -1456,7 +1456,11 @@ static int is_generic_expr_prefix(const char *name) {
             strcmp(name, "ptr") == 0 ||
             strcmp(name, "view") == 0 ||
             strcmp(name, "reg") == 0 ||
-            strcmp(name, "vector") == 0);
+            strcmp(name, "vector") == 0 ||
+            /* SIMD intrinsics: `vintrin<add,UInt32,32>(dst, a, b)`.
+             * Deliberately a distinct prefix so it can never be confused with a
+             * user function or with the `vector<T,N>` type itself. */
+            strcmp(name, "vintrin") == 0);
 }
 
 static ASTNode* parse_primary(Parser *parser) {

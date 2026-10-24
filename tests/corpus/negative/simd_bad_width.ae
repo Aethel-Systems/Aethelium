@@ -1,0 +1,10 @@
+var g/simd/out: [32]UInt32
+
+@entry
+func simd/bad/width() : UInt64 {
+    var a: vector<UInt32, 24>
+    var b: vector<UInt32, 24>
+    var c: vector<UInt32, 24>
+    vintrin<add,UInt32,24>(c, a, b)
+    return 0
+}

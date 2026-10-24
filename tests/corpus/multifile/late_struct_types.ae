@@ -1,0 +1,9 @@
+// Deliberately a SEPARATE, LATER input: this is the "library after project"
+// shape that used to lose its struct layout at codegen time.
+struct Late/Header {
+    magic: UInt64
+    count: UInt32
+    pad: UInt32
+    data: UInt64
+    tail: [4]UInt8
+}

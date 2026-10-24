@@ -1,0 +1,76 @@
+// SIMD emitter positive fixture: 256-bit AVX2 integer lanes, plus 128/512-bit
+// load/store/broadcast and the 512-bit arithmetic subset that has real EVEX
+// encodings.  `vector<T,N>`'s N is the TOTAL BYTE SIZE (16/32/64), matching the
+// Hardware Layer manual (`vector<UInt8,32>` == YMM).  Lanes are 32-bit here.
+//
+// Every call below must lower to exactly one expected machine instruction (the
+// load/store scaffolding around it is part of the documented intrinsic ABI).
+// The golden image pins those bytes.
+var g/simd/in: [64]UInt32
+var g/simd/out: [64]UInt32
+
+@entry
+func simd/start() : UInt64 {
+    var a: vector<UInt32, 32>
+    var b: vector<UInt32, 32>
+    var c: vector<UInt32, 32>
+    var x: vector<UInt32, 16>
+    var y: vector<UInt32, 16>
+    var z: vector<UInt32, 64>
+    var w: vector<UInt32, 64>
+    var p: ptr<UInt32> = g/simd/in
+    var q: ptr<UInt32> = g/simd/out
+    var count: UInt64 = 5
+
+    /* 256-bit memory movement + broadcast */
+    vintrin<load,UInt32,32>(a, p)
+    vintrin<loada,UInt32,32>(b, p)
+    vintrin<bcastm,UInt32,32>(c, p)
+    vintrin<broadcast,UInt32,32>(c, count)
+
+    /* 256-bit integer lanes */
+    vintrin<add,UInt32,32>(c, a, b)
+    vintrin<sub,UInt32,32>(c, a, b)
+    vintrin<mul,UInt32,32>(c, a, b)
+    vintrin<and,UInt32,32>(c, a, b)
+    vintrin<or,UInt32,32>(c, a, b)
+    vintrin<xor,UInt32,32>(c, a, b)
+    vintrin<not,UInt32,32>(c, a)
+    vintrin<shl,UInt32,32>(c, a, 3)
+    vintrin<shlv,UInt32,32>(c, a, count)
+    vintrin<shr,UInt32,32>(c, a, 3)
+    vintrin<shrv,UInt32,32>(c, a, count)
+    vintrin<min,UInt32,32>(c, a, b)
+    vintrin<max,UInt32,32>(c, a, b)
+    vintrin<eq,UInt32,32>(c, a, b)
+    vintrin<gt,UInt32,32>(c, a, b)
+    vintrin<lt,UInt32,32>(c, a, b)
+    vintrin<blend,UInt32,32>(c, a, b, 0xF0)
+    vintrin<packssdw,UInt32,32>(c, a, b)
+    vintrin<packusdw,UInt32,32>(c, a, b)
+    vintrin<unpackld,UInt32,32>(c, a, b)
+    vintrin<unpackhd,UInt32,32>(c, a, b)
+    vintrin<hadd,UInt32,32>(c, a, b)
+    vintrin<store,UInt32,32>(q, c)
+
+    /* 128-bit XMM */
+    vintrin<load,UInt32,16>(x, p)
+    vintrin<broadcast,UInt32,16>(y, count)
+    vintrin<add,UInt32,16>(y, x, y)
+    vintrin<blend,UInt32,16>(y, x, y, 3)
+    vintrin<store,UInt32,16>(q, y)
+
+    /* 512-bit ZMM: EVEX load/store/broadcast + the encodable arithmetic subset */
+    vintrin<load,UInt32,64>(z, p)
+    vintrin<broadcast,UInt32,64>(w, count)
+    vintrin<add,UInt32,64>(z, z, w)
+    vintrin<mul,UInt32,64>(z, z, w)
+    vintrin<not,UInt32,64>(z, z)
+    vintrin<shl,UInt32,64>(z, z, 5)
+    vintrin<shrv,UInt32,64>(z, z, count)
+    vintrin<packusdw,UInt32,64>(z, z, w)
+    vintrin<unpackld,UInt32,64>(z, z, w)
+    vintrin<store,UInt32,64>(q, z)
+
+    return 0
+}

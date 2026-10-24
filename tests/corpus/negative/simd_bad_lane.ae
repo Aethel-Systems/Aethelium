@@ -1,0 +1,10 @@
+var g/simd/out: [32]UInt32
+
+@entry
+func simd/bad/lane() : UInt64 {
+    var a: vector<UInt8, 32>
+    var b: vector<UInt8, 32>
+    var c: vector<UInt8, 32>
+    vintrin<add,UInt8,32>(c, a, b)
+    return 0
+}

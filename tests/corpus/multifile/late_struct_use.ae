@@ -1,0 +1,30 @@
+// Regression fixture (R-57): a PROJECT file is parsed and code-generated only
+// after every input has been merged, so a struct declared in a LATER file (here
+// a library-like second input) must already be in the layout table when this
+// function is emitted.  Before the deferred-codegen discipline existed, iyabnormal
+// saw `var back: AER/BACK/BUFFER` as a scalar ("Field access 'base' requires a
+// pointer-to-struct or struct base") because the defining library file came last.
+//
+// This file is compiled FIRST and the definition file SECOND by
+// tests/run_compiler_tests.sh; the golden image pins the resolved field offsets.
+var g/late/header: Late/Header
+var g/late/result: UInt64 = 0
+
+@entry
+func late/start() : UInt64 {
+    var local: Late/Header
+    local\magic = 0x1122334455667788
+    local\count = 7
+    local\pad = 0
+    local\data = 0xAABBCCDD
+    local\tail[0] = 0x5A
+
+    g/late/header\magic = local\magic
+    g/late/header\count = local\count
+    g/late/header\pad = local\pad
+    g/late/header\data = local\data
+    g/late/header\tail[0] = local\tail[0]
+
+    g/late/result = g/late/header\magic + (g/late/header\count as UInt64) + g/late/header\data + (g/late/header\tail[0] as UInt64)
+    return g/late/result
+}

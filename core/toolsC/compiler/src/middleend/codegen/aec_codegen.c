@@ -8840,6 +8840,569 @@ static int mc_try_emit_icc_call(McCtx *ctx, ASTNode *call_expr) {
     return 1;
 }
 
+/* ============================================================================
+ * SIMD intrinsic emission (`vintrin<op, T, N>`), x86-64 only.
+ *
+ * WHY THIS SHAPE.  `vector<T,N>` is the language's vector type; N is the
+ * TOTAL SIZE IN BYTES (16, 32 or 64), exactly as the Hardware Layer manual
+ * describes (`vector<UInt8,32>` == YMM).  A vector value lives in an ordinary
+ * stack slot (or a global), so it needs no allocator: every intrinsic loads its
+ * operands into the architectural scratch vectors, emits ONE well-known
+ * AVX2/AVX-512 instruction, and stores the result back.  Nothing here touches
+ * scalar code generation: a source with no `vintrin<...>` call emits exactly
+ * the same bytes as before.
+ *
+ * Scratch contract (documented, asserted): xmm/ymm/zmm 0..2 are temporaries and
+ * xmm3 holds a scalar broadcast/shift count.  A function that binds physical
+ * vector registers must not use those four at the same time.
+ * ========================================================================= */
+
+typedef struct {
+    char op[32];
+    char lane_type[32];
+    int nbytes;                 /* 16 / 32 / 64 */
+    int width;                  /* 128 / 256 / 512 */
+    int lanes;                  /* nbytes / 4 */
+    int is_signed;              /* Int32 */
+} McSimdSpec;
+
+static int mc_simd_split3(const char *inner, char out[3][64]) {
+    const char *p = inner;
+    int f;
+    for (f = 0; f < 3; f++) {
+        size_t used = 0;
+        while (*p == ' ' || *p == '\t') p++;
+        while (*p && *p != ',' && used + 1 < 64) out[f][used++] = *p++;
+        out[f][used] = '\0';
+        while (used > 0 && (out[f][used - 1] == ' ' || out[f][used - 1] == '\t')) {
+            out[f][--used] = '\0';
+        }
+        if (f < 2) {
+            if (*p != ',') return -1;
+            p++;
+        }
+    }
+    while (*p == ' ' || *p == '\t') p++;
+    return *p == '\0' ? 0 : -1;
+}
+
+static int mc_simd_parse_spec(McCtx *ctx, ASTNode *call, McSimdSpec *spec) {
+    const char *name;
+    const char *lt;
+    const char *gt;
+    char inner[160];
+    char f[3][64];
+    char *endp = NULL;
+    unsigned long n;
+    size_t len;
+
+    if (!ctx || !call || !spec || call->type != AST_CALL || !call->data.call.func ||
+        call->data.call.func->type != AST_IDENT || !call->data.call.func->data.ident.name) {
+        return -1;
+    }
+    name = call->data.call.func->data.ident.name;
+    if (strncmp(name, "vintrin<", 8) != 0) return -1;
+    lt = name + 7;                       /* points at '<' */
+    gt = strrchr(name, '>');
+    if (!gt || gt <= lt + 1) {
+        mc_error(ctx, call, "malformed SIMD intrinsic '%s': expected vintrin<op, T, N>", name);
+        return -1;
+    }
+    len = (size_t)(gt - lt - 1);
+    if (len >= sizeof(inner)) {
+        mc_error(ctx, call, "SIMD intrinsic name is too long");
+        return -1;
+    }
+    memcpy(inner, lt + 1, len);
+    inner[len] = '\0';
+    memset(spec, 0, sizeof(*spec));
+    if (mc_simd_split3(inner, f) != 0) {
+        mc_error(ctx, call, "malformed SIMD intrinsic '%s': expected exactly op, T, N", name);
+        return -1;
+    }
+    snprintf(spec->op, sizeof(spec->op), "%s", f[0]);
+    snprintf(spec->lane_type, sizeof(spec->lane_type), "%s", f[1]);
+    if (strcmp(spec->lane_type, "UInt32") == 0 || strcmp(spec->lane_type, "u32") == 0) {
+        spec->is_signed = 0;
+    } else if (strcmp(spec->lane_type, "Int32") == 0 || strcmp(spec->lane_type, "i32") == 0) {
+        spec->is_signed = 1;
+    } else {
+        mc_error(ctx, call,
+                 "SIMD lane type '%s' is not supported: only UInt32/Int32 (32-bit lanes) "
+                 "are defined by the current AVX2/AVX-512 emitter",
+                 spec->lane_type);
+        return -1;
+    }
+    n = strtoul(f[2], &endp, 0);
+    if (!f[2][0] || !endp || *endp != '\0' || (n != 16 && n != 32 && n != 64)) {
+        mc_error(ctx, call,
+                 "SIMD width N='%s' is not supported: N is the total byte size and must "
+                 "be 16 (XMM), 32 (YMM) or 64 (ZMM)",
+                 f[2]);
+        return -1;
+    }
+    spec->nbytes = (int)n;
+    spec->width = (int)n * 8;
+    spec->lanes = (int)n / 4;
+    return 0;
+}
+
+/* Resolve a vector operand and prove its declared type matches the intrinsic. */
+static McSymbol *mc_simd_find_vec(McCtx *ctx, ASTNode *expr, const McSimdSpec *spec,
+                                  const char *role) {
+    McSymbol *sym;
+    const char *t;
+    const char *comma;
+    const char *gt;
+    char elem[64];
+    size_t elen;
+    int nbytes;
+
+    if (!expr || expr->type != AST_IDENT || !expr->data.ident.name) {
+        mc_error(ctx, expr, "SIMD %s operand must be a named vector<T,N> variable", role);
+        return NULL;
+    }
+    sym = mc_find_symbol(ctx->local_symbols, ctx->local_symbol_count, expr->data.ident.name);
+    if (!sym) sym = mc_find_symbol(ctx->global_symbols, ctx->global_symbol_count, expr->data.ident.name);
+    if (!sym || !sym->type_name) {
+        mc_error(ctx, expr, "SIMD %s operand '%s' is not a declared vector<T,N> variable",
+                 role, expr->data.ident.name);
+        return NULL;
+    }
+    t = mc_trim_type_prefixes(sym->type_name);
+    if (strncmp(t, "vector<", 7) != 0) {
+        mc_error(ctx, expr,
+                 "SIMD %s operand '%s' has type '%s'; a stack/global vector<T,N> value is "
+                 "required (physical reg<...> aliases are not part of this intrinsic ABI)",
+                 role, expr->data.ident.name, t);
+        return NULL;
+    }
+    comma = strchr(t + 7, ',');
+    gt = strrchr(t, '>');
+    if (!comma || !gt || comma >= gt) {
+        mc_error(ctx, expr, "SIMD %s operand '%s' has malformed vector type '%s'",
+                 role, expr->data.ident.name, t);
+        return NULL;
+    }
+    elen = (size_t)(comma - (t + 7));
+    if (elen == 0 || elen >= sizeof(elem)) {
+        mc_error(ctx, expr, "SIMD %s operand '%s' has malformed vector element type",
+                 role, expr->data.ident.name);
+        return NULL;
+    }
+    memcpy(elem, t + 7, elen);
+    elem[elen] = '\0';
+    nbytes = atoi(comma + 1);
+    {
+        int elem_signed;
+        if (strcmp(elem, "UInt32") == 0 || strcmp(elem, "u32") == 0) {
+            elem_signed = 0;
+        } else if (strcmp(elem, "Int32") == 0 || strcmp(elem, "i32") == 0) {
+            elem_signed = 1;
+        } else {
+            mc_error(ctx, expr,
+                     "SIMD %s operand '%s' declares lanes '%s'; only UInt32/Int32 "
+                     "vectors are accepted", role, expr->data.ident.name, elem);
+            return NULL;
+        }
+        if (elem_signed != spec->is_signed) {
+            mc_error(ctx, expr,
+                     "SIMD %s operand '%s' declares lanes '%s' but the intrinsic uses '%s'",
+                     role, expr->data.ident.name, elem, spec->lane_type);
+            return NULL;
+        }
+    }
+    if (nbytes != spec->nbytes) {
+        mc_error(ctx, expr,
+                 "SIMD %s operand '%s' is vector<%s,%d> (%d bytes) but the intrinsic "
+                 "selects %d bytes",
+                 role, expr->data.ident.name, elem, nbytes, nbytes, spec->nbytes);
+        return NULL;
+    }
+    if (sym->kind != MC_SYM_STACK && sym->kind != MC_SYM_GLOBAL &&
+        sym->kind != MC_SYM_PULSE_MEM) {
+        mc_error(ctx, expr, "SIMD %s operand '%s' has unsupported storage", role,
+                 expr->data.ident.name);
+        return NULL;
+    }
+    return sym;
+}
+
+/* One VEX (128/256) or EVEX (512) instruction.  `rm_is_reg` selects ModRM mod=11;
+ * otherwise the operand is [rax] (the caller has already materialised it). */
+static int mc_simd_emit(McCtx *ctx, int width, int map, int pp, int opcode,
+                        int reg, int vvvv, int rm, int rm_is_reg,
+                        int imm, int has_imm) {
+    uint8_t modrm;
+    if (!ctx || !mc_is_x64(ctx)) return -1;
+    if (width != 128 && width != 256 && width != 512) return -1;
+    if (reg < 0 || reg > 15 || vvvv < 0 || vvvv > 15) return -1;
+    if (rm_is_reg && (rm < 0 || rm > 15)) return -1;
+    if (width == 512) {
+        uint8_t p0 = (uint8_t)(((~(reg >> 4)) & 1) << 7);
+        uint8_t p1;
+        uint8_t p2;
+        p0 |= 0x40;                                    /* X' = 1, X = 0 */
+        /* EVEX B' extends the ModRM.rm/base register.  For [rax] the base is 0,
+         * so the inverted bit is 1; leaving it 0 silently turns [rax] into [r8]. */
+        p0 |= (uint8_t)(((~(rm_is_reg ? (rm >> 4) : 0)) & 1) << 5);   /* B' */
+        p0 |= (uint8_t)(((~(reg >> 3)) & 1) << 4);     /* R */
+        p0 |= (uint8_t)(map & 3);
+        p1 = (uint8_t)(((~vvvv) & 0xF) << 3);
+        p1 |= 0x04;                                    /* EVEX fixed 1 */
+        p1 |= (uint8_t)(pp & 3);
+        p2 = 0x40;                                     /* z=0, L'L=10 (512), b=0 */
+        p2 |= (uint8_t)(((~(vvvv >> 4)) & 1) << 3);    /* V' */
+        if (mc_emit_u8(&ctx->code, 0x62) != 0 ||
+            mc_emit_u8(&ctx->code, p0) != 0 ||
+            mc_emit_u8(&ctx->code, p1) != 0 ||
+            mc_emit_u8(&ctx->code, p2) != 0) return -1;
+    } else {
+        int R = (reg >> 3) & 1;
+        int B = rm_is_reg ? ((rm >> 3) & 1) : 0;
+        int L = (width == 256) ? 1 : 0;
+        if (map == 1 && !B) {
+            uint8_t b1 = (uint8_t)(((~R) & 1) << 7);
+            b1 |= (uint8_t)(((~vvvv) & 0xF) << 3);
+            b1 |= (uint8_t)(L << 2);
+            b1 |= (uint8_t)(pp & 3);
+            if (mc_emit_u8(&ctx->code, 0xC5) != 0 ||
+                mc_emit_u8(&ctx->code, b1) != 0) return -1;
+        } else {
+            uint8_t b1 = (uint8_t)(((~R) & 1) << 7);
+            uint8_t b2 = (uint8_t)(((~vvvv) & 0xF) << 3);
+            b1 |= 0x40;                                /* X = 0 -> X' = 1 */
+            b1 |= (uint8_t)(((~B) & 1) << 5);
+            b1 |= (uint8_t)(map & 3);
+            b2 |= (uint8_t)(L << 2);
+            b2 |= (uint8_t)(pp & 3);
+            if (mc_emit_u8(&ctx->code, 0xC4) != 0 ||
+                mc_emit_u8(&ctx->code, b1) != 0 ||
+                mc_emit_u8(&ctx->code, b2) != 0) return -1;
+        }
+    }
+    if (mc_emit_u8(&ctx->code, (uint8_t)opcode) != 0) return -1;
+    modrm = (uint8_t)((reg & 7) << 3);
+    modrm |= rm_is_reg ? (uint8_t)(0xC0 | (rm & 7)) : 0x00;
+    if (mc_emit_u8(&ctx->code, modrm) != 0) return -1;
+    if (has_imm && mc_emit_u8(&ctx->code, (uint8_t)imm) != 0) return -1;
+    return 0;
+}
+
+static int mc_simd_vec_load(McCtx *ctx, const McSimdSpec *spec, McSymbol *sym,
+                            int reg, int aligned) {
+    if (mc_symbol_base_addr_to_rax(ctx, sym) != 0) return -1;
+    return mc_simd_emit(ctx, spec->width, 1, aligned ? 1 : 2, 0x6F,
+                        reg, 0, 0, 0, 0, 0);
+}
+
+static int mc_simd_vec_store(McCtx *ctx, const McSimdSpec *spec, McSymbol *sym,
+                             int reg, int aligned) {
+    if (mc_symbol_base_addr_to_rax(ctx, sym) != 0) return -1;
+    return mc_simd_emit(ctx, spec->width, 1, aligned ? 1 : 2, 0x7F,
+                        reg, 0, 0, 0, 0, 0);
+}
+
+static int mc_simd_rrr(McCtx *ctx, const McSimdSpec *spec, int map, int pp, int opcode,
+                       int dst, int a, int b, int imm, int has_imm) {
+    return mc_simd_emit(ctx, spec->width, map, pp, opcode, dst, a, b, 1, imm, has_imm);
+}
+
+static int mc_simd_shift_imm(McCtx *ctx, const McSimdSpec *spec, int ext,
+                             int dst, int src, int imm) {
+    /* 72 /ext ib: ModRM.reg is the opcode extension; VEX.vvvv is the destination.
+     * All three shift groups use the 66 (pp=1) form. */
+    return mc_simd_emit(ctx, spec->width, 1, 1, 0x72, ext, dst, src, 1, imm, 1);
+}
+
+static int mc_simd_shift_var(McCtx *ctx, const McSimdSpec *spec, int opcode,
+                             int dst, int src, ASTNode *count) {
+    /* vpslld/vpsrld/vpsrad dst, src, xmm3; xmm3 = count (low dword). */
+    if (mc_emit_expr(ctx, count) != 0) return -1;
+    if (mc_emit_u8(&ctx->code, 0xC5) != 0 ||
+        mc_emit_u8(&ctx->code, 0xF9) != 0 ||
+        mc_emit_u8(&ctx->code, 0x6E) != 0 ||
+        mc_emit_u8(&ctx->code, 0xD8) != 0) return -1;   /* vmovd xmm3, eax */
+    return mc_simd_emit(ctx, spec->width, 1, 1, opcode, dst, src, 3, 1, 0, 0);
+}
+
+/* vpandn d, s1, s2  ==  ~s1 & s2 (AVX2/AVX-512, 32-bit lanes). */
+static int mc_simd_gt_u32(McCtx *ctx, const McSimdSpec *spec,
+                          int dst, int a, int b) {
+    /* ge = (max_u(a,b) == a); gt = ge & ~(a == b). */
+    if (mc_simd_rrr(ctx, spec, 2, 1, 0x3F, dst, a, b, 0, 0) != 0) return -1;
+    if (mc_simd_rrr(ctx, spec, 1, 1, 0x76, dst, dst, a, 0, 0) != 0) return -1;
+    if (mc_simd_rrr(ctx, spec, 1, 1, 0x76, a, a, b, 0, 0) != 0) return -1;
+    if (mc_simd_rrr(ctx, spec, 1, 1, 0xDF, dst, a, dst, 0, 0) != 0) return -1;
+    return 0;
+}
+
+static int mc_emit_simd_intrinsic(McCtx *ctx, ASTNode *call) {
+    McSimdSpec spec;
+    McSymbol *dst = NULL;
+    McSymbol *a = NULL;
+    McSymbol *b = NULL;
+    int ac;
+    int s0 = 0, s1 = 1, s2 = 2;
+    const char *op;
+
+    if (!ctx || !call || call->type != AST_CALL) return -1;
+    if (!mc_is_x64(ctx)) {
+        mc_error(ctx, call, "SIMD intrinsics are only emitted for the x86-64 AVX2/AVX-512 "
+                            "backend; this compilation targets a different ISA");
+        return -1;
+    }
+    if (mc_simd_parse_spec(ctx, call, &spec) != 0) return -1;
+    ac = call->data.call.arg_count;
+    op = spec.op;
+
+    /* ---- memory movement ------------------------------------------------ */
+    if (strcmp(op, "load") == 0 || strcmp(op, "loadu") == 0 || strcmp(op, "loada") == 0) {
+        if (ac != 2) {
+            mc_error(ctx, call, "vintrin<%s,...> takes (dst_vector, source_address)", op);
+            return -1;
+        }
+        dst = mc_simd_find_vec(ctx, call->data.call.args[0], &spec, "destination");
+        if (!dst) return -1;
+        if (mc_emit_expr(ctx, call->data.call.args[1]) != 0) return -1;  /* RAX = addr */
+        if (mc_simd_emit(ctx, spec.width, 1, strcmp(op, "loada") == 0 ? 1 : 2, 0x6F,
+                         s0, 0, 0, 0, 0, 0) != 0) return -1;
+        if (mc_simd_vec_store(ctx, &spec, dst, s0, 0) != 0) return -1;
+        return mc_emit_mov_acc_imm(ctx, 0);
+    }
+    if (strcmp(op, "store") == 0 || strcmp(op, "storeu") == 0 || strcmp(op, "storea") == 0) {
+        if (ac != 2) {
+            mc_error(ctx, call, "vintrin<%s,...> takes (destination_address, source_vector)", op);
+            return -1;
+        }
+        a = mc_simd_find_vec(ctx, call->data.call.args[1], &spec, "source");
+        if (!a) return -1;
+        if (mc_simd_vec_load(ctx, &spec, a, s0, 0) != 0) return -1;
+        if (mc_emit_expr(ctx, call->data.call.args[0]) != 0) return -1;  /* RAX = addr */
+        if (mc_simd_emit(ctx, spec.width, 1, strcmp(op, "storea") == 0 ? 1 : 2, 0x7F,
+                         s0, 0, 0, 0, 0, 0) != 0) return -1;
+        return mc_emit_mov_acc_imm(ctx, 0);
+    }
+    if (strcmp(op, "broadcast") == 0 || strcmp(op, "bcast") == 0) {
+        if (ac != 2) {
+            mc_error(ctx, call, "vintrin<%s,...> takes (dst_vector, scalar32)", op);
+            return -1;
+        }
+        dst = mc_simd_find_vec(ctx, call->data.call.args[0], &spec, "destination");
+        if (!dst) return -1;
+        if (mc_emit_expr(ctx, call->data.call.args[1]) != 0) return -1;  /* eax = scalar */
+        if (mc_emit_u8(&ctx->code, 0xC5) != 0 ||
+            mc_emit_u8(&ctx->code, 0xF9) != 0 ||
+            mc_emit_u8(&ctx->code, 0x6E) != 0 ||
+            mc_emit_u8(&ctx->code, 0xD8) != 0) return -1;   /* vmovd xmm3, eax */
+        if (mc_simd_emit(ctx, spec.width, 2, 1, 0x58, s0, 0, 3, 1, 0, 0) != 0) return -1;
+        if (mc_simd_vec_store(ctx, &spec, dst, s0, 0) != 0) return -1;
+        return mc_emit_mov_acc_imm(ctx, 0);
+    }
+    if (strcmp(op, "broadcastm") == 0 || strcmp(op, "bcastm") == 0) {
+        if (ac != 2) {
+            mc_error(ctx, call, "vintrin<%s,...> takes (dst_vector, scalar_address)", op);
+            return -1;
+        }
+        dst = mc_simd_find_vec(ctx, call->data.call.args[0], &spec, "destination");
+        if (!dst) return -1;
+        if (mc_emit_expr(ctx, call->data.call.args[1]) != 0) return -1;  /* RAX = addr */
+        if (mc_simd_emit(ctx, spec.width, 2, 1, 0x58, s0, 0, 0, 0, 0, 0) != 0) return -1;
+        if (mc_simd_vec_store(ctx, &spec, dst, s0, 0) != 0) return -1;
+        return mc_emit_mov_acc_imm(ctx, 0);
+    }
+
+    /* ---- one-source operations ----------------------------------------- */
+    if (strcmp(op, "not") == 0) {
+        if (ac != 2) {
+            mc_error(ctx, call, "vintrin<not,...> takes (dst_vector, src_vector)");
+            return -1;
+        }
+        dst = mc_simd_find_vec(ctx, call->data.call.args[0], &spec, "destination");
+        a = mc_simd_find_vec(ctx, call->data.call.args[1], &spec, "source");
+        if (!dst || !a) return -1;
+        if (mc_simd_vec_load(ctx, &spec, a, s0, 0) != 0) return -1;
+        if (spec.width == 512) {
+            /* EVEX.VPTERNLOGD's destination is also its first source: A=B=C=s0
+             * with imm8=0x55 is the NOT truth table.  Writing to a different
+             * register would consume that register's stale value. */
+            if (mc_simd_rrr(ctx, &spec, 3, 1, 0x25, s0, s0, s0, 0x55, 1) != 0) return -1;
+        } else {
+            if (mc_simd_rrr(ctx, &spec, 1, 1, 0x76, s1, s0, s0, 0, 0) != 0) return -1; /* all ones */
+            if (mc_simd_rrr(ctx, &spec, 1, 1, 0xEF, s0, s1, s0, 0, 0) != 0) return -1; /* ~src */
+        }
+        if (mc_simd_vec_store(ctx, &spec, dst, s0, 0) != 0) return -1;
+        return mc_emit_mov_acc_imm(ctx, 0);
+    }
+
+    /* ---- shifts --------------------------------------------------------- */
+    if (strcmp(op, "shl") == 0 || strcmp(op, "shr") == 0 || strcmp(op, "sar") == 0) {
+        int ext = (strcmp(op, "shl") == 0) ? 6 : (strcmp(op, "shr") == 0 ? 2 : 4);
+        int imm;
+        if (ac != 3) {
+            mc_error(ctx, call, "vintrin<%s,...> takes (dst_vector, src_vector, imm8)", op);
+            return -1;
+        }
+        if (strcmp(op, "sar") == 0 && !spec.is_signed) {
+            mc_error(ctx, call, "vintrin<sar,...> requires Int32 lanes (UInt32 has no "
+                                "arithmetic shift); use 'shr' for UInt32");
+            return -1;
+        }
+        dst = mc_simd_find_vec(ctx, call->data.call.args[0], &spec, "destination");
+        a = mc_simd_find_vec(ctx, call->data.call.args[1], &spec, "source");
+        if (!dst || !a) return -1;
+        if (!call->data.call.args[2] || call->data.call.args[2]->type != AST_LITERAL ||
+            call->data.call.args[2]->data.literal.is_float) {
+            mc_error(ctx, call, "vintrin<%s,...> needs a literal shift count in [0,255]", op);
+            return -1;
+        }
+        imm = (int)(call->data.call.args[2]->data.literal.value.int_value);
+        if (imm < 0 || imm > 31) {
+            /* x86 masks a 32-bit lane shift count to 5 bits; accepting 32..255
+             * would compile `shl x, 32` as a no-op without saying so. */
+            mc_error(ctx, call, "SIMD shift count %d is out of range: 32-bit lanes "
+                                "accept 0..31", imm);
+            return -1;
+        }
+        if (mc_simd_vec_load(ctx, &spec, a, s0, 0) != 0) return -1;
+        if (mc_simd_shift_imm(ctx, &spec, ext, s1, s0, imm) != 0) return -1;
+        if (mc_simd_vec_store(ctx, &spec, dst, s1, 0) != 0) return -1;
+        return mc_emit_mov_acc_imm(ctx, 0);
+    }
+    if (strcmp(op, "shlv") == 0 || strcmp(op, "shrv") == 0 || strcmp(op, "sarv") == 0) {
+        int opcode = (strcmp(op, "shlv") == 0) ? 0xF2 : (strcmp(op, "shrv") == 0 ? 0xD2 : 0xE2);
+        if (ac != 3) {
+            mc_error(ctx, call, "vintrin<%s,...> takes (dst_vector, src_vector, count)", op);
+            return -1;
+        }
+        if (strcmp(op, "sarv") == 0 && !spec.is_signed) {
+            mc_error(ctx, call, "vintrin<sarv,...> requires Int32 lanes");
+            return -1;
+        }
+        dst = mc_simd_find_vec(ctx, call->data.call.args[0], &spec, "destination");
+        a = mc_simd_find_vec(ctx, call->data.call.args[1], &spec, "source");
+        if (!dst || !a) return -1;
+        if (mc_simd_vec_load(ctx, &spec, a, s0, 0) != 0) return -1;
+        if (mc_simd_shift_var(ctx, &spec, opcode, s1, s0, call->data.call.args[2]) != 0) return -1;
+        if (mc_simd_vec_store(ctx, &spec, dst, s1, 0) != 0) return -1;
+        return mc_emit_mov_acc_imm(ctx, 0);
+    }
+
+    /* ---- blend by immediate dword mask --------------------------------- */
+    if (strcmp(op, "blend") == 0) {
+        int imm;
+        if (ac != 4) {
+            mc_error(ctx, call, "vintrin<blend,...> takes (dst, a, b, imm8 dword mask)");
+            return -1;
+        }
+        if (spec.nbytes == 64) {
+            mc_error(ctx, call, "vintrin<blend,...> with 64-byte vectors is not emitted: "
+                                "vpblendd's imm8 only names 8 dword lanes; use 16/32-byte "
+                                "vectors or an explicit mask sequence");
+            return -1;
+        }
+        dst = mc_simd_find_vec(ctx, call->data.call.args[0], &spec, "destination");
+        a = mc_simd_find_vec(ctx, call->data.call.args[1], &spec, "first source");
+        b = mc_simd_find_vec(ctx, call->data.call.args[2], &spec, "second source");
+        if (!dst || !a || !b) return -1;
+        if (!call->data.call.args[3] || call->data.call.args[3]->type != AST_LITERAL ||
+            call->data.call.args[3]->data.literal.is_float) {
+            mc_error(ctx, call, "vintrin<blend,...> needs a literal immediate mask");
+            return -1;
+        }
+        imm = (int)(call->data.call.args[3]->data.literal.value.int_value & 0xFF);
+        if (mc_simd_vec_load(ctx, &spec, a, s0, 0) != 0) return -1;
+        if (mc_simd_vec_load(ctx, &spec, b, s1, 0) != 0) return -1;
+        if (mc_simd_rrr(ctx, &spec, 3, 1, 0x02, s2, s0, s1, imm, 1) != 0) return -1;
+        if (mc_simd_vec_store(ctx, &spec, dst, s2, 0) != 0) return -1;
+        return mc_emit_mov_acc_imm(ctx, 0);
+    }
+
+    /* ---- three-source operations --------------------------------------- */
+    if (ac != 3) {
+        mc_error(ctx, call,
+                 "vintrin<%s,...> is not a known SIMD intrinsic or needs 3 operands "
+                 "(dst, a, b)", op);
+        return -1;
+    }
+    dst = mc_simd_find_vec(ctx, call->data.call.args[0], &spec, "destination");
+    a = mc_simd_find_vec(ctx, call->data.call.args[1], &spec, "first source");
+    b = mc_simd_find_vec(ctx, call->data.call.args[2], &spec, "second source");
+    if (!dst || !a || !b) return -1;
+    if (mc_simd_vec_load(ctx, &spec, a, s0, 0) != 0) return -1;
+    if (mc_simd_vec_load(ctx, &spec, b, s1, 0) != 0) return -1;
+
+    if (spec.width == 512 &&
+        (strcmp(op, "eq") == 0 || strcmp(op, "cmp") == 0 ||
+         strcmp(op, "lt") == 0 || strcmp(op, "gt") == 0)) {
+        /* EVEX.512 66 0F 76 writes a k-mask register, not a zmm; materialising a
+         * zmm vector mask needs VPCMPD + VPMOVM2D (AVX-512DQ).  Keep the 512-bit
+         * path honest instead of emitting a k-destination with a zmm register
+         * number (which would be silently wrong). */
+        mc_error(ctx, call,
+                 "SIMD compare '%s' is not emitted for 64-byte vectors: AVX-512 "
+                 "comparison targets a mask register (AVX-512DQ VPMOVM2D needed); use "
+                 "16/32-byte vectors for eq/lt/gt", op);
+        return -1;
+    }
+    if (strcmp(op, "add") == 0) {
+        if (mc_simd_rrr(ctx, &spec, 1, 1, 0xFE, s2, s0, s1, 0, 0) != 0) return -1;
+    } else if (strcmp(op, "sub") == 0) {
+        if (mc_simd_rrr(ctx, &spec, 1, 1, 0xFA, s2, s0, s1, 0, 0) != 0) return -1;
+    } else if (strcmp(op, "mul") == 0) {
+        if (mc_simd_rrr(ctx, &spec, 2, 1, 0x40, s2, s0, s1, 0, 0) != 0) return -1;
+    } else if (strcmp(op, "and") == 0) {
+        if (mc_simd_rrr(ctx, &spec, 1, 1, 0xDB, s2, s0, s1, 0, 0) != 0) return -1;
+    } else if (strcmp(op, "or") == 0) {
+        if (mc_simd_rrr(ctx, &spec, 1, 1, 0xEB, s2, s0, s1, 0, 0) != 0) return -1;
+    } else if (strcmp(op, "xor") == 0) {
+        if (mc_simd_rrr(ctx, &spec, 1, 1, 0xEF, s2, s0, s1, 0, 0) != 0) return -1;
+    } else if (strcmp(op, "min") == 0) {
+        if (mc_simd_rrr(ctx, &spec, 2, 1, spec.is_signed ? 0x39 : 0x3B, s2, s0, s1, 0, 0) != 0) return -1;
+    } else if (strcmp(op, "max") == 0) {
+        if (mc_simd_rrr(ctx, &spec, 2, 1, spec.is_signed ? 0x3D : 0x3F, s2, s0, s1, 0, 0) != 0) return -1;
+    } else if (strcmp(op, "eq") == 0 || strcmp(op, "cmp") == 0) {
+        if (mc_simd_rrr(ctx, &spec, 1, 1, 0x76, s2, s0, s1, 0, 0) != 0) return -1;
+    } else if (strcmp(op, "gt") == 0) {
+        if (spec.is_signed) {
+            if (mc_simd_rrr(ctx, &spec, 1, 1, 0x66, s2, s0, s1, 0, 0) != 0) return -1;
+        } else {
+            if (mc_simd_gt_u32(ctx, &spec, s2, s0, s1) != 0) return -1;
+        }
+    } else if (strcmp(op, "lt") == 0) {
+        if (spec.is_signed) {
+            if (mc_simd_rrr(ctx, &spec, 1, 1, 0x66, s2, s1, s0, 0, 0) != 0) return -1;
+        } else {
+            if (mc_simd_gt_u32(ctx, &spec, s2, s1, s0) != 0) return -1;
+        }
+    } else if (strcmp(op, "packssdw") == 0) {
+        if (mc_simd_rrr(ctx, &spec, 1, 1, 0x6B, s2, s0, s1, 0, 0) != 0) return -1;
+    } else if (strcmp(op, "packusdw") == 0) {
+        if (mc_simd_rrr(ctx, &spec, 2, 1, 0x2B, s2, s0, s1, 0, 0) != 0) return -1;
+    } else if (strcmp(op, "unpackld") == 0) {
+        if (mc_simd_rrr(ctx, &spec, 1, 1, 0x62, s2, s0, s1, 0, 0) != 0) return -1;
+    } else if (strcmp(op, "unpackhd") == 0) {
+        if (mc_simd_rrr(ctx, &spec, 1, 1, 0x6A, s2, s0, s1, 0, 0) != 0) return -1;
+    } else if (strcmp(op, "hadd") == 0) {
+        if (spec.width == 512) {
+            /* VPHADDD has no EVEX.512 encoding (AVX2-only); emitting the VEX
+             * bytes with an EVEX prefix would be an invalid instruction. */
+            mc_error(ctx, call, "SIMD 'hadd' is not available for 64-byte vectors: "
+                                "VPHADDD is AVX2-only; use 16/32-byte vectors");
+            return -1;
+        }
+        if (mc_simd_rrr(ctx, &spec, 2, 1, 0x02, s2, s0, s1, 0, 0) != 0) return -1;
+    } else {
+        mc_error(ctx, call, "unknown SIMD intrinsic 'vintrin<%s,...>': supported ops are "
+                            "load/loada/store/storea/broadcast/broadcastm, add/sub/mul/"
+                            "and/or/xor/not, shl/shr/sar/shlv/shrv/sarv, min/max/eq/lt/gt, "
+                            "blend, packssdw/packusdw/unpackld/unpackhd/hadd", op);
+        return -1;
+    }
+    if (mc_simd_vec_store(ctx, &spec, dst, s2, 0) != 0) return -1;
+    return mc_emit_mov_acc_imm(ctx, 0);
+}
+
 static int mc_emit_expr(McCtx *ctx, ASTNode *expr) {
     const char *op;
     int i;
@@ -9307,6 +9870,14 @@ static int mc_emit_expr(McCtx *ctx, ASTNode *expr) {
             mc_error(ctx, expr, "Unsupported binary operator '%s'", op);
             return -1;
         case AST_CALL: {
+            /* `vintrin<op,T,N>(...)` is a compiler intrinsic, not a call: it must be
+             * intercepted before call-target resolution (which would otherwise
+             * report an undefined function named 'vintrin<...>'). */
+            if (expr->data.call.func && expr->data.call.func->type == AST_IDENT &&
+                expr->data.call.func->data.ident.name &&
+                strncmp(expr->data.call.func->data.ident.name, "vintrin<", 8) == 0) {
+                return mc_emit_simd_intrinsic(ctx, expr);
+            }
             if (expr->data.call.func && expr->data.call.func->type == AST_ACCESS &&
                 expr->data.call.func->data.access.member &&
                 expr->data.call.func->data.access.object) {

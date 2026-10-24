@@ -371,3 +371,74 @@ Added parameterized hardware ISA calls for explicit I/O widths:
 Implementation path:
 - `mc_emit_hw_isa_param_call(...)` in codegen now recognizes `inport16/outport16/inport32/outport32`.
 - For 16-bit machine mode, operand-size prefixes are emitted where needed to preserve explicit width semantics.
+
+## 20. SIMD intrinsics: `vintrin<op, T, N>` (2026-10-24)
+
+`vector<T,N>` is the language vector type, and **N is the total byte size**:
+`16` = XMM, `32` = YMM, `64` = ZMM. The current emitter defines 32-bit lanes
+only (`UInt32` or `Int32`); a mismatch is a hard diagnostic, never a silent
+scalar fallback.
+
+### 20.1 Syntax
+
+```ae
+var a: vector<UInt32, 32>
+var b: vector<UInt32, 32>
+var c: vector<UInt32, 32>
+var p: ptr<UInt32> = g/in
+var q: ptr<UInt32> = g/out
+var n: UInt64 = 5
+
+vintrin<load,UInt32,32>(a, p)          // vmovdqu ymm0,[rax]
+vintrin<broadcast,UInt32,32>(b, n)     // vmovd xmm3,eax ; vpbroadcastd ymm0,xmm3
+vintrin<add,UInt32,32>(c, a, b)        // vpaddd ymm2,ymm0,ymm1
+vintrin<store,UInt32,32>(q, c)         // vmovdqu [rax],ymm0
+```
+
+Vector operands are ordinary `vector<T,N>` locals or globals. The intrinsic
+loads them into architectural scratch vectors, emits the operation, and stores
+the result back. **Scratch contract:** `xmm/ymm/zmm 0..2` are temporaries and
+`xmm3` holds a broadcast value or variable shift count; do not mix `vintrin`
+with `reg<"ymm0">`-style aliases in the same function without accounting for it.
+
+### 20.2 Operations
+
+| Group | Ops |
+| :--- | :--- |
+| Memory | `load`, `loada`, `store`, `storea`, `broadcast`/`bcast`, `bcastm` |
+| Integer 32-bit lanes | `add`, `sub`, `mul`, `and`, `or`, `xor`, `not` |
+| Shifts | `shl`, `shr`, `sar` (immediate 0..31); `shlv`, `shrv`, `sarv` (scalar count) |
+| Min/max | `min`, `max` (signed for `Int32`, unsigned for `UInt32`) |
+| Compare | `eq`, `lt`, `gt` (signed for `Int32`, unsigned for `UInt32`) |
+| Blend | `blend(dst,a,b,imm8)` — one dword-lane bit per lane (16/32-byte only) |
+| Pack / unpack | `packssdw`, `packusdw`, `unpackld`, `unpackhd`, `hadd` |
+
+`loada`/`storea` emit `vmovdqa`/`vmovdqa32` and therefore require an aligned
+address. All other memory ops are unaligned (`vmovdqu`/`vmovdqu32`).
+
+### 20.3 Representative machine code
+
+| Intrinsic | Bytes |
+| :--- | :--- |
+| `vintrin<load,UInt32,32>` | `C5 FE 6F 00` (`vmovdqu ymm0,[rax]`) |
+| `vintrin<store,UInt32,32>` | `C5 FE 7F 00` (`vmovdqu [rax],ymm0`) |
+| `vintrin<add,UInt32,32>` | `C5 FD FE D1` (`vpaddd ymm2,ymm0,ymm1`) |
+| `vintrin<mul,UInt32,32>` | `C4 E2 7D 40 D1` (`vpmulld ymm2,ymm0,ymm1`) |
+| `vintrin<blend,UInt32,32>(...,0xF0)` | `C4 E3 7D 02 D1 F0` (`vpblendd ymm2,ymm0,ymm1,0xF0`) |
+| `vintrin<packssdw,UInt32,32>` | `C5 FD 6B D1` (`vpackssdw ymm2,ymm0,ymm1`) |
+| `vintrin<add,UInt32,64>` | `62 F1 7D 48 FE D1` (`vpaddd zmm2,zmm0,zmm1`, EVEX) |
+| `vintrin<not,UInt32,64>` | `62 F3 7D 48 25 C0 55` (`vpternlogd zmm0,zmm0,zmm0,0x55`) |
+
+### 20.4 Required CPU features and limitations
+
+* 16/32-byte ops require AVX2 (plus AVX for the 128/256-bit VEX forms).
+* 64-byte ops require AVX-512F; `packssdw`/`packusdw` additionally require
+  AVX-512BW.
+* AVX-512 `eq`/`lt`/`gt` are **not emitted** (EVEX compare targets a k-mask and
+  would need VPCMPD + VPMOVM2D/AVX-512DQ); the compiler reports a hard error and
+  asks for 16/32-byte vectors. `blend` with 64-byte vectors and `hadd` with
+  64-byte vectors are likewise rejected (VPBLENDD imm8 has only 8 lane bits and
+  VPHADDD has no EVEX encoding).
+* Sources that do not call `vintrin<...>` are unaffected: the intrinsic path is
+  entered only for that reserved call prefix, and the compiler test goldens
+  (including a frozen AethelOS Kernel/Entry/Stage1 build) are byte-identical.

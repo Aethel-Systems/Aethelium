@@ -1,0 +1,10 @@
+var g/simd/out: [64]UInt32
+
+@entry
+func simd/bad/compare/zmm() : UInt64 {
+    var a: vector<UInt32, 64>
+    var b: vector<UInt32, 64>
+    var c: vector<UInt32, 64>
+    vintrin<eq,UInt32,64>(c, a, b)
+    return 0
+}
