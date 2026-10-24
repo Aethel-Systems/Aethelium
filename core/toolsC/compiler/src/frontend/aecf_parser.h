@@ -50,6 +50,14 @@ typedef struct {
     int bin_with_map;
     int freestanding;
     int rom_mode;
+
+    /* E-0.4 .srv 真实输入（与 --srv-* 命令行选项等价；AECF 优先由命令行覆盖） */
+    char *srv_domain;       /* Expand/srv/domain   -> sphere/id 派生 */
+    char *srv_function;     /* Expand/srv/function -> sphere/id 派生 */
+    int  has_srv_sip_policy;/* Expand/srv/sip-policy 是否给出 */
+    uint64_t srv_sip_policy;
+    int  srv_privilege_level; /* -1 = 未给出 */
+    int  srv_mode_behavior;   /* -1 = 未给出（0/1/2） */
 } AecfConfig;
 
 void aecf_config_init(AecfConfig *config);

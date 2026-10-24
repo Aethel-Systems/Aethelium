@@ -1,0 +1,92 @@
+# icc_status.tsv -- Aethelium's authoritative ABI constant table (non-callable).
+#
+# SOURCE OF TRUTH for the constants below:
+#   * status words        : AethelOS docs/ICC.md section 4 (frozen), plus the two
+#                           Ent/* produced by ICC.md section 6 items 181/182
+#                           (`Ent/Info`, `Ent/MemT`) which the reference kernel
+#                           defines at Complete/src/DMKernel/icc/ICC.ae:47-48.
+#   * slice control word  : AethelOS docs/ICC.md section 3 (frozen; D-18)
+#   * ICC call slot       : AethelOS docs/MAINLINE.md appendix B ruling D-32
+#                           (6-byte slot: 0F 05 + 4x 90, load-time rewritten to
+#                           FF 15 disp32) -- E-0.1.
+#   * Sys/Info, Sys/MemT  : AethelOS docs/ICC.md section 10 (the implementation's
+#                           frozen v1 receive layout). NOTE: the section text says
+#                           "32 bytes, 8 x u64", which is arithmetically 64 bytes;
+#                           both readings are exported (Span/Min = 32, Bytes = 64)
+#                           and the discrepancy is registered for the owner in
+#                           Aethelium/docs/EMIT-PLACEHOLDERS.md.
+#
+# Format: name <TAB> value <TAB> kind <TAB> note
+#   name  -- the identifier a `.ae` source writes (Slash-Tower name; no '_')
+#   value -- 0x hex or decimal
+#   kind  -- status | layout | ctrl | slot
+#
+# Every `status` row is machine-verified against the little-endian ASCII fold of
+# its own name by tools/gen_abi_table.py: a transcription slip is a generator
+# error, not a silently shipped wrong immediate.  `Err/Sip!` is present here but
+# is NOT writable in Aethelium source ('!' is not an identifier character); it
+# stays in the table so diagnostics can still suggest it.
+
+# ---- status words (docs/ICC.md section 4) -----------------------------------
+Res/Done	0x656E6F442F736552	status	ICC.md 4: completion, no entity product
+Ent/PrjW	0x576A72502F746E45	status	ICC.md 4: writable projection, RDX = VA
+Ent/PrjR	0x526A72502F746E45	status	ICC.md 4: read-only projection, RDX = VA
+Ent/PrjX	0x586A72502F746E45	status	ICC.md 4: fetch projection, RDX = VA
+Ent/CowA	0x41776F432F746E45	status	ICC.md 4: COW alias established, RDX = VA
+Ent/EvpS	0x537076452F746E45	status	ICC.md 4: evaporated, RDX = pages
+Ent/YldQ	0x51646C592F746E45	status	ICC.md 4: yielded, RDX = ACCB
+Ent/TrmS	0x536D72542F746E45	status	ICC.md 4: terminated, RDX = ACCB
+Ent/AudW	0x576475412F746E45	status	ICC.md 4: audit landed, RDX = record
+Ent/Info	0x6F666E492F746E45	status	ICC.md 6 #181 / ICC.ae:47: Sys/Info wrote N bytes
+Ent/MemT	0x546D654D2F746E45	status	ICC.md 6 #182 / ICC.ae:48: Sys/MemT wrote N bytes
+Err/Call	0x6C6C61432F727245	status	ICC.md 4: intent not in the 200-item dictionary
+Err/Args	0x736772412F727245	status	ICC.md 4: illegal argument
+Err/Sip!	0x217069532F727245	status	ICC.md 4: SIP resonance denied
+Err/Unim	0x6D696E552F727245	status	ICC.md 4: legal dictionary item, no handler yet
+Err/Phys	0x737968502F727245	status	ICC.md 4: physical layer failure, mappings rolled back
+Err/Stat	0x746174532F727245	status	ICC.md 4: target state forbids the call
+
+# ---- ICC call slot (MAINLINE D-32 / this round's E-0.1) ----------------------
+ICC/Slot/Size	6	slot	slot length in bytes
+ICC/Slot/Opcode	0x050F	slot	the two gate bytes (0F 05) little-endian
+ICC/Slot/Fill	0x90	slot	NOP padding byte (4x)
+ICC/Dict/Count	200	slot	number of ICC intents (ICC.md section 10 field 6)
+
+# ---- slice control word (docs/ICC.md section 3, frozen) ---------------------
+ICC/Ctrl/Span/Mask	0x0000FFFFFFFFFFFF	ctrl	[47:0] byte span
+ICC/Ctrl/Attr/Shift	48	ctrl	[55:48] access attributes
+ICC/Ctrl/Attr/Mask	0xFF	ctrl
+ICC/Ctrl/Dki/Shift	56	ctrl	[63:56] protection domain key
+ICC/Ctrl/Dki/Mask	0xFF	ctrl
+ICC/Ctrl/Dki/Max	15	ctrl	DKI > 15 is Err/Args
+ICC/Ctrl/Attr/Anon	0x01	ctrl	anonymous zero page materialisation
+ICC/Ctrl/Attr/Cow	0x02	ctrl	copy-on-write semantics
+ICC/Ctrl/Attr/Dsp	0x04	ctrl	direct segment projection
+ICC/Ctrl/Attr/Swapped	0x08	ctrl	backing from the AethelSwap volume
+ICC/Ctrl/Attr/Write	0x10	ctrl	write permission required
+ICC/Ctrl/Attr/Fetch	0x20	ctrl	fetch permission required (else NX)
+ICC/Ctrl/Attr/Bypass	0x40	ctrl	bypass the cache
+ICC/Ctrl/Attr/Reserved	0x80	ctrl	reserved, must be 0 (else Err/Args)
+
+# ---- Sys/Info receive layout (docs/ICC.md section 10) -----------------------
+Sys/Info/Abi	0x494349412F763100	layout	ABI word "AICI/v1"
+Sys/Info/Bytes	64	layout	8 x u64
+Sys/Info/Span/Min	32	layout	ICC.md section 10 wording ("32 bytes"); see header note
+Sys/Info/Slot/Cores	8	layout	pCore count actually managed
+Sys/Info/Slot/Ram	16	layout	physical RAM total bytes
+Sys/Info/Slot/Page	24	layout	page size
+Sys/Info/Slot/Free	32	layout	free physical frames
+Sys/Info/Slot/Features	40	layout	CPU capability bits
+Sys/Info/Slot/Dict	48	layout	ICC dictionary item count
+Sys/Info/Slot/Reserved	56	layout	reserved
+
+# ---- Sys/MemT receive layout (docs/ICC.md section 10) ----------------------
+Sys/MemT/Bytes	64	layout	8 x u64
+Sys/MemT/Slot/Ram	0	layout	physical RAM total bytes
+Sys/MemT/Slot/Free	8	layout	free physical frames
+Sys/MemT/Slot/Page	16	layout	page size
+Sys/MemT/Slot/Highest	24	layout	highest managed physical address
+Sys/MemT/Slot/Super	32	layout	2 MiB superblock count
+Sys/MemT/Slot/Bitmap	40	layout	PMM bitmap pages
+Sys/MemT/Slot/Reserved	48	layout	reserved low pages (256)
+Sys/MemT/Slot/Abi	56	layout	ABI word

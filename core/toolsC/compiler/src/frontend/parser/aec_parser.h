@@ -138,6 +138,14 @@ struct ASTNode {
             ASTNode *init_value;  /* 初始化值 */
             int is_const;         /* 是否为常量 */
             int is_mutable;       /* 是否可变 */
+            /* E-0.3: set only on the declarations of the generated ABI prelude
+             * (`core/abi/AethelABI.ae`).  Those constants are compile-time values
+             * registered in the constant table; they must NOT consume
+             * ConstantTruth storage, otherwise merely *shipping* the ABI would
+             * shift every artifact's data layout (and therefore every
+             * RIP-relative displacement in the code section) even for sources
+             * that never mention an ABI name. */
+            int is_abi_prelude;
         } var_decl;
         
         /* 代码块 */

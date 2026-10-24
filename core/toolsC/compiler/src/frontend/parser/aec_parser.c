@@ -2430,7 +2430,8 @@ static ASTNode* parse_unary(Parser *parser) {
 }
 
 static ASTNode* parse_multiplicative(Parser *parser) {
-    ASTNode *left = parse_unary(parser);
+    /* SD-10：乘除法的操作数比 `as` 松，所以取 parse_cast（`a as T * b` == `(a as T) * b`）。 */
+    ASTNode *left = parse_cast(parser);
     
     while (check(parser, TK_STAR) || check(parser, TK_SLASH) ||
            check(parser, TK_DIVIDE) ||
@@ -2442,7 +2443,7 @@ static ASTNode* parse_multiplicative(Parser *parser) {
         strncpy(node->data.binary_op.op, op.lexeme, 3);
         node->data.binary_op.op[3] = '\0';
         node->data.binary_op.left = left;
-        node->data.binary_op.right = parse_unary(parser);
+        node->data.binary_op.right = parse_cast(parser);
         left = node;
     }
     
@@ -2469,7 +2470,9 @@ static ASTNode* parse_additive(Parser *parser) {
 
 /* 修复：新增 parse_range 处理 .. 和 ... */
 static ASTNode* parse_range(Parser *parser) {
-    ASTNode *left = parse_cast(parser);  /* 改为调用 parse_cast */
+    /* SD-10：`as` 现在比 `<<`/`+`/`*` 更紧（见 parse_multiplicative），所以本层
+     * 的操作数从 parse_shift 取，而不是从 parse_cast 取。 */
+    ASTNode *left = parse_shift(parser);
     
     if (check(parser, TK_RANGE) || check(parser, TK_RANGE3) || check(parser, TK_RANGE_EXCLUSIVE)) {
         Token op = current_token(parser);
@@ -2484,7 +2487,7 @@ static ASTNode* parse_range(Parser *parser) {
             // 没有end表达式，这是一个"开放"范围
             node->data.range.end = NULL;
         } else {
-            node->data.range.end = parse_cast(parser);  /* 改为调用 parse_cast */
+            node->data.range.end = parse_shift(parser);
         }
         
         // TK_RANGE3 (..) 和 TK_RANGE (inclusive)，TK_RANGE_EXCLUSIVE (..<) exclusive
@@ -2495,9 +2498,16 @@ static ASTNode* parse_range(Parser *parser) {
     return left;
 }
 
-/* 新增：处理 as 类型转换运算符 */
+/* 处理 `as` 类型转换运算符。
+ *
+ * SD-10：`as` 必须比 `* / %`、`+ -`、`<< >>` **更紧**（C 语言的强转位置），
+ * 否则 `X as T + K` 里的 `+ K` 不会被任何一层消费，被**静默丢弃**。
+ * 旧的调用链是 parse_range -> parse_cast -> parse_shift -> parse_additive -> ...，
+ * 即 `as` 比 `+` 还松，于是 `&arr[0] as UInt64 + i*8` 编译成 `&arr[0] as UInt64`
+ * —— 没有诊断、产物里少了整整一项地址算术（AEFS 的下标/深度全为 0）。
+ * 现在 `as` 位于 parse_multiplicative 与 parse_unary 之间。 */
 static ASTNode* parse_cast(Parser *parser) {
-    ASTNode *left = parse_shift(parser);
+    ASTNode *left = parse_unary(parser);
     
     while (check(parser, TK_AS)) {
         advance(parser); // 消耗 'as'
@@ -2531,7 +2541,7 @@ static ASTNode* parse_relational(Parser *parser) {
         strncpy(node->data.binary_op.op, op.lexeme, 3);
         node->data.binary_op.op[3] = '\0';
         node->data.binary_op.left = left;
-        node->data.binary_op.right = parse_cast(parser); // 改为 parse_cast
+        node->data.binary_op.right = parse_range(parser); /* SD-10: 与左操作数同一层 */
         left = node;
     }
     
@@ -2691,7 +2701,38 @@ static ASTNode* parse_expression(Parser *parser) {
     }
     
     ASTNode *left = parse_ternary(parser);
-    
+
+    /* =====================================================================
+     * SD-10（不许静默）：表达式已经完整，却还剩下一个二元运算符。
+     *
+     * 这正是 `&arr[0] as UInt64 + i*8` 的旧行为：`as` 所在的层返回后没有
+     * 任何一层去消费 `+ i*8`，语句解析器直接跳过这些 token —— 编译成功、
+     * 产物里少了整项地址算术、没有任何诊断。凡是"表达式后紧跟运算符"的
+     * 形态都必须**编译期硬报错**，绝不静默丢弃子表达式。
+     * ===================================================================== */
+    if (check(parser, TK_PLUS) || check(parser, TK_MINUS) ||
+        check(parser, TK_STAR) || check(parser, TK_SLASH) ||
+        check(parser, TK_DIVIDE) || check(parser, TK_PERCENT) ||
+        check(parser, TK_LSHIFT) || check(parser, TK_RSHIFT) ||
+        check(parser, TK_EQ) || check(parser, TK_NE) ||
+        check(parser, TK_LT) || check(parser, TK_LE) ||
+        check(parser, TK_GT) || check(parser, TK_GE) ||
+        check(parser, TK_PIPE) || check(parser, TK_CARET) ||
+        check(parser, TK_AND) || check(parser, TK_OR) ||
+        check(parser, TK_NULL_COALESCE) ||
+        check(parser, TK_RANGE) || check(parser, TK_RANGE3) ||
+        check(parser, TK_RANGE_EXCLUSIVE)) {
+        Token bad = current_token(parser);
+        char msg[256];
+        snprintf(msg, sizeof(msg),
+                 "unexpected '%s' after a complete expression (SD-10): the operator and "
+                 "everything to its right would be silently dropped -- parenthesise the "
+                 "left operand (e.g. `(&x as T) %s k`) or use the documented precedence",
+                 bad.lexeme, bad.lexeme);
+        error(parser, msg);
+        return left;
+    }
+
     if (parser->debug) {
         fprintf(stderr, "[DEBUG] parse_expression: parse_ternary returned %s at pos=%d\n",
                 (left ? "node" : "NULL"), parser->pos);
@@ -3313,6 +3354,47 @@ static ASTNode* parse_type_no_paren(Parser *parser) {
         node->data.type.name = optional_type;
     }
     
+    /* =====================================================================
+     * CR-8b: post-fix array spelling `T[N]` -> the canonical internal `[N]T`.
+     *
+     * Both spellings are legal source: `[4]UInt64` is the prefix form the parser
+     * itself emits, and `UInt64[4]` (tests/corpus/positive/cast_add_precedence.ae
+     * and Makefile-style multi-dimensional declarations) is the post-fix one.  The
+     * post-fix `[4]` used to be **dropped whole**: the type name stayed `UInt64`,
+     * so the global was sized as an 8-byte scalar instead of a 32-byte array and
+     * indexing it stepped one byte (`mc_type_size_from_name` falls back to 8 for an
+     * unknown name and the element size to 1).  Same family as CR-1 (`[0x3C0]`
+     * read as one byte) and CR-6 (`ptr<T>(p)[i]` stepping one byte): a data access
+     * whose width/stride comes from something other than the declared type.
+     *
+     * Normalising here means every downstream consumer -- `mc_type_size_from_name`,
+     * `mc_ptr_elem_size_from_type`, struct layout, stack slots -- sees ONE array
+     * form.  `T[N][M]` is wrapped right-to-left, i.e. `[N][M]T`.
+     * ===================================================================== */
+    while (check(parser, TK_LBRACKET) && peek_token(parser, 1).type == TK_INT) {
+        char *array_size_expr;
+        char *array_type;
+        if (!match(parser, TK_LBRACKET)) break;
+        array_size_expr = parse_array_size_expression(parser);
+        if (!match(parser, TK_RBRACKET)) {
+            error(parser, "Expected ']' after array size");
+            free(array_size_expr);
+            break;
+        }
+        if (!array_size_expr || !*array_size_expr) {
+            free(array_size_expr);
+            break;
+        }
+        array_type = (char*)safe_malloc(strlen(array_size_expr) + strlen(node->data.type.name) + 4);
+        sprintf(array_type, "[%s]%s", array_size_expr, node->data.type.name);
+        free(array_size_expr);
+        /* `data.type.name` points at the literal "unknown" on some error paths. */
+        if (node->data.type.name && strcmp(node->data.type.name, "unknown") != 0) {
+            free(node->data.type.name);
+        }
+        node->data.type.name = array_type;
+    }
+
     free(full_type_path);
     return node;
 }

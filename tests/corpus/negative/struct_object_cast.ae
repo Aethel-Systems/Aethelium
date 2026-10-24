@@ -1,0 +1,25 @@
+/* SD-11b negative (owner ruling): casting a struct OBJECT to a pointer is a hard
+ * error.  The pointer value would be taken from the object's first word rather
+ * than from its address, so every field access off it is a wrong address -- the
+ * author must write `&object`. */
+struct Probe/Vol {
+    id: [16]UInt8
+    count: UInt64
+}
+
+var g/probe/vol: Probe/Vol
+
+func probe/global/object() : UInt64 {
+    return (g/probe/vol as ptr<Probe/Vol>)\count
+}
+
+func probe/local/object() : UInt64 {
+    var local/vol: Probe/Vol
+    return (local/vol as ptr<Probe/Vol>)\count
+}
+
+@entry
+func app/start() {
+    while true {
+    }
+}

@@ -1,0 +1,13 @@
+// E-0.1 positive: the literal `hardware\isa\syscall()` intrinsic is NOT the ICC
+// call form and keeps its historical 2-byte emission (0F 05).  Only the named
+// EightCC form emits the 6-byte slot, so pre-existing images that hand-rolled the
+// gate are byte-identical to before.
+//
+// `tests/e0_assert.py icc-raw-gate` asserts there is exactly one bare `0F 05`
+// that is NOT followed by the four NOPs.
+@entry
+func app/start() {
+    hardware {
+        hardware\isa\syscall()
+    }
+}

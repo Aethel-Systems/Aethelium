@@ -44,6 +44,10 @@ typedef struct {
     /* [任务实现-06] 入口点管理 */
     const char *entry_point_name;  /* 从命令行或@entry装饰器指定的入口点名称 */
     uint64_t pulse_memory_size;    /* 新增：支持 PulseMemory (BSS) 大小传参 */
+    /* E-0.4: 1 — 本编译单元确实声明了入口（@entry 或 --entry），0 — 没有。
+     * 与 `entry_point` 的区别：入口函数的偏移**可以是 0**（它是行为流的第一段），
+     * 因此"偏移为 0"不能用来判断"没有入口"。.srv 的 srv/genesis 需要这个事实。 */
+    int has_explicit_entry;
 } CodeGenerator;
 
 /**

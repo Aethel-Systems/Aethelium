@@ -1,0 +1,20 @@
+// CR-10 boundary: an EXPLICIT `extern var` keeps working.  AELibrary declares
+// `extern var g/mirror/state: Mirror/State/Topology`, and such a declaration IS in
+// the symbol table, so it never reaches the "nothing declares this name" branch the
+// fixture above is refused by.  Without this companion the check could be satisfied
+// by refusing cross-unit linkage altogether.
+extern var g/cr10/ext: [8]UInt64
+
+func cr10/Write(i: UInt64) {
+    g/cr10/ext[i] = 1
+}
+
+func cr10/Read(i: UInt64) : UInt64 {
+    return g/cr10/ext[i]
+}
+
+@entry
+func cr10/Entry() : UInt64 {
+    cr10/Write(2)
+    return cr10/Read(2)
+}

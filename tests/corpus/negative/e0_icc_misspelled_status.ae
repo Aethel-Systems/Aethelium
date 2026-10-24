@@ -1,0 +1,8 @@
+// E-0.3 negative: a misspelled ABI constant must FAIL with the nearest legal
+// item -- never compile as an undefined symbol resolved to zero.
+//
+// Expected diagnostic: closest ABI item: 'Res/Done'
+@entry
+func app/start() : UInt64 {
+    return Res/Dnoe
+}

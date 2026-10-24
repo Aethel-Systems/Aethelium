@@ -1,0 +1,37 @@
+// CR-1 lock: an array length is a NUMBER, and the compiler may not read it in
+// decimal only, nor coerce a failed parse to 1.
+//
+// `mc_type_size_from_name` parsed `[N]` with `strtoul(p, &next, 10)`, so the
+// hex page-size declaration AethelOS actually writes --
+// `gap: [0x3C0]UInt8` in Complete/src/Hardware/input/Keybd.ae -- parsed as the
+// decimal prefix "0", i.e. count 0, and `if (count == 0) count = 1;` turned that
+// into ONE BYTE.  Measured in the product: the `Keybd/Ring/Page` layout came out
+// 0x882 instead of 0x1100, every `\chars` access was `add rax,0x441` instead of
+// `add rax,0x800` (9 sites), and `g/keybd/queue` was placed inside the character
+// ring.  rc=0, no diagnostic.
+//
+// This fixture is the same shape in miniature and is locked byte for byte by
+// `run_compiler_tests.sh`: `head`/`tail` are 8 bytes each, so `gap` is at +0x10
+// and `chars` must be at +0x10 + 0x3C0 = +0x3D0.  Before CR-1 the second access
+// was `add rax,0x11` (the collapsed one-byte gap); now it must be `add rax,0x3D0`.
+//
+// `@packed` on purpose: it removes the alignment padding so the assertion is
+// about the *array length* alone and not about a rounded-up offset.
+var g/cr1/clear: UInt64 = 0
+
+@packed
+struct CR1/Ring {
+    head: UInt64
+    tail: UInt64
+    gap: [0x3C0]UInt8
+    chars: [0x800]UInt8
+}
+
+var g/cr1/ring: CR1/Ring
+
+@entry
+func cr1/hex/array/layout() : UInt64 {
+    g/cr1/ring\gap[0] = 1
+    g/cr1/ring\chars[0] = 2
+    return g/cr1/clear
+}

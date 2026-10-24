@@ -1,0 +1,15 @@
+/* SD-2 negative: a `const` whose initializer cannot be folded must be an error.
+ * It used to be dropped twice over -- the name was never registered AND its
+ * ConstantTruth cell stayed all-zero, so `BYTES` read 0 while `FIELDS * 8`
+ * evaluated to 64.  The initializer below is not a compile-time constant (it
+ * reads a global). */
+var counter: UInt64
+
+const FIELDS: UInt64 = 8
+const BYTES: UInt64 = counter * FIELDS
+
+@entry
+func app/start() {
+    while true {
+    }
+}

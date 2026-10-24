@@ -1,0 +1,15 @@
+// CR-10 (member): the struct IS known, so "there is no such member" is a fact.
+// A store to a non-existent member used to land at offset 0 -- silently writing
+// over the first field -- and a read used to be a loud-but-non-fatal offset 0.
+struct CR10/Hdr { abi: UInt64  mask: UInt64 }
+var g/cr10/hdr: CR10/Hdr
+
+func cr10/Bind() {
+    g/cr10/hdr\notafield = 0x1111
+}
+
+@entry
+func cr10/Entry() : UInt64 {
+    cr10/Bind()
+    return 0
+}

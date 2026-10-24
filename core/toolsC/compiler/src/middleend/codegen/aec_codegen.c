@@ -30,18 +30,31 @@
 #include "../aarch64_encoder.h"
 #include "../x86_encoder.h"
 #include "../hardware_layer.h"
+#include "../../frontend/abi_table.h"
 #include <stdlib.h>
 #include <string.h>
 #include <stdarg.h>
 #include <stdint.h>
 #include <limits.h>
 #include <ctype.h>
+#include <errno.h>   /* CR-1: strtoull/strtoul range errors are checked, not ignored */
 
 #ifndef FORMAT_EXE
 #define FORMAT_EXE 11
 // 添加
 #define FORMAT_WSYS 12
 #endif
+
+/* CR-2b: `gen->target_format` carries the numbers `aethelc_main.c` assigns, and
+ * those DISAGREE with the `format_type_t` enum this file also includes
+ * (`formats.h`: AKI=0/HDA=1/SRV=2/AETB=3 vs main: AETB=0/AKI=1/SRV=2/HDA=3).
+ * The code below already works around it with literals (`|| 4 || 7`); these names
+ * make the CR-2b container test readable without pretending the enum is usable. */
+#define MC_TF_AETB 0
+#define MC_TF_AKI  1
+#define MC_TF_SRV  2
+#define MC_TF_HDA  3
+#define MC_TF_AEB  13
 
 #define EXE_PORTAL_STACK_FRAME_SIZE 0x80
 #define EXE_PORTAL_SLOT_NTWRITEFILE 0x00
@@ -1850,16 +1863,32 @@ typedef struct {
     int32_t planned_local_bytes;
     int target_format;
     int current_func_is_efi;
+    /* SD-1: the declared return type of the function currently being emitted.
+     * `return <expr>` truncates the accumulator to this width, so a narrow return
+     * can never carry a neighbour's bytes back to the caller. */
+    const char *current_func_return_type;
     int32_t uefi_system_table_offset;
     /* === 新增：支持 break 的最内层循环退出 label === */
     int break_label;
+    /* SD-8: the innermost loop's CONTINUE target.  For a `while` loop that is the
+     * loop head (the condition), so `continue` re-tests it.  -1 means "no loop in
+     * scope": `continue` and `break` are then hard errors, never silent no-ops
+     * (the backend used to fall through `default: return 0`, so every `continue`
+     * in AethelOS Stage-1's parser became a jump to the next instruction). */
+    int continue_label;
     uint64_t pulse_memory_size;    /* 新增：代表 PulseMemory (BSS) 段的大小 */
     /* First hard codegen error, with source line. Set by mc_error() and folded
      * into the CodeGenerator error message by the top-level emitter, so a
      * compiler-generated diagnostic names the offending symbol and line instead
      * of surfacing as a generic "Failed to emit function machine code" (T2.0.3,
      * closes R-02: undefined value/address symbols must never become `mov rax,0`). */
-    char err[256];
+    char err[640];   /* CR-10: long-enough for the resolved-path hints; 256 truncated them */
+    /* CR-1: set as soon as a *type name* is rejected (an array length that is
+     * empty, zero, negative, or followed by junk).  A separate flag from `err[0]`
+     * because several type-size queries are pure lookups whose callers have no
+     * failure return; this flag lets the emitter refuse to write an artifact at
+     * all instead of rounding a rejected type up to 8 bytes. */
+    int type_name_error;
 } McCtx;
 /* ---------------- 替换结束 ---------------- */
 
@@ -1882,6 +1911,68 @@ static void mc_error(McCtx *ctx, const ASTNode *node, const char *fmt, ...) {
     }
 }
 
+/* ============================================================================
+ * CR-10: an lvalue that does not resolve is a HARD error, never a dropped store.
+ *
+ * `AetheOS/Complete/src/Hardware/input/Keybd.ae`'s `keybd/bind()` wrote
+ *
+ *     g/keybd/ring/page/upcall\abi = KEYBD/UPCL/ABI     // '/' where '\' was meant
+ *
+ * `g/keybd/ring/page/upcall` is not a declared global, so the address builder
+ * failed, and the assignment emitter threw the store away and returned SUCCESS:
+ * the function emitted NONE of its eight ring-header stores, the header stayed
+ * all-zero, the kernel refused the binding with `Err/Args r=0x20` and the entire
+ * keyboard chain was dead -- with rc=0 and, because `mc_error` only surfaces when
+ * emission fails, no printed diagnostic either.
+ *
+ * Every path that gives up on an assignment target now reports here.  The helper
+ * also recognises the exact authoring mistake: when a DECLARED global is a proper
+ * separator-prefix of the unresolved path, the suggestion is spelled out
+ * (`g/keybd/ring/page\upcall\abi`), which is the fix the author has to make.
+ * ========================================================================== */
+static void mc_lvalue_separator_hint(McCtx *ctx, const char *path, const char *suffix,
+                                     char *out, size_t out_sz) {
+    int i;
+    if (!out || out_sz == 0) return;
+    out[0] = '\0';
+    if (!ctx || !path || !*path) return;
+    for (i = 0; i < ctx->global_symbol_count; i++) {
+        const char *n = ctx->global_symbols[i].name;
+        size_t len;
+        if (!n) continue;
+        len = strlen(n);
+        if (len == 0 || strncmp(path, n, len) != 0) continue;
+        if (path[len] != '/' && path[len] != '\\') continue;
+        snprintf(out, out_sz,
+                 " -- did you mean '%s\\%s%s'? '%s' is a declared global of type '%s', so this "
+                 "looks like '/' where '\\' was meant",
+                 n, path + len + 1, (suffix && *suffix) ? suffix : "", n,
+                 ctx->global_symbols[i].type_name ? ctx->global_symbols[i].type_name : "?");
+        return;
+    }
+}
+
+static void mc_lvalue_error(McCtx *ctx, const ASTNode *node, const char *target,
+                            const char *decl_type, const char *why, const char *hint) {
+    char msg[640];
+    size_t used;
+    if (ctx) ctx->type_name_error = 1;   /* sticky: the emitter refuses the artifact */
+    snprintf(msg, sizeof(msg), "cannot resolve '%s': %s%s%s%s%s",
+             (target && *target) ? target : "<expression>",
+             why ? why : "the name is not declared here",
+             decl_type ? " (declared type '" : "",
+             decl_type ? decl_type : "",
+             decl_type ? "')" : "",
+             (hint && *hint) ? hint : "");
+    used = strlen(msg);
+    if (used + 80 < sizeof(msg)) {
+        snprintf(msg + used, sizeof(msg) - used,
+                 " [CR-10: an unresolved name is a hard error, not a silent no-op]");
+    }
+    mc_error(ctx, node, "%s", msg);
+}
+
+
 static int mc_emit_mov_acc_arg(McCtx *ctx, int arg_idx);
 static int mc_emit_mov_acc_from_reg_id(McCtx *ctx, int reg_id);
 static int mc_emit_load_acc_from_stack(McCtx *ctx, int32_t stack_offset);
@@ -1898,14 +1989,27 @@ static uint32_t mc_array_elem_size_from_type_name(McCtx *ctx, const char *type_n
 static int mc_symbol_pointer_base_to_rax(McCtx *ctx, const McSymbol *sym);
 static int mc_symbol_base_addr_to_rax(McCtx *ctx, const McSymbol *sym);
 static int mc_emit_address_of_access(McCtx *ctx, ASTNode *access, const char **field_type_out, uint32_t *field_size_out);
+static int mc_build_access_path(ASTNode *node, char *buf, size_t buf_sz);
 static int mc_emit_indexed_address(McCtx *ctx, ASTNode *access);
 static int mc_eval_const_expr(McCtx *ctx, ASTNode *expr, uint64_t *out);
 static uint32_t mc_type_size_from_name(McCtx *ctx, const char *type_name);
 static const char *mc_expr_runtime_type_name(McCtx *ctx, ASTNode *expr);
 
 static const char *mc_access_runtime_type_name(McCtx *ctx, ASTNode *access);
-static const char *mc_strip_cast_prefix(const char *type_name);
+/* CR-6: balanced `cast<...>` unwrapping and bracket matching, shared by the
+ * type-size / element-size / deref-width queries. */
+static const char *mc_unwrap_type_text(const char *type_name, char *out, size_t out_sz);
+static const char *mc_matching_gt(const char *start);
 static uint32_t mc_find_or_add_extern_symbol(AETBGenerator *aetb, const char *name);
+/* SD-1 (silent-defect round): the static type of an expression, and the width of
+ * the scalar a pointer expression points at.  Both are pure queries: they emit no
+ * code and have no side effects, so a width decision can be made before the
+ * operand is materialised in RAX. */
+static const char *mc_static_type_name(McCtx *ctx, ASTNode *expr);
+static uint32_t mc_deref_scalar_width(McCtx *ctx, ASTNode *operand);
+static const char *mc_reference_type_name(McCtx *ctx, ASTNode *ref);
+static int mc_emit_deref_load(McCtx *ctx, uint32_t width);
+static int mc_emit_truncate_acc_to_type(McCtx *ctx, const char *type_name);
 
 
 /* core/toolsC/compiler/src/middleend/codegen/aec_codegen.c */
@@ -2117,6 +2221,25 @@ static int mc_emit_mov_dx_imm(McCtx *ctx, uint16_t port) {
     }
     if (mc_emit_u8(&ctx->code, 0xBA) != 0) return -1; /* mov edx, imm32 */
     return mc_emit_u32(&ctx->code, (uint32_t)port);
+}
+
+/* SD-4 -- load a 16-bit port number into DX for `in al,dx` / `out dx,al`.
+ *
+ * This MUST carry the 0x66 operand-size prefix.  `BA imm16` without it is a
+ * 4-byte `mov edx, imm32`, which consumes the following `EC`/`EE` as immediate
+ * bytes: the `in`/`out` is never executed and the whole `aefs/diag/*` channel
+ * becomes a silent no-op.  Measured before the fix (ndisasm -b64):
+ *     BA FD 03 EC 0F  ->  mov edx,0xfec03fd     (intended mov dx,0x3FD; in al,dx)
+ *     BA F8 03 EE 48  ->  mov edx,0x48ee03f8   (intended mov dx,0x3F8; out dx,al)
+ *
+ * In 16-bit mode the operand size is already 16, so no prefix is needed. */
+static int mc_emit_mov_dx_imm_prefixed(McCtx *ctx, uint16_t port) {
+    if (!ctx) return -1;
+    if (ctx->machine_bits != 16) {
+        if (mc_emit_u8(&ctx->code, 0x66) != 0) return -1; /* operand size: DX, not EDX */
+    }
+    if (mc_emit_u8(&ctx->code, 0xBA) != 0) return -1;     /* mov dx, imm16 */
+    return mc_emit_u16(&ctx->code, port);
 }
 
 static int mc_emit_out_dx_al_imm(McCtx *ctx, uint16_t port, uint8_t val) {
@@ -2532,47 +2655,12 @@ static void mc_note_reg_binding(McCtx *ctx, int reg_id) {
     ctx->bound_reg_mask |= (1u << reg_id);
 }
 
-/* Width-preserving `mov [rax+disp], src` for the scratch registers the store
- * sequences may use, including R8-R15 (REX.R) so that R10 is encodable for every
- * field width. REX.B is never needed: the base is always RAX. */
-static int mc_emit_store_scratch_to_rax_disp(McCtx *ctx, int src_reg_id, int32_t disp, uint32_t width) {
-    uint8_t rex_r = (src_reg_id > 7) ? 0x04 : 0x00;
-    uint8_t modrm;
-    if (!ctx || !mc_is_x64(ctx)) return -1;
-    if (src_reg_id < 0 || src_reg_id > 15) return -1;
-    modrm = (uint8_t)((src_reg_id & 0x7) << 3);  /* rm = 000 = [rax] */
-    switch (width) {
-        case 1:
-            /* SPL/BPL/SIL/DIL (4-7) and R8B-R15B need a REX to avoid AH/CH/DH/BH. */
-            if (src_reg_id > 3) {
-                if (mc_emit_u8(&ctx->code, (uint8_t)(0x40 | rex_r)) != 0) return -1;
-            }
-            if (mc_emit_u8(&ctx->code, 0x88) != 0) return -1;
-            break;
-        case 2:
-            if (mc_emit_u8(&ctx->code, 0x66) != 0) return -1;
-            if (src_reg_id > 7 && mc_emit_u8(&ctx->code, (uint8_t)(0x40 | rex_r)) != 0) return -1;
-            if (mc_emit_u8(&ctx->code, 0x89) != 0) return -1;
-            break;
-        case 4:
-            if (src_reg_id > 7 && mc_emit_u8(&ctx->code, (uint8_t)(0x40 | rex_r)) != 0) return -1;
-            if (mc_emit_u8(&ctx->code, 0x89) != 0) return -1;
-            break;
-        case 8:
-        default:
-            if (mc_emit_u8(&ctx->code, (uint8_t)(0x48 | rex_r)) != 0) return -1;
-            if (mc_emit_u8(&ctx->code, 0x89) != 0) return -1;
-            break;
-    }
-    if (disp >= -128 && disp <= 127) return mc_emit_modrm_disp8(&ctx->code, modrm, disp);
-    return mc_emit_modrm_disp32(&ctx->code, modrm, disp);
-}
-
-static int mc_emit_pop_reg_id(McCtx *ctx, int reg_id) {
-    if (!ctx || !mc_is_x64(ctx) || reg_id < 0 || reg_id > 15) return -1;
-    if (reg_id > 7 && mc_emit_u8(&ctx->code, 0x41) != 0) return -1;   /* REX.B */
-    return mc_emit_u8(&ctx->code, (uint8_t)(0x58 | (reg_id & 0x7)));
-}
+/* R-54：这里原本有两个"可以借用 R8–R15"的辅助函数
+ * （`mc_emit_store_scratch_to_rax_disp` 支持 REX.R 编码、`mc_emit_pop_reg_id`
+ * 支持 pop r8–r15）。它们存在的唯一理由是把 R10 当存储 scratch —— 而那正是
+ * 摧毁 EightCC 弹性扩展寄存器通道的元凶（见 mc_store_guard_begin 的说明）。
+ * 删除它们，而不是留着不用：只要这样的编码器还在，下一个需要 scratch 的人
+ * 就会再一次伸手去拿 R10。 */
 
 /* ---------------------------------------------------------------------------
  * R-47 store guard: the three calls bracket the emission of an lvalue store.
@@ -2604,38 +2692,44 @@ static int mc_emit_pop_reg_id(McCtx *ctx, int reg_id) {
  * never destroyed no matter how many registers the function binds.
  * ------------------------------------------------------------------------- */
 typedef struct {
-    int rcx_guarded;   /* no scratch was free: RCX was pushed; end must pop it */
-    int scratch;       /* register that carries the value, or -1 to use RCX */
+    int rcx_guarded;   /* RCX was pushed; end must pop it */
+    int scratch;       /* always RCX; kept explicit so commit() has one shape */
 } McStoreGuard;
 
+/* R-54：scratch 池里**只剩 RCX**。
+ *
+ * R-47 当年把池子设成 {RCX, R10}，理由是"这两个寄存器本后端已经在当表达式
+ * scratch 用"。但 R10 属于 EightCC 弹性扩展寄存器组（RBX/RBP/R8–R15）
+ * （docs/design/AethelOS内核直接调用规范设计-EightCC.md §1.2、
+ * AethelOS/docs/ICC.md §2：`RBX/RBP/R8–R15` 在 ICC 路径上必须全程保持），所以
+ * "把 R10 当 scratch" 与 ICC 契约直接冲突：`syscall/entry` 的**第一条存储**
+ * （`g/cpu/0\syscall/rcx = ret/rip`）会因为 RCX 已被 `reg<"rcx">` 绑定而改用
+ * `pop r10`，于是用户态刚装进 R10 的扩展操作数还没被内核读一眼就被左操作数覆盖。
+ *
+ * 现在池子只允许包含"ICC 四寄存器矩阵之外、且本后端可以合法借用的"寄存器：
+ *   * RAX/RDI/RSI/RDX —— ICC 入参矩阵，禁用；
+ *   * RBX/RBP/R8–R15 —— 弹性扩展寄存器组，禁用；
+ *   * RSP —— 栈指针，禁用；
+ *   * RCX —— SYSCALL 硬件写入返回 RIP，进门后必然被显式保存，是唯一的合法 scratch。
+ * RCX 若被本函数用 `reg<"rcx">` 绑定成活通道，就 `push rcx` / `pop rcx` 保护它：
+ * 活跃绑定永远不会被摧毁，代价是两条指令，而不是毁掉一个 ICC 通道。 */
 static int mc_store_guard_begin(McCtx *ctx, McStoreGuard *g) {
-    static const int candidates[] = { 1 /*rcx*/, 10 /*r10*/ };
-    size_t i;
     if (!ctx || !g) return -1;
     g->rcx_guarded = 0;
-    g->scratch = -1;
+    g->scratch = 1 /*rcx*/;
     if (!mc_is_x64(ctx)) return 0;   /* 16/32-bit keeps the historical RCX scratch */
-    for (i = 0; i < sizeof(candidates) / sizeof(candidates[0]); i++) {
-        if (mc_reg_is_bound(ctx, candidates[i])) continue;
-        g->scratch = candidates[i];
-        break;
-    }
-    if (g->scratch < 0) {
+    if (mc_reg_is_bound(ctx, 1)) {
         if (mc_emit_u8(&ctx->code, 0x51) != 0) return -1;   /* push rcx: protect the binding */
         g->rcx_guarded = 1;
     }
     return 0;
 }
 
-/* `pop SCRATCH ; mov [rax+disp], SCRATCH`. RAX must already hold the address. */
+/* `pop rcx ; mov [rax+disp], rcx`. RAX must already hold the address. */
 static int mc_store_guard_commit(McCtx *ctx, const McStoreGuard *g, int32_t disp, uint32_t width) {
     if (!ctx || !g) return -1;
-    if (g->scratch < 0) {
-        if (mc_emit_u8(&ctx->code, 0x59) != 0) return -1;   /* pop rcx (value) */
-        return mc_emit_store_rcx_to_rax_disp(ctx, disp, width);
-    }
-    if (mc_emit_pop_reg_id(ctx, g->scratch) != 0) return -1;
-    return mc_emit_store_scratch_to_rax_disp(ctx, g->scratch, disp, width);
+    if (mc_emit_u8(&ctx->code, 0x59) != 0) return -1;   /* pop rcx (value) */
+    return mc_emit_store_rcx_to_rax_disp(ctx, disp, width);
 }
 
 static int mc_store_guard_end(McCtx *ctx, const McStoreGuard *g) {
@@ -2651,39 +2745,111 @@ static const char *mc_trim_type_prefixes(const char *type_name) {
     return type_name;
 }
 
+/* ============================================================================
+ * CR-1: array lengths are parsed with base 0, and a bad length is FATAL.
+ *
+ * `mc_type_size_from_name` used `strtoul(p, &next, 10)`, i.e. it only understood
+ * decimal counts, and then silently coerced `count == 0` to 1.  AethelOS declares
+ * its page-sized structures in hex (`gap: [0x3C0]UInt8` in
+ * Complete/src/Hardware/input/Keybd.ae), so `0x3C0` parsed as the decimal prefix
+ * "0" -> count 0 -> coerced to 1 byte.  Consequence measured in the product: the
+ * `Keybd/Ring/Page` layout came out 0x882 instead of 0x1100, `\chars` landed at
+ * +0x441 instead of +0x800, `add rax,0x441` appeared 9 times, and the global
+ * `g/keybd/queue` was placed *inside* the character ring.  Nothing reported it:
+ * rc=0 and a silently wrong artifact.
+ *
+ * Three defects in one expression, all closed here:
+ *   1. the radix (base 10)         -> base 0: decimal, 0x hex, 0b binary, 0 octal;
+ *   2. "unparseable" == "0"        -> a length must be a number, and must be > 0;
+ *   3. trailing junk swallowed     -> `[16Q]` used to mean 16; now it is an error.
+ *
+ * A rejected length is a hard diagnostic (`mc_error` + `ctx->type_name_error`),
+ * never a silent 1 and never a silent 8.
+ * ========================================================================== */
+static int mc_parse_array_count_text(const char *inner, size_t len, uint32_t *out) {
+    char buf[64];
+    const char *p;
+    char *next;
+    unsigned long long product = 1;
+    int factors = 0;
+    if (!inner || !out || len == 0 || len >= sizeof(buf)) return -1;
+    memcpy(buf, inner, len);
+    buf[len] = '\0';
+    p = buf;
+    for (;;) {
+        unsigned long long factor;
+        while (*p == ' ' || *p == '\t') p++;
+        if (*p == '\0') break;
+        if (*p == '*') return -1;                       /* leading or doubled '*' */
+        errno = 0;
+        factor = strtoull(p, &next, 0);                 /* CR-1: radix self-detecting */
+        if (next == p) return -1;                       /* no digits at all */
+        if (errno == ERANGE || factor == 0) return -1;  /* a length is never 0 */
+        if (factor > 0xFFFFFFFFull) return -1;
+        if (product > 0xFFFFFFFFull / factor) return -1;
+        product *= factor;
+        factors++;
+        p = next;
+        while (*p == ' ' || *p == '\t') p++;
+        if (*p == '*') { p++; continue; }
+        if (*p != '\0') return -1;                      /* trailing junk: `[16Q]` */
+    }
+    if (factors == 0 || product == 0) return -1;
+    *out = (uint32_t)product;
+    return 0;
+}
+
+static void mc_type_name_error(McCtx *ctx, const char *type_name, const char *why) {
+    if (ctx) ctx->type_name_error = 1;
+    mc_error(ctx, NULL, "invalid type '%s': %s",
+             type_name ? type_name : "<null>", why);
+}
+
 static uint32_t mc_type_size_from_name(McCtx *ctx, const char *type_name) {
     const char *t = mc_trim_type_prefixes(type_name);
+    char unwrapped[256];
     if (!t) return 8;
-    
+
+    /* CR-6: `cast<T>` / `cast<ptr<T>>` are *cast spellings*, not type names.  The
+     * type a value declared from one of them has is T (or ptr<T>).  Without this,
+     * every query fell through to the 8-byte "unknown type" default -- so a
+     * `let v = cast<UInt8>(x)` carried width 8 wherever its inferred type was
+     * consulted.  Unwrapping never recurses through this function. */
+    if (strncmp(t, "cast<", 5) == 0) {
+        const char *u = mc_unwrap_type_text(t, unwrapped, sizeof(unwrapped));
+        if (u && u != t) t = u;
+    }
+
     if (t[0] == '[') {
         const char *rbracket = strchr(t, ']');
-        if (rbracket && rbracket > t + 1) {
-            char size_str[64];
-            size_t len = rbracket - t - 1;
-            if (len < sizeof(size_str)) {
-                memcpy(size_str, t + 1, len);
-                size_str[len] = '\0';
-                
-                uint32_t count = 1;
-                char *p = size_str;
-                char *next;
-                count = (uint32_t)strtoul(p, &next, 10);
-                while (next && *next != '\0') {
-                    if (*next == '*') {
-                        p = next + 1;
-                        count *= (uint32_t)strtoul(p, &next, 10);
-                    } else if (*next == ' ') {
-                        next++;
-                    } else {
-                        break;
-                    }
-                }
-                
-                uint32_t elem_size = mc_type_size_from_name(ctx, rbracket + 1);
-                if (count == 0) count = 1;
-                return count * elem_size;
-            }
+        uint32_t count = 0;
+        uint32_t elem_size;
+        if (!rbracket) {
+            mc_type_name_error(ctx, t, "array type without a closing ']'");
+            return 0;
         }
+        if (rbracket == t + 1) {
+            mc_type_name_error(ctx, t, "empty array length; write a non-zero count, "
+                                       "e.g. [0x3C0] or [16*4]");
+            return 0;
+        }
+        if (mc_parse_array_count_text(t + 1, (size_t)(rbracket - t - 1), &count) != 0) {
+            mc_type_name_error(ctx, t, "invalid array length; write a non-zero count "
+                                       "(decimal or 0x-prefixed), e.g. [0x3C0] or [16*4] "
+                                       "-- a failed parse is never treated as 1");
+            return 0;
+        }
+        elem_size = mc_type_size_from_name(ctx, rbracket + 1);
+        if (elem_size == 0) {
+            /* the element type was already diagnosed */
+            mc_type_name_error(ctx, t, "array element type is invalid or zero-sized");
+            return 0;
+        }
+        if (count > 0xFFFFFFFFu / elem_size) {
+            mc_type_name_error(ctx, t, "array is larger than 4 GiB");
+            return 0;
+        }
+        return count * elem_size;
     }
     
     if (strcmp(t, "UInt8") == 0 || strcmp(t, "Int8") == 0 ||
@@ -2701,8 +2867,23 @@ static uint32_t mc_type_size_from_name(McCtx *ctx, const char *type_name) {
         const char *comma = strrchr(t, ',');
         const char *gt = strrchr(t, '>');
         if (comma && gt && comma < gt) {
-            uint32_t n = (uint32_t)strtoul(comma + 1, NULL, 10);
-            if (n > 0) return n;
+            /* CR-1: the same radix defect as `[N]T` -- `vector<T, 0x100>` used to
+             * fall through to the 8-byte default because "0x100" parsed as 0. */
+            char *vnext = NULL;
+            uint32_t n;
+            errno = 0;
+            n = (uint32_t)strtoul(comma + 1, &vnext, 0);
+            if (errno == ERANGE || vnext == comma + 1 || n == 0) {
+                mc_type_name_error(ctx, t, "invalid vector length; write a non-zero count");
+                return 0;
+            }
+            while (vnext && (*vnext == ' ' || *vnext == '\t')) vnext++;
+            if (vnext && *vnext != '\0' && *vnext != '>') {
+                mc_type_name_error(ctx, t, "invalid vector length; trailing characters "
+                                           "after the count");
+                return 0;
+            }
+            return n;
         }
     }
     
@@ -2901,6 +3082,14 @@ static int mc_add_struct_layout(McCtx *ctx, ASTNode *decl) {
         uint32_t falign = fsz;
         McStructField *grown_fields;
         if (!fname) continue;
+        /* CR-1: never build a layout from a type that was rejected (a zero-length
+         * or unparseable array length).  Only fatal when the size query itself
+         * recorded the error, so a genuinely empty struct is untouched. */
+        if (ctx->type_name_error) {
+            mc_error(ctx, decl, "struct '%s' field '%s' has an invalid type",
+                     decl->data.struct_decl.name, fname);
+            return -1;
+        }
         
         if (type_name && mc_trim_type_prefixes(type_name)[0] == '[') {
             falign = mc_array_elem_size_from_type_name(ctx, type_name, 1);
@@ -2957,7 +3146,8 @@ static const char *mc_extract_struct_name_from_type(const char *type_name, const
     return buf;
 }
 
-static int mc_emit_access_base_object(McCtx *ctx, ASTNode *obj, const char **struct_name_out) {
+static int mc_emit_access_base_object(McCtx *ctx, ASTNode *obj, const char *member_suffix,
+                                       const char **struct_name_out) {
     McSymbol *sym;
     const char *type_name;
     const char *struct_name;
@@ -2972,7 +3162,19 @@ static int mc_emit_access_base_object(McCtx *ctx, ASTNode *obj, const char **str
         if (!sym) {
             sym = mc_find_symbol(ctx->global_symbols, ctx->global_symbol_count, obj->data.ident.name);
         }
-        if (!sym || !sym->type_name) return -1;
+        if (!sym || !sym->type_name) {
+            /* CR-10: the base of `X\field` names nothing that is declared here.
+             * This is reachable from a read and from an assignment target; in both
+             * cases the address cannot exist, so it is a hard error. */
+            char hint[320];
+            char suffix[160];
+            if (member_suffix && *member_suffix) snprintf(suffix, sizeof(suffix), "\\%s", member_suffix);
+            else suffix[0] = '\0';
+            mc_lvalue_separator_hint(ctx, obj->data.ident.name, suffix, hint, sizeof(hint));
+            mc_lvalue_error(ctx, obj, obj->data.ident.name, NULL,
+                            "no local, global, register or field of that name exists here", hint);
+            return -1;
+        }
         type_name = mc_trim_type_prefixes(sym->type_name);
         struct_name = mc_extract_struct_name_from_type(type_name, "ptr<");
         if (!struct_name) struct_name = mc_extract_struct_name_from_type(type_name, "view<");
@@ -3002,6 +3204,42 @@ static int mc_emit_access_base_object(McCtx *ctx, ASTNode *obj, const char **str
         if (!struct_name && type_name[0] == '*') struct_name = type_name + 1;
         if (!struct_name && strncmp(type_name, "[*]", 3) == 0) struct_name = type_name + 3;
         if (!struct_name) return -1;
+        /* SD-11b -- loud, never silent: `X as ptr<S>` where X is a struct OBJECT
+         * (not an address) is not a meaningful cast.  `mc_emit_expr` materialises
+         * the object's first word, so the "pointer" is the struct's own contents
+         * and every `(...)\field` off it is a wrong address.  AetheOS does this
+         * nowhere (all 297 real sites cast an address-typed name), so the emission
+         * is left alone for now and the shape is simply made impossible to miss.
+         * If the owner rules that `X as ptr<S>` means `&X`, this is the one place
+         * to change. */
+        {
+            const char *operand_type = mc_static_type_name(ctx, obj->data.typecast.expr);
+            int operand_is_struct_object = 0;
+            if (operand_type) {
+                const char *t = mc_trim_type_prefixes(operand_type);
+                if (strncmp(t, "ptr<", 4) != 0 && strncmp(t, "view<", 5) != 0 &&
+                    t[0] != '*' && strncmp(t, "[*]", 3) != 0 && mc_find_struct(ctx, t)) {
+                    operand_is_struct_object = 1;
+                }
+            }
+            if (operand_is_struct_object) {
+                /* Owner ruling (SD-11b): casting a struct OBJECT to a pointer is a hard
+                 * error -- the pointer value would be the object's first word, which is
+                 * never what the author meant.  The message says what to write instead. */
+                char hint[256];
+                const char *obj_name =
+                    (obj->data.typecast.expr->type == AST_IDENT &&
+                     obj->data.typecast.expr->data.ident.name)
+                        ? obj->data.typecast.expr->data.ident.name : "X";
+                snprintf(hint, sizeof(hint),
+                         "cannot cast the struct object '%s' to '%s' (SD-11b): the pointer "
+                         "value would be taken from the object's first word instead of its "
+                         "address; write `&%s` to take the object's address",
+                         operand_type, type_name, obj_name);
+                mc_error(ctx, obj, hint);
+                return -1;
+            }
+        }
         if (mc_emit_expr(ctx, obj->data.typecast.expr) != 0) return -1;
         *struct_name_out = struct_name;
         return 0;
@@ -3097,23 +3335,175 @@ static int mc_emit_address_of_access(McCtx *ctx, ASTNode *access, const char **f
 
     if (!ctx || !access || access->type != AST_ACCESS || !access->data.access.member) return -1;
 
-    /* 1. 尝试通过标准类型匹配寻址 */
-    if (mc_emit_access_base_object(ctx, access->data.access.object, &struct_name) == 0 && struct_name) {
-        st = mc_find_struct(ctx, struct_name);
-        if (st) {
-            field = mc_find_struct_field(st, access->data.access.member);
+    /* 1. 尝试通过标准类型匹配寻址。
+     * SD-11b：基址解析器若记下**致命**诊断（mc_error），必须在这里失败 ——
+     * 否则这个 `== 0` 判断会把硬报错**吞掉**，再落到"偏移 0"的兜底路径上，
+     * 于是"硬报错"又变成了静默错代码。 */
+    {
+        int had_err = (ctx->err[0] != '\0');
+        if (mc_emit_access_base_object(ctx, access->data.access.object, access->data.access.member,
+                                       &struct_name) == 0 && struct_name) {
+            st = mc_find_struct(ctx, struct_name);
+            if (st) {
+                field = mc_find_struct_field(st, access->data.access.member);
+            }
         }
+        if (!had_err && ctx->err[0]) return -1;
     }
 
     /* 3. 核心保护：若字段不在本地结构体表中（如外部 UEFI 协议接口），仍计算基地址到 RAX，使用默认偏移 0 */
     if (!field) {
         ASTNode *obj = access->data.access.object;
         int ok = -1;
+        int this_is_index = (access->data.access.member &&
+                             strcmp(access->data.access.member, "[index]") == 0);
         if (obj) {
             if (obj->type == AST_ACCESS && obj->data.access.member &&
                 strcmp(obj->data.access.member, "[index]") == 0) {
                 ok = mc_emit_indexed_address(ctx, obj);
+            } else if (this_is_index) {
+                /* SD-3b: `X[i]` whose element address could not be computed by
+                 * mc_emit_indexed_address.  The fallback below materialises the
+                 * base and DROPS the index -- which is only sound for a literal 0.
+                 * Anything else is a silently wrong address, so it is reported. */
+                int literal_zero = (access->data.access.index_expr &&
+                                    access->data.access.index_expr->type == AST_LITERAL);
+                if (literal_zero) {
+                    ASTNode *ix = access->data.access.index_expr;
+                    literal_zero = !ix->data.literal.is_float &&
+                                   ix->data.literal.value.int_value == 0;
+                }
+                if (!literal_zero) {
+                    char path[256];
+                    path[0] = '\0';
+                    (void)mc_build_access_path(access, path, sizeof(path));
+                    fprintf(stderr,
+                            "[AETHELIUM] SD-3b indexed access '%s' (line %d): the element "
+                            "address could not be computed, so the index is dropped and the "
+                            "base address is used instead. Reported in "
+                            "Aethelium/docs/COMPILER-SILENT-DEFECTS.md\n",
+                            path[0] ? path : "[index]", access->line);
+                }
+                ok = mc_emit_expr(ctx, obj);
             } else {
+                /* SD-3 -- "never silently use offset 0".
+                 *
+                 * The fallback below used to be taken unconditionally, so a field
+                 * access whose base was a plain integer (`raw: UInt64; raw\b`) was
+                 * compiled as `[rax + 0x0]` with no diagnostic at all: a whole ICC
+                 * bus (PulseChoreographer.ae's three accessors) was disabled by it.
+                 *
+                 * The base of `X\field` must be a pointer to a struct, or a struct
+                 * value.  An integer/scalar base is a hard error, never offset 0.
+                 * A pointer whose element type is a scalar is the same mistake
+                 * written with a cast, so it is refused too.
+                 *
+                 * When the base IS a struct (or a pointer to one) and only the
+                 * MEMBER is unknown, the offset-0 fallback still runs, but it now
+                 * names itself on stderr: it is loud, it is listed in
+                 * docs/COMPILER-SILENT-DEFECTS.md as an open hit, and it is the one
+                 * case that could not be made fatal this round without breaking the
+                 * consumer build (VFS.ae's `out\rest` -- see the report). */
+                const char *base_type = mc_static_type_name(ctx, obj);
+                if (base_type) {
+                    const char *t = mc_trim_type_prefixes(base_type);
+                    const char *pointee = NULL;
+                    int is_ptr = 0;
+                    int is_struct_value = 0;
+                    char elem[256];
+                    size_t len = 0;
+                    const char *end;
+                    if (strncmp(t, "cast<", 5) == 0) t += 5;
+                    if (strncmp(t, "ptr<", 4) == 0) { is_ptr = 1; pointee = t + 4; }
+                    else if (strncmp(t, "view<", 5) == 0) { is_ptr = 1; pointee = t + 5; }
+                    else if (strncmp(t, "[*]", 3) == 0) { is_ptr = 1; pointee = t + 3; }
+                    else if (t[0] == '*') { is_ptr = 1; pointee = t + 1; }
+                    else if (mc_find_struct(ctx, t)) { is_struct_value = 1; }
+
+                    if (is_ptr && pointee) {
+                        end = strrchr(pointee, '>');
+                        len = (end && end > pointee) ? (size_t)(end - pointee) : strlen(pointee);
+                        if (len == 0 || len >= sizeof(elem)) len = 0;
+                        else {
+                            memcpy(elem, pointee, len);
+                            elem[len] = '\0';
+                            if (!mc_find_struct(ctx, mc_trim_type_prefixes(elem))) {
+                                is_struct_value = 0;
+                            } else {
+                                is_struct_value = 1;   /* ptr<declared struct> */
+                            }
+                        }
+                    }
+
+                    if (!is_ptr && !is_struct_value) {
+                        mc_error(ctx, access,
+                                 "Field access '%s' requires a pointer-to-struct or struct base, "
+                                 "but the base has scalar type '%s' (SD-3: an integer base is "
+                                 "not a struct pointer; cast it explicitly, e.g. `x as ptr<S>`)",
+                                 access->data.access.member, t);
+                        return -1;
+                    }
+                    if (is_ptr && !is_struct_value && len > 0) {
+                        mc_error(ctx, access,
+                                 "Field access '%s' on a pointer whose element type '%s' is not a "
+                                 "declared struct (SD-3)",
+                                 access->data.access.member, elem);
+                        return -1;
+                    }
+                }
+
+                /* Layout/member not resolvable: loud, complete, and still offset 0.
+                 * Never silent. */
+                {
+                    char path[256];
+                    char cands[320];
+                    size_t used = 0;
+                    size_t mlen = access->data.access.member ? strlen(access->data.access.member) : 0;
+                    size_t fi;
+                    path[0] = '\0';
+                    cands[0] = '\0';
+                    (void)mc_build_access_path(access, path, sizeof(path));
+                    if (st && mlen > 0) {
+                        /* Name the fields that begin with the requested name and a
+                         * '/'.  AetheOS's `out\rest` intends `out\rest/len`; without
+                         * this hint the diagnostic reads like a layout problem when
+                         * it is really a partial field name. */
+                        for (fi = 0; fi < st->field_count; fi++) {
+                            const char *fn = st->fields[fi].name;
+                            int n;
+                            if (!fn || strncmp(fn, access->data.access.member, mlen) != 0) continue;
+                            if (fn[mlen] != '/') continue;
+                            n = snprintf(cands + used, sizeof(cands) - used, "%s'%s'",
+                                         used ? ", " : " candidates: ", fn);
+                            if (n < 0 || (size_t)n >= sizeof(cands) - used) break;
+                            used += (size_t)n;
+                        }
+                        /* CR-10: the struct IS known here, so "there is no such member"
+                         * is a fact, not a guess -- a hard error, not offset 0.  The
+                         * `st == NULL` branch below stays loud-but-non-fatal: there the
+                         * layout is unknown (external UEFI protocol interfaces), so the
+                         * verifier cannot prove the member is absent.  The four product
+                         * configs currently trip neither branch. */
+                        if (ctx) ctx->type_name_error = 1;
+                        mc_error(ctx, access,
+                                 "field '%s' is not a member of struct '%s'%s. A store to a "
+                                 "non-existent member used to land at offset 0 and a dropped "
+                                 "store used to ship with rc=0 (CR-10), so this is a hard error",
+                                 path[0] ? path : access->data.access.member,
+                                 st->name ? st->name : "?",
+                                 cands);
+                        return -1;
+                    } else {
+                        fprintf(stderr,
+                                "[AETHELIUM] SD-3 unresolved field access '%s' (line %d, base type "
+                                "'%s'): the field layout is not known in this unit; emitting "
+                                "offset 0. This is a silent-wrong-code hazard; reported in "
+                                "Aethelium/docs/COMPILER-SILENT-DEFECTS.md\n",
+                                path[0] ? path : access->data.access.member,
+                                access->line,
+                                base_type ? base_type : "<unknown>");
+                    }
+                }
                 ok = mc_emit_expr(ctx, obj);
             }
         }
@@ -3233,38 +3623,111 @@ static int mc_resolve_access_layout(McCtx *ctx, ASTNode *access, McSymbol **obj_
     return 0;
 }
 
+/* ============================================================================
+ * CR-6: `cast<X>` / `ptr<X>` / `view<X>` spelling -> the type it denotes.
+ *
+ * WHY THIS EXISTS.  A cast can be spelled three ways, and the *element size* of an
+ * indexed access must not depend on which one the author picked:
+ *
+ *     cast<ptr<UInt16>>(p)[i]      the cast target is `ptr<UInt16>`
+ *     ptr<UInt16>(p)[i]            the same cast, call-shaped
+ *     (p as ptr<UInt16>)[i]        the `as` form
+ *
+ * They did differ.  `mc_access_index_elem_size` pulled the text between the first
+ * `<` and the LAST `>` (`strrchr`) and handed it to `mc_ptr_elem_size_from_type`:
+ *
+ *     "ptr<UInt16>"       -> inner text "UInt16"  -> not a pointer form -> 1
+ *     "cast<ptr<UInt16>>" -> inner text "ptr<UInt16" (the outer `>` is eaten)
+ *
+ * so the call-shaped and the nested spellings silently indexed by ONE byte and
+ * loaded one byte (`movzx eax,byte [rax]`) whatever `T` was -- for `UInt16/32/64`
+ * that reads the wrong bytes at the wrong addresses.  The `as` form was right
+ * because it carries the complete `ptr<UInt16>` type name.
+ *
+ * `mc_unwrap_type_text` strips ONE leading `cast<...>` wrapper (the outer `>` is
+ * the final character of the name, so the inner text is the whole span between),
+ * and `mc_matching_gt` finds the bracket that closes the one we are inside of --
+ * so `ptr<ptr<T>>` and `ptr<D/S>` no longer truncate at the wrong `>`.
+ * ========================================================================== */
+static const char *mc_unwrap_type_text(const char *type_name, char *out, size_t out_sz) {
+    const char *t = mc_trim_type_prefixes(type_name);
+    size_t len, inner;
+    if (!t || !out || out_sz == 0) return NULL;
+    if (strncmp(t, "cast<", 5) == 0) {
+        len = strlen(t);
+        if (len < 7 || t[len - 1] != '>') return NULL;   /* malformed wrapper */
+        inner = len - 6;                                 /* drop `cast<` and one `>` */
+        if (inner == 0 || inner >= out_sz) return NULL;
+        memcpy(out, t + 5, inner);
+        out[inner] = '\0';
+        return out;
+    }
+    if (strlen(t) >= out_sz) return NULL;
+    strcpy(out, t);
+    return out;
+}
+
+/* Index of the `>` that closes the `<` immediately before `start` (depth aware),
+ * or NULL when the brackets never balance. */
+static const char *mc_matching_gt(const char *start) {
+    int depth = 1;
+    if (!start) return NULL;
+    while (*start) {
+        if (*start == '<') depth++;
+        else if (*start == '>') {
+            depth--;
+            if (depth == 0) return start;
+        }
+        start++;
+    }
+    return NULL;
+}
+
+/* Element size of whatever `type_name` denotes when it is indexed/stepped:
+ * `ptr<T>`, `view<T>`, `[*]T`, `*T` and `[N]T` all step by sizeof(T).  Returns 0
+ * when the text is not one of those forms, so every caller can apply its own
+ * fallback instead of silently taking a made-up width. */
 static uint32_t mc_ptr_elem_size_from_type(McCtx *ctx, const char *type_name) {
     const char *start;
     const char *end;
     char elem[128];
-    if (!type_name) return 1;
-    type_name = mc_trim_type_prefixes(type_name);
+    char unwrapped[256];
+    if (!type_name) return 0;
+    type_name = mc_unwrap_type_text(type_name, unwrapped, sizeof(unwrapped));
+    if (!type_name) return 0;
     if (strncmp(type_name, "ptr<", 4) == 0) {
         start = type_name + 4;
-        end = strchr(start, '>');
-        if (!end || end <= start) return 1;
-        if ((size_t)(end - start) >= sizeof(elem)) return 1;
+        end = mc_matching_gt(start);
+        if (!end || end <= start) return 0;
+        if ((size_t)(end - start) >= sizeof(elem)) return 0;
+        memcpy(elem, start, (size_t)(end - start));
+        elem[end - start] = '\0';
+    } else if (strncmp(type_name, "view<", 5) == 0) {
+        start = type_name + 5;
+        end = mc_matching_gt(start);
+        if (!end || end <= start) return 0;
+        if ((size_t)(end - start) >= sizeof(elem)) return 0;
         memcpy(elem, start, (size_t)(end - start));
         elem[end - start] = '\0';
     } else if (strncmp(type_name, "[*]", 3) == 0) {
         start = type_name + 3;
-        if (!*start) return 1;
-        if (strlen(start) >= sizeof(elem)) return 1;
+        if (!*start) return 0;
+        if (strlen(start) >= sizeof(elem)) return 0;
         strcpy(elem, start);
     } else if (type_name[0] == '*') {
         start = type_name + 1;
-        if (!*start) return 1;
-        if (strlen(start) >= sizeof(elem)) return 1;
+        if (!*start) return 0;
+        if (strlen(start) >= sizeof(elem)) return 0;
         strcpy(elem, start);
     } else if (type_name[0] == '[') {
-        /* Fix for array type size extraction */
+        /* Fix for array type size extraction: `[N]T` steps by sizeof(T). */
         const char *rbracket = strchr(type_name, ']');
         if (rbracket && rbracket[1]) {
             return mc_type_size_from_name(ctx, rbracket + 1);
         }
-        return 1;
+        return 0;
     } else {
-        return 1;
+        return 0;
     }
     return mc_type_size_from_name(ctx, elem);
 }
@@ -3283,12 +3746,71 @@ static uint32_t mc_local_slot_size(McCtx *ctx, const char *type_name) {
     uint32_t size = 8;
     if (type_name && *type_name) {
         uint32_t actual = mc_type_size_from_name(ctx, type_name);
+        /* CR-1: an *array* type that could not be parsed must not be rounded up to
+         * the 8-byte "unknown type" default -- that is exactly how `[0x3C0]UInt8`
+         * became one byte.  Return 0 so every storage site is forced to fail. */
+        if (actual == 0 && mc_trim_type_prefixes(type_name)[0] == '[') return 0;
         if (actual > size) size = actual;
     }
     if ((size & 7u) != 0) {
         size = (size + 7u) & ~7u;
     }
     return size;
+}
+
+/* ============================================================================
+ * CR-8: `x[i]` is only meaningful when `x` is an array or a pointer.
+ *
+ * `g/ml/ctx/va[index]` on `var g/ml/ctx/va: UInt64` used to compile.  The object
+ * fell through every array/pointer case, `mc_access_index_elem_size` answered 1,
+ * and `mc_emit_indexed_address` emitted
+ *
+ *     lea rax,[&g/ml/ctx/va] ; add rax,index ; movzx eax,byte [rax]
+ *
+ * -- a BYTE-ARRAY read of a 64-bit scalar.  Measured in the product: the correct
+ * Context virtual address `0x1005204000` came back as `byte[5] == 0`, so a Ring-3
+ * service was handed a Context pointer of 0 and never attached.  rc=0, no
+ * diagnostic.  Same family as CR-1 (`[0x3C0]` read as 1 byte) and CR-6
+ * (`ptr<T>(p)[i]` stepped one byte): a data access whose width/stride is silently
+ * derived from something other than the declared type.
+ *
+ * The rule: when the indexed object's type is *known* and is neither an array
+ * (`[N]T`) nor a pointer (`ptr<T>` / `view<T>` / `[*]T` / `*T`), indexing it is a
+ * hard error naming the object, its type and the line.  When the type cannot be
+ * resolved (a call result, an under-annotated inference) the historical fallback
+ * is kept: the compiler must not invent a verdict it has no facts for, and
+ * rejecting every un-inferable name would break merely under-annotated code.
+ * ========================================================================== */
+static int mc_type_is_known_non_indexable(McCtx *ctx, const char *type_name) {
+    const char *t = mc_trim_type_prefixes(type_name);
+    if (!t || !*t) return 0;
+    if (t[0] == '[') return 0;                             /* [N]T / [*]T */
+    if (mc_ptr_elem_size_from_type(ctx, t) > 0) return 0;   /* ptr<T>/view<T>/*T */
+    if (strcmp(t, "UInt8") == 0 || strcmp(t, "Int8") == 0 ||
+        strcmp(t, "u8") == 0 || strcmp(t, "i8") == 0 ||
+        strcmp(t, "Bool") == 0 || strcmp(t, "bool") == 0 ||
+        strcmp(t, "UInt16") == 0 || strcmp(t, "Int16") == 0 ||
+        strcmp(t, "u16") == 0 || strcmp(t, "i16") == 0 ||
+        strcmp(t, "UInt32") == 0 || strcmp(t, "Int32") == 0 ||
+        strcmp(t, "u32") == 0 || strcmp(t, "i32") == 0 ||
+        strcmp(t, "UInt64") == 0 || strcmp(t, "Int64") == 0 ||
+        strcmp(t, "u64") == 0 || strcmp(t, "i64") == 0 ||
+        strcmp(t, "PhysAddr") == 0 || strcmp(t, "VirtAddr") == 0) return 1;
+    if (strncmp(t, "reg<", 4) == 0 || strncmp(t, "port<", 5) == 0) return 1;
+    if (ctx && mc_find_struct(ctx, t)) return 1;            /* a struct VALUE */
+    return 0;                                               /* unknown: no verdict */
+}
+
+static void mc_index_type_error(McCtx *ctx, const ASTNode *access,
+                                const char *obj_name, const char *type_name) {
+    if (ctx) ctx->type_name_error = 1;   /* sticky: the emitter refuses the artifact */
+    mc_error(ctx, access,
+             "cannot index '%s': type '%s' is neither an array ([N]T) nor a pointer "
+             "(ptr<T> / view<T> / [*]T).  Indexing a scalar used to compile and "
+             "silently read `&scalar + index` one byte at a time -- cast the address "
+             "explicitly, e.g. `cast<ptr<UInt8>>(x)[i]` or `(x as ptr<UInt8>)[i]`",
+             (obj_name && *obj_name) ? obj_name : "<expression>",
+             (type_name && *type_name) ? type_name : "<unknown>");
 }
 
 static uint32_t mc_access_index_elem_size(McCtx *ctx, ASTNode *access) {
@@ -3301,25 +3823,36 @@ static uint32_t mc_access_index_elem_size(McCtx *ctx, ASTNode *access) {
         obj->data.call.func->type == AST_IDENT &&
         obj->data.call.func->data.ident.name) {
         const char *callee = obj->data.call.func->data.ident.name;
-        if (strncmp(callee, "cast<", 5) == 0 || strncmp(callee, "ptr<", 4) == 0) {
-            const char *lt = strchr(callee, '<');
-            const char *gt = strrchr(callee, '>');
-            if (lt && gt && gt > lt + 1) {
-                char type_buf[128];
-                size_t len = (size_t)(gt - lt - 1);
-                if (len < sizeof(type_buf)) {
-                    memcpy(type_buf, lt + 1, len);
-                    type_buf[len] = '\0';
-                    return mc_ptr_elem_size_from_type(ctx, type_buf);
-                }
+        if (strncmp(callee, "cast<", 5) == 0 || strncmp(callee, "ptr<", 4) == 0 ||
+            strncmp(callee, "view<", 5) == 0) {
+            /* CR-6: the *type* this call denotes, not a substring of its name.
+             *   `cast<ptr<UInt16>>` -> `ptr<UInt16>` -> element UInt16 (2 bytes)
+             *   `ptr<UInt16>`       -> `ptr<UInt16>` -> element UInt16 (2 bytes)
+             * Before CR-6 both produced the text "UInt16"/"ptr<UInt16" -- neither
+             * is a pointer form -- so the element size fell back to 1 and every
+             * `[i]` stepped a single byte with a one-byte load. */
+            char type_buf[192];
+            const char *type_text = mc_unwrap_type_text(callee, type_buf, sizeof(type_buf));
+            uint32_t elem = type_text ? mc_ptr_elem_size_from_type(ctx, type_text) : 0;
+            if (elem > 0) return elem;
+            /* CR-8: a cast to a *known* non-pointer type is indexed by nobody:
+             * `cast<UInt64>(x)[i]` must be a diagnostic, not a byte read. */
+            if (type_text && mc_type_is_known_non_indexable(ctx, type_text)) {
+                mc_index_type_error(ctx, access, callee, type_text);
             }
+            return 1;
         }
         return (uint32_t)mc_word_bytes(ctx);
     }
     if (obj->type == AST_TYPECAST &&
         obj->data.typecast.target_type &&
         obj->data.typecast.target_type->type == AST_TYPE) {
-        uint32_t elem_size = mc_ptr_elem_size_from_type(ctx, obj->data.typecast.target_type->data.type.name);
+        const char *target = obj->data.typecast.target_type->data.type.name;
+        uint32_t elem_size = mc_ptr_elem_size_from_type(ctx, target);
+        if (elem_size == 0 && mc_type_is_known_non_indexable(ctx, target)) {
+            mc_index_type_error(ctx, access, target, target);
+            return 1;
+        }
         return elem_size ? elem_size : (uint32_t)mc_word_bytes(ctx);
     }
     if (obj->type == AST_IDENT) {
@@ -3327,6 +3860,10 @@ static uint32_t mc_access_index_elem_size(McCtx *ctx, ASTNode *access) {
         if (!sym) sym = mc_find_symbol(ctx->global_symbols, ctx->global_symbol_count, obj->data.ident.name);
         if (sym) {
             uint32_t elem_size = mc_ptr_elem_size_from_type(ctx, sym->type_name);
+            if (elem_size == 0 && mc_type_is_known_non_indexable(ctx, sym->type_name)) {
+                /* CR-8: `g/ml/ctx/va[index]` on a UInt64 global. */
+                mc_index_type_error(ctx, access, obj->data.ident.name, sym->type_name);
+            }
             return elem_size ? elem_size : 1;
         }
     } else if (obj->type == AST_ACCESS) {
@@ -3334,7 +3871,23 @@ static uint32_t mc_access_index_elem_size(McCtx *ctx, ASTNode *access) {
         McStructField *field = NULL;
         if (mc_resolve_access_layout(ctx, obj, &obj_sym, &field) == 0 && field) {
             uint32_t elem_size = mc_ptr_elem_size_from_type(ctx, field->type_name);
+            if (elem_size == 0 && mc_type_is_known_non_indexable(ctx, field->type_name)) {
+                mc_index_type_error(ctx, access, field->name, field->type_name);
+            }
             return elem_size ? elem_size : 1;
+        }
+    }
+
+    /* SD-11: the object may be a computed lvalue (`(p as ptr<S>)\arr[i]`) whose
+     * symbol-based layout mc_resolve_access_layout cannot bind, even though its
+     * ELEMENT TYPE is fully derivable from the type system.  Falling through to
+     * `1` would silently scale the index wrongly for any element wider than a
+     * byte (`[8]UInt64` -> 8), so resolve it from the runtime type instead. */
+    {
+        const char *elem_type = mc_access_runtime_type_name(ctx, access);
+        if (elem_type) {
+            uint32_t size = mc_type_size_from_name(ctx, elem_type);
+            if (size > 0) return size;
         }
     }
     return 1;
@@ -3383,16 +3936,23 @@ static int mc_emit_indexed_address(McCtx *ctx, ASTNode *access) {
         sym = mc_find_symbol(ctx->local_symbols, ctx->local_symbol_count, obj->data.ident.name);
         if (!sym) sym = mc_find_symbol(ctx->global_symbols, ctx->global_symbol_count, obj->data.ident.name);
         if (!sym) {
-            /* 关键修复：支持未显式注册的全局数组 (如 g/gdt)，自动生成 RIP 相对寻址与外部重定位 */
-            uint32_t sym_idx = mc_find_or_add_extern_symbol(ctx->aetb, obj->data.ident.name);
-            if (mc_is_x64(ctx)) {
-                if (mc_emit_u8(&ctx->code, 0x48) != 0 || mc_emit_u8(&ctx->code, 0x8D) != 0 || mc_emit_u8(&ctx->code, 0x05) != 0) return -1;
-                size_t rel_off = ctx->code.size;
-                if (mc_emit_u32(&ctx->code, 0) != 0) return -1;
-                aetb_gen_add_relocation_ex(ctx->aetb, rel_off, sym_idx, RELOC_PC32, -4);
-            } else {
-                return -1;
-            }
+            /* CR-10: `g/undeclared[i] = v` used to invent an extern symbol plus a PC32
+             * relocation ("支持未显式注册的全局数组 (如 g/gdt)").  Nothing ever defines
+             * that symbol, so the displacement stayed 0 -- and `.hda`/`.srv` carry no
+             * relocation zone at all, so the store landed on a code address while the
+             * build reported success.  Measured: `g/cr10/nope[i] = 1` compiled rc=0
+             * into `lea rax,[rel 0]` + a store 0x11E bytes into the ActFlow.
+             *
+             * A real cross-unit global is written `extern var g/x: [N]T` (AELibrary's
+             * `g/mirror/state`); that declaration IS in the symbol table, so it does
+             * not reach this branch.  The only thing refused here is a name that
+             * nothing declares. */
+            char hint[320];
+            mc_lvalue_separator_hint(ctx, obj->data.ident.name, NULL, hint, sizeof(hint));
+            mc_lvalue_error(ctx, access, obj->data.ident.name, NULL,
+                            "no local, global or `extern` declaration of that name exists here, "
+                            "so this indexed access cannot be addressed", hint);
+            return -1;
         } else {
             if (mc_symbol_type_is_ptr_like(sym)) {
                 if (mc_symbol_pointer_base_to_rax(ctx, sym) != 0) return -1;
@@ -3401,7 +3961,31 @@ static int mc_emit_indexed_address(McCtx *ctx, ASTNode *access) {
             }
         }
     } else if (obj->type == AST_ACCESS) {
-        if (mc_resolve_access_layout(ctx, obj, &obj_sym, &field) != 0 || !obj_sym || !field) return -1;
+        if (mc_resolve_access_layout(ctx, obj, &obj_sym, &field) != 0 || !obj_sym || !field) {
+            /* =============================================================
+             * SD-11 -- an address, never a value.
+             *
+             * `(p as ptr<S>)\arr[i]`: the object is a field of a CAST expression,
+             * so it has no symbol for mc_resolve_access_layout to bind and the
+             * symbol-based path below cannot run.  The old code simply gave up
+             * (`return -1`); the caller then fell back to
+             * `mc_emit_expr(object)`, which materialises the field's **content**
+             * (a load) where the caller asked for its **address**.  AEFS hit
+             * exactly this and took a #GP.
+             *
+             * The unindexed form `&(p as ptr<S>)\arr` already computes the right
+             * address through mc_emit_address_of_access, so reuse it here: RAX =
+             * address of the object, and the shared index scaling below adds
+             * `i * element_size`.  Nothing new is invented -- this only makes the
+             * indexed form agree with the unindexed one.
+             * ============================================================= */
+            const char *obj_type_name = NULL;
+            uint32_t obj_type_size = 0;
+            if (mc_emit_address_of_access(ctx, obj, &obj_type_name, &obj_type_size) != 0) {
+                return -1;
+            }
+            goto index_scaling;
+        }
         if (mc_symbol_type_is_ptr_like(obj_sym)) {
             if (mc_symbol_pointer_base_to_rax(ctx, obj_sym) != 0) return -1;
         } else {
@@ -3431,6 +4015,7 @@ static int mc_emit_indexed_address(McCtx *ctx, ASTNode *access) {
     }
 
     /* 3. 压入基物理地址并计算索引偏移 (Multi-architecture) */
+index_scaling:
     if (mc_is_aarch64(ctx)) {
         if (mc_emit_a64_push_reg(ctx, 0) != 0) return -1;
     } else {
@@ -4352,15 +4937,12 @@ static int mc_plan_locals_in_stmt(McCtx *ctx, ASTNode *stmt) {
                     } else {
                         sym.type_name = (char *)callee;
                     }
-                } else if (stmt->data.var_decl.init->type == AST_REFERENCE &&
-                           stmt->data.var_decl.init->data.reference.operand &&
-                           stmt->data.var_decl.init->data.reference.operand->type == AST_IDENT) {
-                    McSymbol *ref_sym = mc_find_symbol(ctx->local_symbols, ctx->local_symbol_count, stmt->data.var_decl.init->data.reference.operand->data.ident.name);
-                    if (ref_sym && ref_sym->type_name) {
-                        static char ptr_type[128];
-                        snprintf(ptr_type, sizeof(ptr_type), "ptr<%s>", ref_sym->type_name);
-                        sym.type_name = ptr_type;
-                    }
+                } else if (stmt->data.var_decl.init->type == AST_REFERENCE) {
+                    /* SD-3: `let p = &x` must keep x's type -- including when x is
+                     * a GLOBAL.  This is where `let ring = &g/keybd/upcall/ring`
+                     * lost its type and `ring\consume` silently read offset 0. */
+                    const char *pt = mc_reference_type_name(ctx, stmt->data.var_decl.init);
+                    if (pt) sym.type_name = (char *)pt;
                 } else if (stmt->data.var_decl.init->type == AST_ACCESS) {
                     sym.type_name = (char *)mc_expr_runtime_type_name(ctx, stmt->data.var_decl.init);
                 }
@@ -6028,6 +6610,216 @@ static const char *mc_expr_runtime_type_name(McCtx *ctx, ASTNode *expr) {
     }
 }
 
+/* ============================================================================
+ * SD-1 -- the static type of an expression, without emitting any code.
+ *
+ * `mc_expr_runtime_type_name` above answers the same question for the *runtime
+ * type inference* callers and falls back to "UInt64" for everything it does not
+ * model (notably `&x` and `cast<...>(x)` call syntax).  A width decision must not
+ * be allowed to silently default to 64 bits, so this query returns NULL when the
+ * type is not knowable and the caller decides explicitly what to do.
+ *
+ * Returns a pointer into a single static buffer for the composite cases, so the
+ * result is only valid until the next call -- every caller below consumes it
+ * immediately.
+ * ========================================================================= */
+static const char *mc_static_type_name(McCtx *ctx, ASTNode *expr) {
+    static char buf[256];
+    if (!ctx || !expr) return NULL;
+    switch (expr->type) {
+        case AST_IDENT: {
+            const char *n = expr->data.ident.name;
+            McSymbol *sym;
+            if (!n) return NULL;
+            sym = mc_find_symbol(ctx->local_symbols, ctx->local_symbol_count, n);
+            if (!sym) sym = mc_find_symbol(ctx->const_symbols, ctx->const_symbol_count, n);
+            if (!sym) sym = mc_find_symbol(ctx->global_symbols, ctx->global_symbol_count, n);
+            return (sym && sym->type_name) ? sym->type_name : NULL;
+        }
+        case AST_TYPECAST:
+            if (expr->data.typecast.target_type &&
+                expr->data.typecast.target_type->type == AST_TYPE) {
+                return expr->data.typecast.target_type->data.type.name;
+            }
+            return NULL;
+        case AST_CALL: {
+            const char *callee = (expr->data.call.func && expr->data.call.func->type == AST_IDENT)
+                                     ? expr->data.call.func->data.ident.name : NULL;
+            const char *lt, *gt;
+            size_t len;
+            if (!callee) return NULL;
+            /* cast<ptr<T>>(x) / ptr<T>(x) / view<T>(x): the type is in the name. */
+            if (strncmp(callee, "cast<", 5) != 0 &&
+                strncmp(callee, "ptr<", 4) != 0 &&
+                strncmp(callee, "view<", 5) != 0) {
+                return NULL;
+            }
+            lt = strchr(callee, '<');
+            gt = lt ? strrchr(callee, '>') : NULL;
+            if (!lt || !gt || gt <= lt + 1) return NULL;
+            len = (size_t)(gt - lt - 1);
+            if (len >= sizeof(buf)) return NULL;
+            memcpy(buf, lt + 1, len);
+            buf[len] = '\0';
+            return buf;
+        }
+        case AST_ACCESS:
+            return mc_access_runtime_type_name(ctx, expr);
+        case AST_REFERENCE: {
+            /* `&x` has type `ptr<T>` where T is the static type of x.  This is
+             * exactly the shape `let p = &g/keybd/upcall/ring` produces; losing
+             * it made `p\field` fall through to the offset-0 fallback. */
+            const char *inner = mc_static_type_name(ctx, expr->data.reference.operand);
+            if (!inner || inner[0] == '\0') return NULL;
+            if (strncmp(inner, "ptr<", 4) == 0 || strncmp(inner, "view<", 5) == 0) return NULL;
+            snprintf(buf, sizeof(buf), "ptr<%s>", inner);
+            return buf;
+        }
+        default:
+            return NULL;
+    }
+}
+
+/* ============================================================================
+ * SD-1 -- the width, in bytes, of the *scalar* a pointer expression points at.
+ *
+ * Returns 0 for anything that is not a pointer to a narrow scalar, which means
+ * "keep the historical 64-bit load" (UInt64 pointers, pointers to aggregates,
+ * pointers whose type the compiler cannot name).  The point is that the narrow
+ * scalars -- the only case where a 64-bit load silently reads a neighbour -- are
+ * never allowed to fall through to that default.
+ * ========================================================================= */
+static uint32_t mc_deref_scalar_width(McCtx *ctx, ASTNode *operand) {
+    const char *t = mc_static_type_name(ctx, operand);
+    const char *start;
+    const char *end;
+    size_t len;
+    char elem[256];
+    char unwrapped[256];
+    if (!t) return 0;
+    /* CR-6: unwrap `cast<...>` as a *balanced* wrapper and close the pointer
+     * bracket with its own match.  The old `t += 5` + `strrchr(start,'>')` pair
+     * kept the trailing `>` of `cast<ptr<UInt16>>` inside the element name
+     * ("UInt16>"), so no scalar ever matched and the deref width stayed unknown
+     * (`*(cast<ptr<UInt16>>(p))` then read whatever the fallback width was). */
+    t = mc_unwrap_type_text(t, unwrapped, sizeof(unwrapped));
+    if (!t) return 0;
+    if (strncmp(t, "ptr<", 4) == 0) start = t + 4;
+    else if (strncmp(t, "view<", 5) == 0) start = t + 5;
+    else if (strncmp(t, "[*]", 3) == 0) start = t + 3;
+    else if (t[0] == '*') start = t + 1;
+    else return 0;
+    if (strncmp(t, "[*]", 3) == 0) {
+        /* `[*]T` has no closing bracket: the element name is the rest. */
+        end = NULL;
+    } else {
+        end = mc_matching_gt(start);
+    }
+    len = (end && end > start) ? (size_t)(end - start) : strlen(start);
+    if (len == 0 || len >= sizeof(elem)) return 0;
+    memcpy(elem, start, len);
+    elem[len] = '\0';
+    /* Only scalar names are narrowed.  A pointer to an aggregate must keep the
+     * old behaviour; `mc_type_size_from_name` would otherwise answer with the
+     * aggregate's size and change unrelated code. */
+    if (strcmp(elem, "UInt8") == 0 || strcmp(elem, "Int8") == 0 ||
+        strcmp(elem, "u8") == 0 || strcmp(elem, "i8") == 0) return 1;
+    if (strcmp(elem, "UInt16") == 0 || strcmp(elem, "Int16") == 0 ||
+        strcmp(elem, "u16") == 0 || strcmp(elem, "i16") == 0) return 2;
+    if (strcmp(elem, "UInt32") == 0 || strcmp(elem, "Int32") == 0 ||
+        strcmp(elem, "u32") == 0 || strcmp(elem, "i32") == 0) return 4;
+    return 0;
+}
+
+/* ============================================================================
+ * SD-3 -- the type of `&x`, or NULL when x's type is not knowable.
+ *
+ * The local-declaration inference for `let p = &x` only consulted the LOCAL
+ * symbol table, so `let ring = &g/keybd/upcall/ring` (a global) produced a local
+ * with no type at all.  `ring\consume` then fell through to the silent offset-0
+ * fallback and read `abi` (offset 0) instead of `consume` (offset 0x18).  The
+ * lookup below goes local -> const -> global, so the pointer keeps its type.
+ *
+ * The result points into a static buffer; `mc_add_symbol` strdups it, so it does
+ * not need to outlive the call.
+ * ========================================================================= */
+static const char *mc_reference_type_name(McCtx *ctx, ASTNode *ref) {
+    static char buf[256];
+    const char *inner;
+    if (!ctx || !ref || ref->type != AST_REFERENCE) return NULL;
+    inner = mc_static_type_name(ctx, ref->data.reference.operand);
+    if (!inner || inner[0] == '\0') return NULL;
+    snprintf(buf, sizeof(buf), "ptr<%s>", inner);
+    return buf;
+}
+
+/* Emit the load of `*RAX` at exactly `width` bytes (zero-extending into RAX).
+ * width == 0 or 8 keeps the historical `mov rax, [rax]`. */static int mc_emit_deref_load(McCtx *ctx, uint32_t width) {
+    if (!ctx) return -1;
+    if (mc_is_aarch64(ctx)) {
+        if (width == 1) return mc_emit_a64_insn(&ctx->code, a64_insn_ldrb_imm(0, 0, 0));
+        if (width == 2) return mc_emit_a64_insn(&ctx->code, a64_insn_ldrh_imm(0, 0, 0));
+        return mc_emit_a64_memop_disp(ctx, 1, 0, 0, 0, (width == 4) ? 4 : 8);
+    }
+    if (width == 1) {
+        /* movzx eax, byte [rax] = 0F B6 00 */
+        if (mc_emit_u8(&ctx->code, 0x0F) != 0) return -1;
+        if (mc_emit_u8(&ctx->code, 0xB6) != 0) return -1;
+        return mc_emit_u8(&ctx->code, 0x00);
+    }
+    if (width == 2) {
+        /* movzx eax, word [rax] = 0F B7 00 */
+        if (mc_emit_u8(&ctx->code, 0x0F) != 0) return -1;
+        if (mc_emit_u8(&ctx->code, 0xB7) != 0) return -1;
+        return mc_emit_u8(&ctx->code, 0x00);
+    }
+    if (width == 4) {
+        /* mov eax, [rax] = 8B 00 (writing EAX zero-extends into RAX) */
+        if (mc_emit_u8(&ctx->code, 0x8B) != 0) return -1;
+        return mc_emit_u8(&ctx->code, 0x00);
+    }
+    /* REX.W mov rax, [rax] = 48 8B 00 */
+    if (mc_is_x64(ctx) && mc_emit_u8(&ctx->code, 0x48) != 0) return -1;
+    if (mc_emit_u8(&ctx->code, 0x8B) != 0) return -1;
+    return mc_emit_u8(&ctx->code, 0x00);
+}
+
+/* SD-1 -- narrow-width return truncation.
+ *
+ * `return *p` in a function declared `: UInt32` must hand back 32 bits, whatever
+ * width the expression happened to be materialised at.  This is the second half
+ * of the Mem/LoadU32 defect: the caller (`Mem/LoadU32(mt + 0x08) as UInt64`) had
+ * no way to recover the neighbour 4 bytes, so the truncation must happen in the
+ * callee, where the declared width is known.
+ *
+ * Only the narrow integer widths truncate; `Bool` is deliberately excluded (its
+ * emitter already normalises to 0/1, and truncating an arbitrary non-zero value
+ * to AL could turn "true" into "false"). */
+static int mc_emit_truncate_acc_to_type(McCtx *ctx, const char *type_name) {
+    const char *t;
+    if (!ctx || !type_name) return 0;
+    if (mc_is_aarch64(ctx)) return 0;   /* W-register writes zero-extend; see docs */
+    t = mc_trim_type_prefixes(type_name);
+    if (strcmp(t, "UInt8") == 0 || strcmp(t, "Int8") == 0 ||
+        strcmp(t, "u8") == 0 || strcmp(t, "i8") == 0) {
+        if (mc_emit_u8(&ctx->code, 0x0F) != 0) return -1;
+        if (mc_emit_u8(&ctx->code, 0xB6) != 0) return -1;
+        return mc_emit_u8(&ctx->code, 0xC0);          /* movzx eax, al */
+    }
+    if (strcmp(t, "UInt16") == 0 || strcmp(t, "Int16") == 0 ||
+        strcmp(t, "u16") == 0 || strcmp(t, "i16") == 0) {
+        if (mc_emit_u8(&ctx->code, 0x0F) != 0) return -1;
+        if (mc_emit_u8(&ctx->code, 0xB7) != 0) return -1;
+        return mc_emit_u8(&ctx->code, 0xC0);          /* movzx eax, ax */
+    }
+    if (strcmp(t, "UInt32") == 0 || strcmp(t, "Int32") == 0 ||
+        strcmp(t, "u32") == 0 || strcmp(t, "i32") == 0) {
+        if (mc_emit_u8(&ctx->code, 0x89) != 0) return -1;
+        return mc_emit_u8(&ctx->code, 0xC0);          /* mov eax, eax */
+    }
+    return 0;
+}
+
 static int mc_emit_print_u64_hex_runtime(McCtx *ctx, McPrintMode mode, ASTNode *expr) {
     int i;
     static const uint8_t hex_digits[] = "0123456789ABCDEF";
@@ -6843,12 +7635,16 @@ static int mc_emit_hw_isa_param_call(McCtx *ctx,
     if (strcmp(op, "inport") == 0) {
         if (operand_count != 1 || !operands || !operands[0]) return -1;
         if (mc_eval_const_expr(ctx, operands[0], &imm) != 0) return -1;
+        if (imm > 0xFFFFu) return -1;
         if (imm <= 0xFFu) {
             if (mc_emit_u8(&ctx->code, 0xE4) != 0) return -1; /* in al, imm8 */
             if (mc_emit_u8(&ctx->code, (uint8_t)imm) != 0) return -1;
         } else {
-            if (mc_emit_u8(&ctx->code, 0xBA) != 0) return -1; /* mov dx, imm16 */
-            if (mc_emit_u16(&ctx->code, (uint16_t)imm) != 0) return -1;
+            /* SD-4: `66 BA imm16` = mov dx, imm16.  WITHOUT the 0x66 this is a
+             * 4-byte `mov edx, imm32` that swallows the following EC as immediate
+             * bytes, so the `in` never executes.  Measured before the fix:
+             * `BA FD 03 EC 0F` disassembles to `mov edx,0xfec03fd`. */
+            if (mc_emit_mov_dx_imm_prefixed(ctx, (uint16_t)imm) != 0) return -1;
             if (mc_emit_u8(&ctx->code, 0xEC) != 0) return -1; /* in al, dx */
         }
         /* movzx eax, al -> 0F B6 C0 */
@@ -6861,33 +7657,36 @@ static int mc_emit_hw_isa_param_call(McCtx *ctx,
         if (operand_count != 2 || !operands || !operands[0] || !operands[1]) return -1;
         if (mc_emit_expr(ctx, operands[1]) != 0) return -1; /* value -> acc (AL low8) */
         if (mc_eval_const_expr(ctx, operands[0], &imm) != 0) return -1;
+        if (imm > 0xFFFFu) return -1;
         if (imm <= 0xFFu) {
             if (mc_emit_u8(&ctx->code, 0xE6) != 0) return -1; /* out imm8, al */
             return mc_emit_u8(&ctx->code, (uint8_t)imm);
         }
-        if (mc_emit_u8(&ctx->code, 0xBA) != 0) return -1; /* mov dx, imm16 */
-        if (mc_emit_u16(&ctx->code, (uint16_t)imm) != 0) return -1;
+        /* SD-4: same 0x66 requirement as `inport`; measured before the fix:
+         * `BA F8 03 EE 48` disassembles to `mov edx,0x48ee03f8`, so `out` never
+         * executed and the whole aefs/diag/* channel was a silent no-op. */
+        if (mc_emit_mov_dx_imm_prefixed(ctx, (uint16_t)imm) != 0) return -1;
         return mc_emit_u8(&ctx->code, 0xEE);              /* out dx, al */
     }
 
     if (strcmp(op, "inport16") == 0) {
         if (operand_count != 1 || !operands || !operands[0]) return -1;
         if (mc_eval_const_expr(ctx, operands[0], &imm) != 0) return -1;
-        if (ctx->machine_bits != 16) {
-            if (mc_emit_u8(&ctx->code, 0x66) != 0) return -1; /* AX width */
-        }
+        if (imm > 0xFFFFu) return -1;
         if (imm <= 0xFFu) {
-            if (mc_emit_u8(&ctx->code, 0xE5) != 0) return -1; /* in ax/eax, imm8 */
+            if (ctx->machine_bits != 16) {
+                if (mc_emit_u8(&ctx->code, 0x66) != 0) return -1; /* AX width */
+            }
+            if (mc_emit_u8(&ctx->code, 0xE5) != 0) return -1; /* in ax, imm8 */
             if (mc_emit_u8(&ctx->code, (uint8_t)imm) != 0) return -1;
         } else {
-            if (ctx->machine_bits == 16) {
-                if (mc_emit_u8(&ctx->code, 0xBA) != 0) return -1; /* mov dx, imm16 */
-                if (mc_emit_u16(&ctx->code, (uint16_t)imm) != 0) return -1;
-            } else {
-                if (mc_emit_u8(&ctx->code, 0xBA) != 0) return -1; /* mov edx, imm32 */
-                if (mc_emit_u32(&ctx->code, (uint32_t)(imm & 0xFFFFu)) != 0) return -1;
+            /* SD-4: the 0x66 belongs to `mov dx, imm16` and then AGAIN to the
+             * `in`, not once at the top of the sequence. */
+            if (mc_emit_mov_dx_imm_prefixed(ctx, (uint16_t)imm) != 0) return -1;
+            if (ctx->machine_bits != 16) {
+                if (mc_emit_u8(&ctx->code, 0x66) != 0) return -1; /* AX width for the IN */
             }
-            if (mc_emit_u8(&ctx->code, 0xED) != 0) return -1; /* in ax/eax, dx */
+            if (mc_emit_u8(&ctx->code, 0xED) != 0) return -1; /* in ax, dx */
         }
         if (ctx->machine_bits == 16) {
             if (mc_emit_u8(&ctx->code, 0x0F) != 0 || mc_emit_u8(&ctx->code, 0xB7) != 0 || mc_emit_u8(&ctx->code, 0xC0) != 0) return -1; /* movzx ax,ax */
@@ -6901,26 +7700,26 @@ static int mc_emit_hw_isa_param_call(McCtx *ctx,
         if (operand_count != 2 || !operands || !operands[0] || !operands[1]) return -1;
         if (mc_emit_expr(ctx, operands[1]) != 0) return -1; /* value in acc -> AX low16 */
         if (mc_eval_const_expr(ctx, operands[0], &imm) != 0) return -1;
-        if (ctx->machine_bits != 16) {
-            if (mc_emit_u8(&ctx->code, 0x66) != 0) return -1; /* AX width */
-        }
+        if (imm > 0xFFFFu) return -1;
         if (imm <= 0xFFu) {
-            if (mc_emit_u8(&ctx->code, 0xE7) != 0) return -1; /* out imm8, ax/eax */
+            if (ctx->machine_bits != 16) {
+                if (mc_emit_u8(&ctx->code, 0x66) != 0) return -1; /* AX width */
+            }
+            if (mc_emit_u8(&ctx->code, 0xE7) != 0) return -1; /* out imm8, ax */
             return mc_emit_u8(&ctx->code, (uint8_t)imm);
         }
-        if (ctx->machine_bits == 16) {
-            if (mc_emit_u8(&ctx->code, 0xBA) != 0) return -1; /* mov dx, imm16 */
-            if (mc_emit_u16(&ctx->code, (uint16_t)imm) != 0) return -1;
-        } else {
-            if (mc_emit_u8(&ctx->code, 0xBA) != 0) return -1; /* mov edx, imm32 */
-            if (mc_emit_u32(&ctx->code, (uint32_t)(imm & 0xFFFFu)) != 0) return -1;
+        /* SD-4: 0x66 for `mov dx, imm16`, then 0x66 again for the `out`. */
+        if (mc_emit_mov_dx_imm_prefixed(ctx, (uint16_t)imm) != 0) return -1;
+        if (ctx->machine_bits != 16) {
+            if (mc_emit_u8(&ctx->code, 0x66) != 0) return -1; /* AX width for the OUT */
         }
-        return mc_emit_u8(&ctx->code, 0xEF);              /* out dx, ax/eax */
+        return mc_emit_u8(&ctx->code, 0xEF);              /* out dx, ax */
     }
 
     if (strcmp(op, "inport32") == 0) {
         if (operand_count != 1 || !operands || !operands[0]) return -1;
         if (mc_eval_const_expr(ctx, operands[0], &imm) != 0) return -1;
+        if (imm > 0xFFFFu) return -1;
         if (ctx->machine_bits == 16) {
             if (mc_emit_u8(&ctx->code, 0x66) != 0) return -1; /* EAX width in 16-bit mode */
         }
@@ -6942,6 +7741,7 @@ static int mc_emit_hw_isa_param_call(McCtx *ctx,
         if (operand_count != 2 || !operands || !operands[0] || !operands[1]) return -1;
         if (mc_emit_expr(ctx, operands[1]) != 0) return -1;
         if (mc_eval_const_expr(ctx, operands[0], &imm) != 0) return -1;
+        if (imm > 0xFFFFu) return -1;
         if (ctx->machine_bits == 16) {
             if (mc_emit_u8(&ctx->code, 0x66) != 0) return -1; /* EAX width */
         }
@@ -7309,7 +8109,8 @@ static int mc_emit_expr_a64(McCtx *ctx, ASTNode *expr) {
             op = expr->data.unary_op.op;
             if (mc_emit_expr(ctx, expr->data.unary_op.operand) != 0) return -1;
             if (strcmp(op, "*") == 0) {
-                return mc_emit_a64_memop_disp(ctx, 1, 0, 0, 0, 8);
+                /* SD-1: a narrow pointee must load narrow (see mc_emit_deref_load). */
+                return mc_emit_deref_load(ctx, mc_deref_scalar_width(ctx, expr->data.unary_op.operand));
             }
             if (strcmp(op, "-") == 0) {
                 return mc_emit_a64_insn(&ctx->code, a64_insn_sub_reg(0, 31, 0));
@@ -7450,6 +8251,19 @@ static int mc_emit_expr_a64(McCtx *ctx, ASTNode *expr) {
         case AST_CALL: {
             int i;
             int max_reg_args;
+            /* E-0.1: the ICC slot is an x86-64 gate (0F 05, load-time rewritten to
+             * `FF 15 disp32`).  There is no AArch64 equivalent in the frozen ABI, so
+             * a named EightCC intent call on AArch64 is refused rather than silently
+             * lowered to something that is not an ICC call. */
+            if (expr->data.call.func && expr->data.call.func->type == AST_IDENT &&
+                expr->data.call.func->data.ident.name &&
+                abi_eightcc_lookup(expr->data.call.func->data.ident.name) != NULL) {
+                mc_error(ctx, expr,
+                         "ICC call '%s' is only defined for x86-64 (the 6-byte ICC slot is an "
+                         "x86-64 gate); this target is AArch64",
+                         expr->data.call.func->data.ident.name);
+                return -1;
+            }
             if (expr->data.call.func && expr->data.call.func->type == AST_IDENT &&
                 expr->data.call.func->data.ident.name) {
                 const char *callee_name = expr->data.call.func->data.ident.name;
@@ -7586,6 +8400,10 @@ static int mc_emit_stmt_a64(McCtx *ctx, ASTNode *stmt) {
             } else {
                 if (mc_emit_mov_acc_imm(ctx, 0) != 0) return -1;
             }
+            /* SD-1: hand back exactly the declared width, never a neighbour's
+             * bytes.  A no-op for 64-bit returns and for AArch64 (see
+             * mc_emit_truncate_acc_to_type). */
+            if (mc_emit_truncate_acc_to_type(ctx, ctx->current_func_return_type) != 0) return -1;
             ctx->has_explicit_return = 1;
             return mc_emit_epilogue(ctx);
         case AST_EXPR_STMT:
@@ -7610,15 +8428,11 @@ static int mc_emit_stmt_a64(McCtx *ctx, ASTNode *stmt) {
                            stmt->data.var_decl.init->data.call.func &&
                            stmt->data.var_decl.init->data.call.func->type == AST_IDENT) {
                     inferred_type = stmt->data.var_decl.init->data.call.func->data.ident.name;
-                } else if (stmt->data.var_decl.init->type == AST_REFERENCE &&
-                           stmt->data.var_decl.init->data.reference.operand &&
-                           stmt->data.var_decl.init->data.reference.operand->type == AST_IDENT) {
-                    McSymbol *ref_sym = mc_find_symbol(ctx->local_symbols, ctx->local_symbol_count, stmt->data.var_decl.init->data.reference.operand->data.ident.name);
-                    if (ref_sym && ref_sym->type_name) {
-                        static char ptr_type[128];
-                        snprintf(ptr_type, sizeof(ptr_type), "ptr<%s>", ref_sym->type_name);
-                        inferred_type = ptr_type;
-                    }
+                } else if (stmt->data.var_decl.init->type == AST_REFERENCE) {
+                    /* SD-3: keep the type of `&x` (local OR global).  Losing it
+                     * made `p\field` take the silent offset-0 path. */
+                    const char *pt = mc_reference_type_name(ctx, stmt->data.var_decl.init);
+                    if (pt) inferred_type = pt;
                 } else if (stmt->data.var_decl.init->type == AST_ACCESS) {
                     inferred_type = mc_access_runtime_type_name(ctx, stmt->data.var_decl.init);
                 }
@@ -7643,6 +8457,7 @@ static int mc_emit_stmt_a64(McCtx *ctx, ASTNode *stmt) {
             }
             if (!mc_find_symbol(ctx->local_symbols, ctx->local_symbol_count, name)) {
                 slot_size = mc_local_slot_size(ctx, inferred_type);
+                if (slot_size == 0) return -1;   /* CR-1: rejected array length (mc_error set) */
                 ctx->stack_allocated += (int)slot_size;
                 sym.kind = MC_SYM_STACK;
                 sym.stack_offset = -ctx->stack_allocated;
@@ -7739,32 +8554,45 @@ static int mc_emit_stmt_a64(McCtx *ctx, ASTNode *stmt) {
         /* === 1. 重构 AArch64 WHILE 循环（加入嵌套安全 break_label 跟踪） === */
         case AST_WHILE_STMT: {
             int saved_break = ctx->break_label; /* 保存外层循环的目标 */
+            int saved_continue = ctx->continue_label; /* SD-8: 保存外层的 continue 目标 */
             l_loop = mc_new_label(ctx);
             l_break = mc_new_label(ctx);
             if (l_loop < 0 || l_break < 0) return -1;
             
             ctx->break_label = l_break; /* 绑定本层循环的目标跳出点 */
+            /* SD-8：`continue` 必须回到循环头（即重新求值条件），所以目标是 l_loop 本身。 */
+            ctx->continue_label = l_loop;
 
-            if (mc_bind_label(ctx, l_loop) != 0) { ctx->break_label = saved_break; return -1; }
-            if (mc_emit_expr(ctx, stmt->data.while_stmt.condition) != 0) { ctx->break_label = saved_break; return -1; }
-            if (mc_emit_jz_label(ctx, l_break) != 0) { ctx->break_label = saved_break; return -1; }
+            if (mc_bind_label(ctx, l_loop) != 0) { ctx->break_label = saved_break; ctx->continue_label = saved_continue; return -1; }
+            if (mc_emit_expr(ctx, stmt->data.while_stmt.condition) != 0) { ctx->break_label = saved_break; ctx->continue_label = saved_continue; return -1; }
+            if (mc_emit_jz_label(ctx, l_break) != 0) { ctx->break_label = saved_break; ctx->continue_label = saved_continue; return -1; }
             
-            /* 编译循环体：此时内部若有 break，将直接访问 ctx->break_label 发射 B 指令 */
-            if (mc_emit_stmt(ctx, stmt->data.while_stmt.body) != 0) { ctx->break_label = saved_break; return -1; }
-            if (mc_emit_jmp_label(ctx, l_loop) != 0) { ctx->break_label = saved_break; return -1; }
+            /* 编译循环体：此时内部若有 break/continue，将直接访问本层的 label */
+            if (mc_emit_stmt(ctx, stmt->data.while_stmt.body) != 0) { ctx->break_label = saved_break; ctx->continue_label = saved_continue; return -1; }
+            if (mc_emit_jmp_label(ctx, l_loop) != 0) { ctx->break_label = saved_break; ctx->continue_label = saved_continue; return -1; }
             
             int ret = mc_bind_label(ctx, l_break);
             ctx->break_label = saved_break; /* 恢复原有的外层循环退出点 */
+            ctx->continue_label = saved_continue;
             return ret;
         }
 
-        /* === 2. 新增：支持 AArch64 编译 BREAK 语句 === */
+        /* === 2. AArch64 BREAK / CONTINUE === */
         case AST_BREAK_STMT:
             if (ctx->break_label >= 0) {
                 /* AArch64 模式下 mc_emit_jmp_label 会自动生成 b 指令并追加 Relocation */
                 return mc_emit_jmp_label(ctx, ctx->break_label);
             }
-            return 0;
+            /* SD-8（不许静默）：循环外的 break 曾经静默 `return 0`，整条语句消失。 */
+            mc_error(ctx, stmt, "'break' outside a loop (SD-8: an unimplementable control "
+                                "transfer is a compile error, never a silent no-op)");
+            return -1;
+        case AST_CONTINUE_STMT:
+            if (ctx->continue_label >= 0) {
+                return mc_emit_jmp_label(ctx, ctx->continue_label);
+            }
+            mc_error(ctx, stmt, "'continue' outside a loop (SD-8)");
+            return -1;
         case AST_HW_BLOCK: {
             int saved = ctx->in_hardware_block;
             ctx->in_hardware_block = 1;
@@ -7847,9 +8675,169 @@ static int mc_emit_stmt_a64(McCtx *ctx, ASTNode *stmt) {
                 if (mc_emit_stmt(ctx, stmt->data.hw_morph_block.statements[i]) != 0) return -1;
             }
             return 0;
+
+        /* =====================================================================
+         * SD-8（不许静默）：本后端**没有实现**的语句种类。
+         *
+         * 它们此前一律落进 `default: return 0` —— 编译成功、产物里整段语句消失。
+         * AethelOS Stage-1 的 5 个 `continue` 正是这样变成空操作的。现在每一条
+         * 都是**编译期硬报错**并点名可用的替代写法，绝不静默。
+         * （`asm{}`/`bytes{}` 只有旧文本汇编路径发射；本后端不产生它们。）
+         * ===================================================================== */
+        case AST_FOR_STMT:
+            mc_error(ctx, stmt, "'for' loops are not implemented by this backend (SD-8: "
+                                "the loop would be silently dropped); use `while`");
+            return -1;
+        case AST_SWITCH_STMT:
+        case AST_SWITCH_CASE:
+            mc_error(ctx, stmt, "'switch' is not implemented by this backend (SD-8: the "
+                                "whole switch would be silently dropped); use `if`/`while`");
+            return -1;
+        case AST_MATCH_STMT:
+            mc_error(ctx, stmt, "'match' is not implemented by this backend (SD-8)");
+            return -1;
+        case AST_GUARD_STMT:
+            mc_error(ctx, stmt, "'guard' is not implemented by this backend (SD-8: the "
+                                "guard and its else-branch would be silently dropped)");
+            return -1;
+        case AST_DEFER_STMT:
+            mc_error(ctx, stmt, "'defer' is not implemented by this backend (SD-8: the "
+                                "deferred block would never run)");
+            return -1;
+        case AST_ASM_BLOCK:
+            mc_error(ctx, stmt, "inline `asm{...}` blocks are not emitted by this backend "
+                                "(SD-8: the block would be silently dropped)");
+            return -1;
+        case AST_BYTES_BLOCK:
+            mc_error(ctx, stmt, "inline `bytes{...}` blocks are not emitted by this backend "
+                                "(SD-8: the bytes would be silently dropped)");
+            return -1;
+        case AST_PBIT_DECL:
+            mc_error(ctx, stmt, "`pbit` bit-field declarations are not emitted for this "
+                                "target (SD-8: they would be silently dropped)");
+            return -1;
+        case AST_METAL_BLOCK:
+            mc_error(ctx, stmt, "`metal{...}` blocks are not emitted for this target (SD-8)");
+            return -1;
+        case AST_WIN_BLOCK:
+            mc_error(ctx, stmt, "`win{...}` blocks are not emitted for this target (SD-8)");
+            return -1;
+
         default:
             return 0;
     }
+}
+
+/* ============================================================================
+ * E-0.1 / E-0.2 -- the ICC call form.
+ *
+ * A named EightCC intent call (`Hdw/PioB(0x60)`, `Mem/PrjW(va, ctrl)`) compiles
+ * to exactly:
+ *
+ *     RDI/RSI/RDX <- arg1/arg2/arg3   (a missing argument is zeroed, never left
+ *                                      as the caller's garbage -- docs/ICC.md §2)
+ *     RAX         <- the EightCC immediate (little-endian ASCII fold)
+ *     0F 05 90 90 90 90               <- the fixed 6-byte ICC slot (D-32)
+ *
+ * and the value of the call expression is RAX (the status word / entity product).
+ *
+ * IRON RULE (E-0.1): the literal `hardware\isa\syscall()` intrinsic is NOT this
+ * form and keeps emitting its historical 2 bytes (0F 05).  Only this named form
+ * emits the 6-byte slot, so pre-existing images that hand-rolled the gate are
+ * byte-identical to before.
+ *
+ * Conflict resolution (documented in docs/E0-COMPILER.md §E-0.2): a user-defined
+ * function of the same name wins; when BOTH a user definition and a dictionary
+ * intent exist the call is ambiguous and is a hard error asking for an explicit
+ * choice.  `tests/corpus/negative/e0_icc_ambiguous*.ae` locks this in.
+ * ============================================================================ */
+
+/* The 6-byte ICC slot: `0F 05` followed by four NOPs (D-32), so a loader can
+ * overwrite it in place with `FF 15 disp32` (`call [rip+disp32]`) without moving
+ * a single byte of the surrounding code. */
+static int mc_emit_icc_slot(McCtx *ctx) {
+    if (!ctx) return -1;
+    if (mc_emit_u8(&ctx->code, 0x0F) != 0) return -1;
+    if (mc_emit_u8(&ctx->code, 0x05) != 0) return -1;
+    for (int i = 0; i < 4; i++) {
+        if (mc_emit_u8(&ctx->code, 0x90) != 0) return -1;
+    }
+    return 0;
+}
+
+/* Zero RDI / RSI / RDX, which is the frozen "no operand" encoding (docs/ICC.md §2:
+ * `RDI` op1, `RSI` slice control word, `RDX` op2; a call with no span passes 0). */
+static int mc_emit_icc_zero_argreg(McCtx *ctx, int arg_idx) {
+    if (!ctx || !mc_is_x64(ctx)) return -1;
+    switch (arg_idx) {
+        case 0: return (mc_emit_u8(&ctx->code, 0x31) || mc_emit_u8(&ctx->code, 0xFF)) ? -1 : 0; /* xor edi,edi */
+        case 1: return (mc_emit_u8(&ctx->code, 0x31) || mc_emit_u8(&ctx->code, 0xF6)) ? -1 : 0; /* xor esi,esi */
+        case 2: return (mc_emit_u8(&ctx->code, 0x31) || mc_emit_u8(&ctx->code, 0xD2)) ? -1 : 0; /* xor edx,edx */
+        default: return -1;
+    }
+}
+
+/* Returns 1 when the callee was recognised as an ICC intent (emitted), 0 when the
+ * callee is not an ICC intent at all, -1 on a hard error (message already set). */
+static int mc_try_emit_icc_call(McCtx *ctx, ASTNode *call_expr) {
+    const AbiEightCC *intent;
+    const char *name;
+    uint64_t func_off = 0;
+    int i;
+    int nargs;
+
+    if (!ctx || !call_expr || call_expr->type != AST_CALL) return 0;
+    if (!mc_is_x64(ctx)) return 0;   /* handled (and rejected) on the AArch64 path */
+    if (!call_expr->data.call.func || call_expr->data.call.func->type != AST_IDENT) return 0;
+    name = call_expr->data.call.func->data.ident.name;
+    if (!name) return 0;
+
+    intent = abi_eightcc_lookup(name);
+    if (!intent) return 0;
+
+    if (mc_ctx_find_func(ctx, name, &func_off) == 0) {
+        mc_error(ctx, call_expr,
+                 "Ambiguous call to '%s': it names both a user-defined function and ICC "
+                 "intent #%u (immediate 0x%016llX). Rename the function or call the ICC "
+                 "intent through a distinct spelling; the compiler will not guess.",
+                 name, intent->index, (unsigned long long)intent->immediate);
+        return -1;
+    }
+
+    nargs = call_expr->data.call.arg_count;
+    if (nargs < 0) return -1;
+    if (nargs > 3) {
+        /* Conservative reading registered in docs/EMIT-PLACEHOLDERS.md: the frozen
+         * matrix carries exactly three input operands (RDI/RSI/RDX) beyond the
+         * intent itself, so a fourth argument has no defined home.  Refuse rather
+         * than invent a register. */
+        mc_error(ctx, call_expr,
+                 "ICC intent '%s' called with %d arguments, but the frozen four-register "
+                 "matrix (docs/ICC.md §2) carries at most 3 (RDI, RSI, RDX)",
+                 name, nargs);
+        return -1;
+    }
+
+    for (i = nargs - 1; i >= 0; i--) {
+        if (!call_expr->data.call.args || !call_expr->data.call.args[i]) return -1;
+        if (mc_emit_expr(ctx, call_expr->data.call.args[i]) != 0) return -1;
+        if (mc_emit_u8(&ctx->code, 0x50) != 0) return -1;   /* push rax */
+    }
+    for (i = 0; i < 3; i++) {
+        if (i < nargs) {
+            if (mc_emit_pop_argreg(ctx, i) != 0) return -1; /* RDI, RSI, RDX */
+        } else {
+            if (mc_emit_icc_zero_argreg(ctx, i) != 0) return -1;
+        }
+    }
+
+    /* RAX <- the EightCC immediate (mov rax, imm64). */
+    if (mc_emit_u8(&ctx->code, 0x48) != 0) return -1;
+    if (mc_emit_u8(&ctx->code, 0xB8) != 0) return -1;
+    if (mc_emit_u64(&ctx->code, intent->immediate) != 0) return -1;
+
+    if (mc_emit_icc_slot(ctx) != 0) return -1;
+    return 1;
 }
 
 static int mc_emit_expr(McCtx *ctx, ASTNode *expr) {
@@ -7906,7 +8894,14 @@ static int mc_emit_expr(McCtx *ctx, ASTNode *expr) {
             }
 
             sym = mc_find_symbol(ctx->global_symbols, ctx->global_symbol_count, name);
-            if (sym && sym->kind == MC_SYM_GLOBAL) {
+            /* SD-5: a top-level scalar with no initialiser is placed in PulseMemory
+             * (BSS) and registered as MC_SYM_PULSE_MEM, exactly like a no-init
+             * array.  This path only accepted MC_SYM_GLOBAL, so reading such a
+             * scalar by name reported "Undefined symbol" for a symbol that *was*
+             * registered -- and in a unit that also declares other globals it made
+             * the failure surface as some *other* symbol going undefined.  Both
+             * kinds are materialised addresses and are read the same way. */
+            if (sym && (sym->kind == MC_SYM_GLOBAL || sym->kind == MC_SYM_PULSE_MEM)) {
                 uint32_t width = mc_type_size_from_name(ctx, sym->type_name);
                 if (width == 0 || width > 8) width = 8;
                 if (mc_emit_global_addr(ctx, sym, 0) != 0) return -1;
@@ -7932,9 +8927,36 @@ static int mc_emit_expr(McCtx *ctx, ASTNode *expr) {
                 return mc_emit_func_addr_lea(ctx, name, 0);
             }
 
+            /* E-0.3: the ABI constants (status words, EightCC immediates, control
+             * word bits, ICC slot, Sys/Info / Sys/MemT layouts) are built in, so a
+             * name from the single authoritative table resolves even when the ABI
+             * prelude was suppressed, and a misspelling is reported with the
+             * nearest legal item instead of a bare "undefined symbol". */
+            {
+                const AbiConstant *abi = abi_constant_lookup(name);
+                if (!abi) {
+                    const AbiEightCC *icc = abi_eightcc_lookup(name);
+                    if (icc) {
+                        return mc_emit_mov_acc_imm(ctx, (int64_t)icc->immediate);
+                    }
+                } else {
+                    return mc_emit_mov_acc_imm(ctx, (int64_t)abi->value);
+                }
+            }
+
             /* 未定义的标识符绝不允许静默编译为 `mov rax, 0`（R-02 的成因）：
              * 那会把符号解析失败伪装成合法常量，导致缺页/调用即三击。
              * T2.0.3 / Q6 裁定 (a)：未定义引用必须报错并给出符号名与行号。 */
+            {
+                int suggest_distance = 0;
+                const char *suggest = abi_nearest_name(name, &suggest_distance);
+                if (suggest) {
+                    mc_error(ctx, expr,
+                             "Undefined symbol '%s' referenced (closest ABI item: '%s', edit distance %d)",
+                             name, suggest, suggest_distance);
+                    return -1;
+                }
+            }
             mc_error(ctx, expr, "Undefined symbol '%s' referenced", name);
             return -1;
         }
@@ -8045,8 +9067,13 @@ static int mc_emit_expr(McCtx *ctx, ASTNode *expr) {
             op = expr->data.unary_op.op;
             if (mc_emit_expr(ctx, expr->data.unary_op.operand) != 0) return -1;
             if (strcmp(op, "*") == 0) {
-                if (mc_is_x64(ctx) && mc_emit_u8(&ctx->code, 0x48) != 0) return -1;
-                return (mc_emit_u8(&ctx->code, 0x8B) || mc_emit_u8(&ctx->code, 0x00)) ? -1 : 0;
+                /* SD-1: `p: ptr<UInt32>` dereference must be a 32-bit load
+                 * (`mov eax,[rax]`), not `movq (%rax),%rax`.  Before this, the
+                 * bodies of Mem/LoadU8/U16/U32/U64 were byte-identical, so
+                 * `Mem/LoadU32(mt + 0x08)` read `version || count` and Find/Module
+                 * returned 2 ("the module table has no Entry.aki") for a table that
+                 * contained it. */
+                return mc_emit_deref_load(ctx, mc_deref_scalar_width(ctx, expr->data.unary_op.operand));
             } else if (strcmp(op, "-") == 0) {
                 if (mc_is_x64(ctx) && mc_emit_u8(&ctx->code, 0x48) != 0) return -1;
                 return (mc_emit_u8(&ctx->code, 0xF7) || mc_emit_u8(&ctx->code, 0xD8)) ? -1 : 0;
@@ -8065,16 +9092,37 @@ static int mc_emit_expr(McCtx *ctx, ASTNode *expr) {
             if (mc_emit_expr(ctx, expr->data.binary_op.left) != 0) return -1;
             if (mc_emit_u8(&ctx->code, 0x50) != 0) return -1;
             if (mc_emit_expr(ctx, expr->data.binary_op.right) != 0) return -1;
-            /* R-38：比较**不得**借用 RCX。SYSCALL 恰好把返回 RIP 放在 RCX 交给内核，
-             * 而这里原先统一 `pop rcx; cmp rcx, rax` —— 于是入口里第一个 `if`
-             * 就会摧毁返回地址（实测 rcx=0x0、iretq 弹全零帧 → #GP）。
-             * 比较改用 R10 作临时寄存器；其余算术/逻辑仍用 RCX（它们不承担
-             * "调用方寄存器需要跨表达式存活"的语义）。 */
+            /* R-38（比较不得摧毁 RCX）+ R-54（比较不得摧毁弹性扩展寄存器通道）：
+             *
+             * R-38 时这里把统一的 `pop rcx; cmp rcx, rax` 换成 `pop r10; cmp r10, rax`，
+             * 因为 SYSCALL 恰好把返回 RIP 交给 RCX，入口里第一个 `if` 就会摧毁它
+             * （实测 rcx=0x0、iretq 弹全零帧 → #GP）。
+             *
+             * 但 R10 正是 EightCC 弹性扩展寄存器组（RBX/RBP/R8–R15）的一员
+             * （docs/design/AethelOS内核直接调用规范设计-EightCC.md §1.2、
+             * AethelOS/docs/ICC.md §2：`RBX/RBP/R8–R15` 在 ICC 路径上必须全程保持）。
+             * `hardware { reg<"r10"> = v }` 之后只要出现一次 `==`/`<`/…，`pop r10`
+             * 就会把作者刚装好的 R10 操作数通道换成左操作数，随后那条 ICC 调用
+             * （0F 05）带着**错误的扩展寄存器**进入内核 —— 静默、无诊断。
+             *
+             * 修法（R-54）：比较**不再借用任何寄存器**。左操作数留在栈顶，
+             * `cmp [rsp], rax`（48 39 04 24）算的正是 `左 - 右`，与
+             * `cmp r10, rax` 的语义逐位相同；用完再用 `add rsp, 8` 平栈。
+             * 这条规则与"作者是否声明 reg<> 绑定"无关，所以它对
+             * RAX/RDI/RSI/RDX 之外的每一个 ICC 保持寄存器都是无条件的：
+             * 编译器生成的比较序列永远不写 RBX/RBP/R8–R15。
+             *
+             * 其余算术/逻辑仍用 RCX（它们不承担"调用方寄存器需要跨表达式存活"
+             * 的语义，且 R-47 的存储 scratch 会在 RCX 被绑定时让位给 R10）。
+             * 16/32 位机器仍走历史编码（`41 5A` 在 32 位下解码为 inc ecx; pop edx）。 */
             if (strcmp(op, "==") == 0 || strcmp(op, "!=") == 0 ||
                 strcmp(op, "<") == 0 || strcmp(op, "<=") == 0 ||
                 strcmp(op, ">") == 0 || strcmp(op, ">=") == 0) {
-                if (mc_emit_u8(&ctx->code, 0x41) != 0) return -1;
-                if (mc_emit_u8(&ctx->code, 0x5A) != 0) return -1; /* pop r10 */
+                if (!mc_is_x64(ctx)) {
+                    if (mc_emit_u8(&ctx->code, 0x41) != 0) return -1;
+                    if (mc_emit_u8(&ctx->code, 0x5A) != 0) return -1; /* 32/16-bit: inc ecx; pop edx */
+                }
+                /* x64：什么都不弹 —— 左操作数留在 [rsp] 交给下面的 cmp 读。 */
             } else {
                 if (mc_emit_u8(&ctx->code, 0x59) != 0) return -1; /* pop cx/ecx/rcx */
             }
@@ -8114,10 +9162,22 @@ static int mc_emit_expr(McCtx *ctx, ASTNode *expr) {
                  * 信息，归 M1 编译器专项。**不得**在未做类型定向之前对有符号类型
                  * 使用 `÷`/`%`。 */
                 if (mc_is_x64(ctx)) {
-                    if (mc_emit_u8(&ctx->code, 0x49) != 0 || mc_emit_u8(&ctx->code, 0x89) != 0 || mc_emit_u8(&ctx->code, 0xC2) != 0) return -1; /* mov r10, rax */
+                    /* R-54：除法同样不得借用 R10（弹性扩展寄存器组的一员）。
+                     * 除数是右操作数（此刻在 RAX），左操作数已经被前面 `pop rcx` 弹进 RCX。
+                     * 把除数留在栈上，用 `div qword [rsp]` 直接读它 —— 一个 scratch 都不借：
+                     *   push rax              ; 除数入栈
+                     *   mov rax, rcx          ; 被除数（左操作数）
+                     *   xor edx, edx          ; 零扩展 -> RDX:RAX
+                     *   div qword [rsp]       ; 48 F7 34 24
+                     *   add rsp, 8            ; 丢除数槽（DIV 已完成，标志位不再被读）
+                     * `%` 再 `mov rax, rdx` 取余数（ADD/ MOV 都不碰 RDX）。 */
+                    if (mc_emit_u8(&ctx->code, 0x50) != 0) return -1; /* push rax (divisor) */
                     if (mc_emit_u8(&ctx->code, 0x48) != 0 || mc_emit_u8(&ctx->code, 0x89) != 0 || mc_emit_u8(&ctx->code, 0xC8) != 0) return -1; /* mov rax, rcx */
                     if (mc_emit_u8(&ctx->code, 0x31) != 0 || mc_emit_u8(&ctx->code, 0xD2) != 0) return -1; /* xor edx, edx（零扩展 -> RDX = 0） */
-                    if (mc_emit_u8(&ctx->code, 0x49) != 0 || mc_emit_u8(&ctx->code, 0xF7) != 0 || mc_emit_u8(&ctx->code, 0xF2) != 0) return -1; /* div r10 */
+                    if (mc_emit_u8(&ctx->code, 0x48) != 0 || mc_emit_u8(&ctx->code, 0xF7) != 0 ||
+                        mc_emit_u8(&ctx->code, 0x34) != 0 || mc_emit_u8(&ctx->code, 0x24) != 0) return -1; /* div qword [rsp] */
+                    if (mc_emit_u8(&ctx->code, 0x48) != 0 || mc_emit_u8(&ctx->code, 0x83) != 0 ||
+                        mc_emit_u8(&ctx->code, 0xC4) != 0 || mc_emit_u8(&ctx->code, 0x08) != 0) return -1; /* add rsp, 8 */
                     if (strcmp(op, "%") == 0) {
                         return (mc_emit_u8(&ctx->code, 0x48) || mc_emit_u8(&ctx->code, 0x89) || mc_emit_u8(&ctx->code, 0xD0)) ? -1 : 0; /* mov rax, rdx */
                     }
@@ -8160,8 +9220,17 @@ static int mc_emit_expr(McCtx *ctx, ASTNode *expr) {
                  * 比较。**（AethelOS 内核与 AELibrary 均零处使用有符号类型。）
                  *
                  * 注意 `==`/`!=` 与符号无关，保持 sete/setne。 */
-                if (mc_is_x64(ctx) && mc_emit_u8(&ctx->code, 0x49) != 0) return -1;
-                if (mc_emit_u8(&ctx->code, 0x39) != 0 || mc_emit_u8(&ctx->code, 0xC2) != 0) return -1;
+                /* R-54: x64 用 `cmp [rsp], rax` 直接和栈顶的左操作数比较（48 39 04 24）。
+                 * 语义与 `cmp r10, rax` 完全一致（都是 左 - 右），但一个寄存器都不借。
+                 * 16/32 位保留历史编码 `39 C2`（cmp edx, eax），与既有的 `41 5A` 成对。 */
+                if (mc_is_x64(ctx)) {
+                    if (mc_emit_u8(&ctx->code, 0x48) != 0) return -1;
+                    if (mc_emit_u8(&ctx->code, 0x39) != 0) return -1;
+                    if (mc_emit_u8(&ctx->code, 0x04) != 0) return -1; /* ModR/M: [rsp] */
+                    if (mc_emit_u8(&ctx->code, 0x24) != 0) return -1; /* SIB: base = rsp */
+                } else {
+                    if (mc_emit_u8(&ctx->code, 0x39) != 0 || mc_emit_u8(&ctx->code, 0xC2) != 0) return -1;
+                }
                 if (mc_emit_u8(&ctx->code, 0x0F) != 0) return -1;
                 if (strcmp(op, "==") == 0) setcc = 0x94;      /* sete  */
                 else if (strcmp(op, "!=") == 0) setcc = 0x95; /* setne */
@@ -8171,6 +9240,14 @@ static int mc_emit_expr(McCtx *ctx, ASTNode *expr) {
                 else if (strcmp(op, ">=") == 0) setcc = 0x93; /* setae (unsigned above-or-equal) */
                 if (mc_emit_u8(&ctx->code, setcc) != 0) return -1;
                 if (mc_emit_u8(&ctx->code, 0xC0) != 0) return -1;
+                /* 条件码已经取走（SETcc 是最后一个读标志位的指令，MOVZX 不读），
+                 * 现在才允许改标志位：把栈顶的左操作数槽丢掉。 */
+                if (mc_is_x64(ctx)) {
+                    if (mc_emit_u8(&ctx->code, 0x48) != 0) return -1;
+                    if (mc_emit_u8(&ctx->code, 0x83) != 0) return -1;
+                    if (mc_emit_u8(&ctx->code, 0xC4) != 0) return -1;
+                    if (mc_emit_u8(&ctx->code, 0x08) != 0) return -1; /* add rsp, 8 */
+                }
                 return (mc_emit_u8(&ctx->code, 0x0F) || mc_emit_u8(&ctx->code, 0xB6) || mc_emit_u8(&ctx->code, 0xC0)) ? -1 : 0;
             } else if (strcmp(op, "&") == 0) {
                 if (mc_is_x64(ctx) && mc_emit_u8(&ctx->code, 0x48) != 0) return -1;
@@ -8529,6 +9606,14 @@ static int mc_emit_expr(McCtx *ctx, ASTNode *expr) {
                 }
             }
 
+            /* E-0.1/E-0.2: a call whose callee names an EightCC intent is an ICC
+             * call (RAX <- immediate, RDI/RSI/RDX <- args, 6-byte slot). */
+            {
+                int icc = mc_try_emit_icc_call(ctx, expr);
+                if (icc > 0) return 0;
+                if (icc < 0) return -1;
+            }
+
             /* --- 修复点：通用函数调用逻辑开始 --- */
             max_reg_args = (ctx->machine_bits == 64) ? 6 : 0;
             {
@@ -8693,7 +9778,7 @@ static int mc_emit_expr(McCtx *ctx, ASTNode *expr) {
 
             if (mc_build_access_path(expr, access_global_path, sizeof(access_global_path)) == 0) {
                 McSymbol *gsym = mc_find_symbol(ctx->global_symbols, ctx->global_symbol_count, access_global_path);
-                if (gsym && gsym->kind == MC_SYM_GLOBAL) {
+                if (gsym && (gsym->kind == MC_SYM_GLOBAL || gsym->kind == MC_SYM_PULSE_MEM)) {
                     uint32_t width = mc_type_size_from_name(ctx, gsym->type_name);
                     if (width == 0 || width > 8) width = 8;
                     if (mc_emit_global_addr(ctx, gsym, 0) != 0) return -1;
@@ -8834,13 +9919,18 @@ static int mc_emit_expr(McCtx *ctx, ASTNode *expr) {
                     return mc_emit_load_acc_from_rax_disp(ctx, 0, field_size);
                 }
                 
-                /* 修正点：底层发射层直接向 stderr 汇报诊断信息，因为此时无法访问高级 gen 句柄 */
-                fprintf(stderr, "[HARDWARE-PATH-ERROR] Line %d: Cannot resolve physical address for member '%s'\n",
-                        expr->line, expr->data.access.member ? expr->data.access.member : "unknown");
-
-                /* 如果是关键的内核组件编译，此处甚至可以调用 exit(1) 强制中断，防止生成错误的二进制 */
-                
-                return mc_emit_mov_acc_imm(ctx, 0);
+                /* SD-3 (must not be silent): this site used to print to stderr and
+                 * then `return mc_emit_mov_acc_imm(ctx, 0)` -- i.e. a field access
+                 * that could not be addressed became the *value 0* and the compile
+                 * still exited 0.  A field access that cannot be addressed is a hard
+                 * error; the precise reason (if any) is already in ctx->err. */
+                if (ctx->err[0] == '\0') {
+                    mc_error(ctx, expr,
+                             "Cannot resolve field access '%s' (SD-3: the base is not a "
+                             "pointer to a struct with a known layout)",
+                             expr->data.access.member ? expr->data.access.member : "unknown");
+                }
+                return -1;
             }
             return mc_emit_mov_acc_imm(ctx, 0);
         }
@@ -8973,6 +10063,10 @@ static int mc_emit_stmt_inner(McCtx *ctx, ASTNode *stmt) {
             } else {
                 if (mc_emit_mov_acc_imm(ctx, 0) != 0) return -1;
             }
+            /* SD-1: hand back exactly the declared width, never a neighbour's
+             * bytes.  A no-op for 64-bit returns and for AArch64 (see
+             * mc_emit_truncate_acc_to_type). */
+            if (mc_emit_truncate_acc_to_type(ctx, ctx->current_func_return_type) != 0) return -1;
             ctx->has_explicit_return = 1;
             return mc_emit_epilogue(ctx);
         case AST_EXPR_STMT:
@@ -9000,15 +10094,11 @@ static int mc_emit_stmt_inner(McCtx *ctx, ASTNode *stmt) {
                            stmt->data.var_decl.init->data.call.func &&
                            stmt->data.var_decl.init->data.call.func->type == AST_IDENT) {
                     inferred_type = stmt->data.var_decl.init->data.call.func->data.ident.name;
-                } else if (stmt->data.var_decl.init->type == AST_REFERENCE &&
-                           stmt->data.var_decl.init->data.reference.operand &&
-                           stmt->data.var_decl.init->data.reference.operand->type == AST_IDENT) {
-                    McSymbol *ref_sym = mc_find_symbol(ctx->local_symbols, ctx->local_symbol_count, stmt->data.var_decl.init->data.reference.operand->data.ident.name);
-                    if (ref_sym && ref_sym->type_name) {
-                        static char ptr_type[128];
-                        snprintf(ptr_type, sizeof(ptr_type), "ptr<%s>", ref_sym->type_name);
-                        inferred_type = ptr_type;
-                    }
+                } else if (stmt->data.var_decl.init->type == AST_REFERENCE) {
+                    /* SD-3: keep the type of `&x` (local OR global).  Losing it
+                     * made `p\field` take the silent offset-0 path. */
+                    const char *pt = mc_reference_type_name(ctx, stmt->data.var_decl.init);
+                    if (pt) inferred_type = pt;
                 } else if (stmt->data.var_decl.init->type == AST_ACCESS) {
                     inferred_type = mc_access_runtime_type_name(ctx, stmt->data.var_decl.init);
                 }
@@ -9077,6 +10167,7 @@ static int mc_emit_stmt_inner(McCtx *ctx, ASTNode *stmt) {
             /* 普通局部变量分配在栈上 */
             if (!mc_find_symbol(ctx->local_symbols, ctx->local_symbol_count, name)) {
                 slot_size = mc_local_slot_size(ctx, inferred_type);
+                if (slot_size == 0) return -1;   /* CR-1: rejected array length (mc_error set) */
                 ctx->stack_allocated += (int)slot_size;
                 sym.kind = MC_SYM_STACK;
                 sym.stack_offset = -ctx->stack_allocated;
@@ -9345,7 +10436,10 @@ static int mc_emit_stmt_inner(McCtx *ctx, ASTNode *stmt) {
                 char access_global_path[256];
                 if (mc_build_access_path(stmt->data.assignment.left, access_global_path, sizeof(access_global_path)) == 0) {
                     McSymbol *gsym = mc_find_symbol(ctx->global_symbols, ctx->global_symbol_count, access_global_path);
-                    if (gsym && gsym->kind == MC_SYM_GLOBAL) {
+                    /* CR-10: a zero-tail (BSS) global is addressed like any other global
+                     * (`mc_emit_global_addr` handles both kinds).  Testing MC_SYM_GLOBAL
+                     * alone made `g/<no-init-global> = v` emit no store at all, rc=0. */
+                    if (gsym && (gsym->kind == MC_SYM_GLOBAL || gsym->kind == MC_SYM_PULSE_MEM)) {
                         uint32_t width = mc_type_size_from_name(ctx, gsym->type_name);
                         McStoreGuard sg;
                         if (width == 0 || width > 8) width = 8;
@@ -9366,12 +10460,17 @@ static int mc_emit_stmt_inner(McCtx *ctx, ASTNode *stmt) {
                     if (stmt->data.assignment.right && mc_emit_expr(ctx, stmt->data.assignment.right) != 0) return -1;
                     if (mc_emit_u8(&ctx->code, 0x50) != 0) return -1; /* value */
                     if (mc_emit_indexed_address(ctx, stmt->data.assignment.left) != 0) {
-                        /* unresolved lvalue: drop the saved value, restore the guards
-                         * (the old code left both on the stack), keep the pipeline
-                         * alive and report success as before. */
+                        /* CR-10: the element address could not be built.  This used to
+                         * "drop the saved value, restore the guards, keep the pipeline
+                         * alive and report success" -- i.e. the store vanished with rc=0. */
+                        char path[256];
+                        path[0] = '\0';
+                        (void)mc_build_access_path(stmt->data.assignment.left, path, sizeof(path));
                         if (mc_emit_u8(&ctx->code, 0x58) != 0) return -1;
                         if (mc_store_guard_end(ctx, &sg) != 0) return -1;
-                        return 0;
+                        mc_lvalue_error(ctx, stmt, path[0] ? path : "<indexed target>", NULL,
+                                        "the element address could not be computed", NULL);
+                        return -1;
                     }
                     if (mc_store_guard_commit(ctx, &sg, 0, elem_size) != 0) return -1;
                     return mc_store_guard_end(ctx, &sg);
@@ -9388,8 +10487,19 @@ static int mc_emit_stmt_inner(McCtx *ctx, ASTNode *stmt) {
                         if (mc_store_guard_commit(ctx, &sg, 0, field_size) != 0) return -1;
                         return mc_store_guard_end(ctx, &sg);
                     }
-                    if (mc_emit_u8(&ctx->code, 0x58) != 0) return -1; /* discard saved value on unresolved lvalue */
-                    if (mc_store_guard_end(ctx, &sg) != 0) return -1;
+                    /* CR-10: the field address could not be built.  The old code
+                     * discarded the saved value and fell out of the `if` -- no store,
+                     * no diagnostic, rc=0. */
+                    {
+                        char path[256];
+                        path[0] = '\0';
+                        (void)mc_build_access_path(stmt->data.assignment.left, path, sizeof(path));
+                        if (mc_emit_u8(&ctx->code, 0x58) != 0) return -1;
+                        if (mc_store_guard_end(ctx, &sg) != 0) return -1;
+                        mc_lvalue_error(ctx, stmt, path[0] ? path : "<field target>", NULL,
+                                        "the member address could not be computed", NULL);
+                        return -1;
+                    }
                 }
             }
             
@@ -9477,7 +10587,10 @@ static int mc_emit_stmt_inner(McCtx *ctx, ASTNode *stmt) {
                         }
 
                         sym = mc_find_symbol(ctx->global_symbols, ctx->global_symbol_count, left_name);
-                        if (sym && sym->kind == MC_SYM_GLOBAL) {
+                        /* CR-10: see the note above -- PulseMemory (BSS) globals are
+                         * addressed identically, and excluding them silently dropped the
+                         * store (`g/ps/a = 0x1111` emitted no store and no address). */
+                        if (sym && (sym->kind == MC_SYM_GLOBAL || sym->kind == MC_SYM_PULSE_MEM)) {
                             uint32_t width = mc_type_size_from_name(ctx, sym->type_name);
                             McStoreGuard sg;
                             if (width == 0 || width > 8) width = 8;
@@ -9512,7 +10625,19 @@ static int mc_emit_stmt_inner(McCtx *ctx, ASTNode *stmt) {
                     }
                 }
 
-                return mc_emit_preserve_acc_end(ctx, acc_guard);
+                /* CR-10: nothing above matched -- `left_name` is not a local, a global,
+                 * a physical register, a segment selector or a pseudo-register, so there
+                 * is no storage to write to.  This fell straight through to "success":
+                 * `g/nosuch/global = 5` emitted NO store at all, created no symbol, and
+                 * returned rc=0 with no printed diagnostic. */
+                {
+                    char hint[320];
+                    mc_lvalue_separator_hint(ctx, left_name, NULL, hint, sizeof(hint));
+                    mc_lvalue_error(ctx, stmt, left_name, NULL,
+                                    "the target is not a declared local, global, field, register "
+                                    "or segment selector", hint);
+                }
+                return -1;
             }
 
             /* 普通赋值处理 */
@@ -9539,34 +10664,49 @@ static int mc_emit_stmt_inner(McCtx *ctx, ASTNode *stmt) {
         /* === 1. 重构 WHILE 循环的代码生成（加入嵌套安全 break_label 跟踪） === */
         case AST_WHILE_STMT: {
             int saved_break = ctx->break_label; /* 保存上一层循环的退出目标（支持嵌套） */
+            int saved_continue = ctx->continue_label; /* SD-8: 保存外层的 continue 目标 */
             l_loop = mc_new_label(ctx);
             l_break = mc_new_label(ctx);
             if (l_loop < 0 || l_break < 0) return -1;
             
             ctx->break_label = l_break; /* 绑定本层循环的目标跳出点 */
+            /* SD-8：`continue` 必须回到循环头（即重新求值条件），所以目标是 l_loop 本身。
+             * 修复前 `continue` 根本没有被发射，而是落到 `default: return 0` —— 静默空操作。 */
+            ctx->continue_label = l_loop;
 
-            if (mc_bind_label(ctx, l_loop) != 0) { ctx->break_label = saved_break; return -1; }
-            if (mc_emit_expr(ctx, stmt->data.while_stmt.condition) != 0) { ctx->break_label = saved_break; return -1; }
-            if (mc_is_x64(ctx) && mc_emit_u8(&ctx->code, 0x48) != 0) { ctx->break_label = saved_break; return -1; }
-            if (mc_emit_u8(&ctx->code, 0x85) != 0 || mc_emit_u8(&ctx->code, 0xC0) != 0) { ctx->break_label = saved_break; return -1; }
-            if (mc_emit_jz_label(ctx, l_break) != 0) { ctx->break_label = saved_break; return -1; }
+            if (mc_bind_label(ctx, l_loop) != 0) { ctx->break_label = saved_break; ctx->continue_label = saved_continue; return -1; }
+            if (mc_emit_expr(ctx, stmt->data.while_stmt.condition) != 0) { ctx->break_label = saved_break; ctx->continue_label = saved_continue; return -1; }
+            if (mc_is_x64(ctx) && mc_emit_u8(&ctx->code, 0x48) != 0) { ctx->break_label = saved_break; ctx->continue_label = saved_continue; return -1; }
+            if (mc_emit_u8(&ctx->code, 0x85) != 0 || mc_emit_u8(&ctx->code, 0xC0) != 0) { ctx->break_label = saved_break; ctx->continue_label = saved_continue; return -1; }
+            if (mc_emit_jz_label(ctx, l_break) != 0) { ctx->break_label = saved_break; ctx->continue_label = saved_continue; return -1; }
             
-            /* 编译循环体：此时内部若有 break，将直接访问 ctx->break_label 发射跳转 */
-            if (mc_emit_stmt(ctx, stmt->data.while_stmt.body) != 0) { ctx->break_label = saved_break; return -1; }
-            if (mc_emit_jmp_label(ctx, l_loop) != 0) { ctx->break_label = saved_break; return -1; }
+            /* 编译循环体：此时内部若有 break/continue，将直接访问本层的 label */
+            if (mc_emit_stmt(ctx, stmt->data.while_stmt.body) != 0) { ctx->break_label = saved_break; ctx->continue_label = saved_continue; return -1; }
+            if (mc_emit_jmp_label(ctx, l_loop) != 0) { ctx->break_label = saved_break; ctx->continue_label = saved_continue; return -1; }
             
             int ret = mc_bind_label(ctx, l_break);
             ctx->break_label = saved_break; /* 恢复原有的外层循环退出点 */
+            ctx->continue_label = saved_continue;
             return ret;
         }
 
-        /* === 2. 新增：支持编译 BREAK 语句 === */
+        /* === 2. BREAK / CONTINUE === */
         case AST_BREAK_STMT:
             if (ctx->break_label >= 0) {
                 /* 发射直接跳转指令至当前最内层循环的 l_break */
                 return mc_emit_jmp_label(ctx, ctx->break_label);
             }
-            return 0;
+            /* SD-8（不许静默）：循环外的 break 曾经静默 `return 0`，整条语句消失。 */
+            mc_error(ctx, stmt, "'break' outside a loop (SD-8: an unimplementable control "
+                                "transfer is a compile error, never a silent no-op)");
+            return -1;
+        case AST_CONTINUE_STMT:
+            if (ctx->continue_label >= 0) {
+                /* SD-8：回到最内层循环头（while 的 l_loop 就是条件求值处）。 */
+                return mc_emit_jmp_label(ctx, ctx->continue_label);
+            }
+            mc_error(ctx, stmt, "'continue' outside a loop (SD-8)");
+            return -1;
         case AST_METAL_BLOCK:
             for (i = 0; i < stmt->data.metal_block.stmt_count; i++) {
                 if (mc_emit_stmt(ctx, stmt->data.metal_block.statements[i]) != 0) return -1;
@@ -10065,7 +11205,60 @@ static int mc_emit_stmt_inner(McCtx *ctx, ASTNode *stmt) {
         case AST_HW_VECTOR_TYPE:
             /* 这些硬件层节点在当前阶段不生成代码，仅用于类型检查 */
             return 0;
-        
+
+        /* =====================================================================
+         * SD-8（不许静默）：本后端**没有实现**的语句种类。
+         *
+         * 它们此前一律落进 `default: return 0` —— 编译成功、产物里整段语句消失。
+         * AethelOS Stage-1 的 5 个 `continue` 正是这样变成空操作的。现在每一条
+         * 都是**编译期硬报错**并点名可用的替代写法，绝不静默。
+         * （`asm{}`/`bytes{}` 只有旧文本汇编路径发射；本后端不产生它们。）
+         * ===================================================================== */
+        case AST_FOR_STMT:
+            mc_error(ctx, stmt, "'for' loops are not implemented by this backend (SD-8: "
+                                "the loop would be silently dropped); use `while`");
+            return -1;
+        case AST_SWITCH_STMT:
+        case AST_SWITCH_CASE:
+            mc_error(ctx, stmt, "'switch' is not implemented by this backend (SD-8: the "
+                                "whole switch would be silently dropped); use `if`/`while`");
+            return -1;
+        case AST_MATCH_STMT:
+            mc_error(ctx, stmt, "'match' is not implemented by this backend (SD-8)");
+            return -1;
+        case AST_GUARD_STMT:
+            mc_error(ctx, stmt, "'guard' is not implemented by this backend (SD-8: the "
+                                "guard and its else-branch would be silently dropped)");
+            return -1;
+        case AST_DEFER_STMT:
+            mc_error(ctx, stmt, "'defer' is not implemented by this backend (SD-8: the "
+                                "deferred block would never run)");
+            return -1;
+        case AST_ASM_BLOCK:
+            mc_error(ctx, stmt, "inline `asm{...}` blocks are not emitted by this backend "
+                                "(SD-8: the block would be silently dropped)");
+            return -1;
+        case AST_BYTES_BLOCK:
+            mc_error(ctx, stmt, "inline `bytes{...}` blocks are not emitted by this backend "
+                                "(SD-8: the bytes would be silently dropped)");
+            return -1;
+        case AST_SYS_BLOCK: {
+            /* SD-8：`sys{...}` 在本后端此前**完全没有发射**（只有按 aarch64 名字命名的
+             * 那个发射器里有一份），于是 WSYS 宿主原语调用的 `in_sys_block` 上下文
+             * 从未建立 —— 块里的 `ntoskrnl/*` 调用不会被认成 IAT 导入调用，整块静默
+             * 消失。这里补上与另一侧**完全相同**的实现。 */
+            int saved_in_sys_block = ctx->in_sys_block;
+            ctx->in_sys_block = 1;
+            for (i = 0; i < stmt->data.sys_block.stmt_count; i++) {
+                if (mc_emit_stmt(ctx, stmt->data.sys_block.statements[i]) != 0) {
+                    ctx->in_sys_block = saved_in_sys_block;
+                    return -1;
+                }
+            }
+            ctx->in_sys_block = saved_in_sys_block;
+            return 0;
+        }
+
         default:
             return 0;
     }
@@ -10139,6 +11332,15 @@ static int mc_emit_function_a64(McCtx *ctx, ASTNode *decl) {
     ctx->label_count = 0;
     ctx->branch_count = 0;
     ctx->has_explicit_return = 0;
+    /* SD-8: no loop is in scope at function entry. */
+    ctx->break_label = -1;
+    ctx->continue_label = -1;
+    /* SD-1: record the declared return type before the body is emitted. */
+    ctx->current_func_return_type =
+        (decl->data.func_decl.return_type &&
+         decl->data.func_decl.return_type->type == AST_TYPE)
+            ? decl->data.func_decl.return_type->data.type.name
+            : NULL;
     mc_reset_locals(ctx);
     gate_type = get_gate_type(decl);
 
@@ -10176,6 +11378,10 @@ static int mc_emit_function_a64(McCtx *ctx, ASTNode *decl) {
     if (decl->data.func_decl.body && mc_emit_stmt_a64(ctx, decl->data.func_decl.body) != 0) {
         return -1;
     }
+    /* CR-1 backstop: a type name rejected while emitting this body (an invalid or
+     * zero array length) must abort the function -- the mc_error() message is
+     * already recorded and is what the top-level emitter reports. */
+    if (ctx->type_name_error) return -1;
     if (mc_patch_branches(ctx) != 0) {
         return -1;
     }
@@ -10218,6 +11424,17 @@ static int mc_emit_function(McCtx *ctx, ASTNode *decl) {
     ctx->label_count = 0;
     ctx->branch_count = 0;
     ctx->has_explicit_return = 0;
+    /* SD-8: no loop is in scope at function entry. */
+    ctx->break_label = -1;
+    ctx->continue_label = -1;
+    /* SD-1: record the declared return type before the body is emitted, so a
+     * `return <narrow>` truncates to the declared width (closes the `Mem/LoadU32`
+     * read 64 bits defect at its source). */
+    ctx->current_func_return_type =
+        (decl->data.func_decl.return_type &&
+         decl->data.func_decl.return_type->type == AST_TYPE)
+            ? decl->data.func_decl.return_type->data.type.name
+            : NULL;
     mc_reset_locals(ctx);
 
     /* 修复：在编译函数体前预先注册该函数符号，使函数体内的 &self_func 取地址能正确查找到当前 start 偏移 */
@@ -10411,6 +11628,10 @@ static int mc_emit_function(McCtx *ctx, ASTNode *decl) {
     /* 生成函数体 */
     if (decl->data.func_decl.body && mc_emit_stmt(ctx, decl->data.func_decl.body) != 0) return -1;
 
+    /* CR-1 backstop: see mc_emit_function_a64.  A never-silent type error must not
+     * be able to reach the artifact through a pure type-size query. */
+    if (ctx->type_name_error) return -1;
+
     if (mc_patch_branches(ctx) != 0) return -1;
 
     /* 生成函数后续 */
@@ -10587,10 +11808,24 @@ static int mc_resolve_calls(McCtx *ctx) {
                     aetb_gen_add_relocation_ex(ctx->aetb, rel_off, sym_idx, RELOC_PC32, (int16_t)(-addend));
                 }
             } else {
-                mc_error(ctx, NULL,
-                         "Undefined function '%s' called (no such function is emitted; "
-                         "check for a typo such as a 'g/' namespace prefix)",
-                         target_name);
+                /* E-0.2: a misspelled EightCC intent (or a misspelled ABI constant
+                 * used as a call) must point at the closest legal item.  Without
+                 * this, `Hdw/PiooB(0x60)` would only say "undefined function" and
+                 * the author could not tell a typo from a missing module. */
+                int suggest_distance = 0;
+                const char *suggest = abi_nearest_name(target_name, &suggest_distance);
+                if (suggest) {
+                    mc_error(ctx, NULL,
+                             "Undefined function '%s' called -- closest legal ICC/ABI item is "
+                             "'%s' (edit distance %d). A legal EightCC intent is spelled "
+                             "`Domain/VerbA` and compiles to one ICC call.",
+                             target_name, suggest, suggest_distance);
+                } else {
+                    mc_error(ctx, NULL,
+                             "Undefined function '%s' called (no such function is emitted; "
+                             "check for a typo such as a 'g/' namespace prefix)",
+                             target_name);
+                }
                 return -1;
             }
         }
@@ -10644,9 +11879,27 @@ static int mc_eval_const_expr(McCtx *ctx, ASTNode *expr, uint64_t *out) {
             return 0;
         case AST_IDENT: {
             McSymbol *sym = mc_find_symbol(ctx->const_symbols, ctx->const_symbol_count, expr->data.ident.name);
-            if (!sym || sym->kind != MC_SYM_CONST) return -1;
-            *out = sym->const_value;
-            return 0;
+            if (sym && sym->kind == MC_SYM_CONST) {
+                *out = sym->const_value;
+                return 0;
+            }
+            /* E-0.3: fall back to the built-in ABI table so an ABI constant is a
+             * compile-time constant even with `--no-abi-prelude`. */
+            if (expr->data.ident.name) {
+                const AbiConstant *abi = abi_constant_lookup(expr->data.ident.name);
+                if (abi) {
+                    *out = abi->value;
+                    return 0;
+                }
+                {
+                    const AbiEightCC *icc = abi_eightcc_lookup(expr->data.ident.name);
+                    if (icc) {
+                        *out = icc->immediate;
+                        return 0;
+                    }
+                }
+            }
+            return -1;
         }
         case AST_TYPECAST:
             return mc_eval_const_expr(ctx, expr->data.typecast.expr, out);
@@ -10655,6 +11908,21 @@ static int mc_eval_const_expr(McCtx *ctx, ASTNode *expr, uint64_t *out) {
             if (mc_eval_const_expr(ctx, expr->data.binary_op.right, &r) != 0) return -1;
             if (strcmp(expr->data.binary_op.op, "+") == 0) *out = l + r;
             else if (strcmp(expr->data.binary_op.op, "-") == 0) *out = l - r;
+            /* SD-2: constant arithmetic must really fold.  `*` was missing here,
+             * so `const BYTES = FIELDS * 8` did not fold: the const was silently
+             * left unregistered *and* its ConstantTruth cell was left all-zero, so
+             * `FIELDS * 8 != BYTES` was true on every call.  `/` and `%` were
+             * missing for the same reason; a zero divisor is not a value, so it is
+             * a fold failure (which the caller now reports instead of guessing). */
+            else if (strcmp(expr->data.binary_op.op, "*") == 0) *out = l * r;
+            else if (strcmp(expr->data.binary_op.op, "/") == 0) {
+                if (r == 0) return -1;
+                *out = l / r;
+            }
+            else if (strcmp(expr->data.binary_op.op, "%") == 0) {
+                if (r == 0) return -1;
+                *out = l % r;
+            }
             else if (strcmp(expr->data.binary_op.op, "|") == 0) *out = l | r;
             else if (strcmp(expr->data.binary_op.op, "&") == 0) *out = l & r;
             else if (strcmp(expr->data.binary_op.op, "^") == 0) *out = l ^ r;
@@ -10667,22 +11935,11 @@ static int mc_eval_const_expr(McCtx *ctx, ASTNode *expr, uint64_t *out) {
     }
 }
 
-static const char* mc_strip_cast_prefix(const char *type_name) {
-    if (!type_name) return NULL;
-    if (strncmp(type_name, "cast<", 5) == 0) {
-        static char buf[256];
-        size_t len = strlen(type_name);
-        if (len > 6 && type_name[len - 1] == '>') {
-            size_t inner_len = len - 6;
-            if (inner_len < sizeof(buf)) {
-                memcpy(buf, type_name + 5, inner_len);
-                buf[inner_len] = '\0';
-                return buf;
-            }
-        }
-    }
-    return type_name;
-}
+/* CR-6: the old `mc_strip_cast_prefix` lived here -- an unused helper that
+ * stripped `cast<`/`>` from a type name by hand.  It was never wired in,
+ * and the balanced replacement (`mc_unwrap_type_text`) is now used by
+ * mc_type_size_from_name, mc_ptr_elem_size_from_type and
+ * mc_deref_scalar_width.  Removed so there is exactly one spelling rule. */
 
 CodeGenerator* codegen_create(FILE *output) {
     CodeGenerator *gen = malloc(sizeof(CodeGenerator));
@@ -10798,8 +12055,9 @@ static void trace_calls(ASTNode *prog, ASTNode *node, int *reachable_flags) {
         case AST_DEFER_STMT:
             trace_calls(prog, node->data.defer_stmt.body, reachable_flags);
             break;
-        /* === 新增：DCE 遍历对 break 节点的兼容 === */
+        /* === 新增：DCE 遍历对 break/continue 节点的兼容 === */
         case AST_BREAK_STMT:
+        case AST_CONTINUE_STMT:
             break;
         case AST_GUARD_STMT:
             trace_calls(prog, node->data.guard_stmt.condition, reachable_flags);
@@ -10987,6 +12245,7 @@ int codegen_generate(CodeGenerator *gen, ASTNode *ast) {
     
     /* === 新增：初始化无循环环境 === */
     mc.break_label = -1;
+    mc.continue_label = -1;
     
     if (!ast || ast->type != AST_PROGRAM) {
         if (aetb_gen_finalize(aetb) != 0) {
@@ -11010,7 +12269,12 @@ int codegen_generate(CodeGenerator *gen, ASTNode *ast) {
         ASTNode *decl = ast->data.program.declarations[i];
         if (!decl || decl->type != AST_STRUCT_DECL) continue;
         if (mc_add_struct_layout(&mc, decl) != 0) {
-            strcpy(gen->error, "Failed to build struct layout table");
+            /* CR-1: carry the precise diagnostic (invalid type name / array length)
+             * out of mc_type_size_from_name, exactly as the call-resolution and
+             * function-emission paths already do (T2.0.3: name the offender). */
+            snprintf(gen->error, sizeof(gen->error), "%s%s%s",
+                     "Failed to build struct layout table",
+                     mc.err[0] ? ": " : "", mc.err[0] ? mc.err : "");
             mc_ctx_free(&mc);
             aetb_gen_destroy(aetb);
             return 1;
@@ -11034,8 +12298,23 @@ int codegen_generate(CodeGenerator *gen, ASTNode *ast) {
                     return 1;
                 }
             }
-            }
+        } else if (const_init->type != AST_ARRAY_LITERAL) {
+            /* SD-2 (must not be silent): a `const` whose initializer cannot be
+             * folded used to be dropped twice over -- the name was never entered
+             * in the constant table AND its ConstantTruth cell stayed all-zero, so
+             * `const BYTES = FIELDS * 8` read back as 0 while `FIELDS * 8`
+             * evaluated to 64 (`.aki` constant/truth cell at file offset 0x8f4 was
+             * eight zero bytes).  A constant that is not a constant is an error,
+             * not a zero. */
+            snprintf(gen->error, sizeof(gen->error),
+                     "Constant '%s' initializer is not a compile-time constant "
+                     "(line %d); SD-2: constant arithmetic must fold",
+                     decl->data.var_decl.name, decl->line);
+            mc_ctx_free(&mc);
+            aetb_gen_destroy(aetb);
+            return 1;
         }
+    }
 
     for (i = 0; i < ast->data.program.decl_count; i++) {
         ASTNode *decl = ast->data.program.declarations[i];
@@ -11045,12 +12324,29 @@ int codegen_generate(CodeGenerator *gen, ASTNode *ast) {
         uint64_t init_value = 0;
         uint8_t zero = 0;
         if (!decl || decl->type != AST_VAR_DECL || !decl->data.var_decl.name) continue;
+        /* E-0.3: ABI prelude constants are compile-time values only (they were
+         * registered in the constant table above).  Giving them storage would
+         * shift the ConstantTruth layout -- and with it every RIP-relative
+         * displacement in ActFlow -- for sources that never use an ABI name, so
+         * they are deliberately not materialised. */
+        if (decl->data.var_decl.is_abi_prelude) continue;
         if (mc_find_symbol(mc.global_symbols, mc.global_symbol_count, decl->data.var_decl.name)) continue;
         if (decl->data.var_decl.type && decl->data.var_decl.type->type == AST_TYPE) {
             type_name = decl->data.var_decl.type->data.type.name;
         }
         storage_size = mc_local_slot_size(&mc, type_name);
-        if (storage_size == 0) storage_size = 8;
+        if (storage_size == 0) {
+            /* CR-1: the type text was rejected (invalid/zero array length).  The old
+             * `if (storage_size == 0) storage_size = 8;` is exactly how the Keybd ring
+             * page silently collapsed from 0x1100 to 0x882. */
+            snprintf(gen->error, sizeof(gen->error),
+                     "Global '%s' has an invalid type '%s': %s",
+                     decl->data.var_decl.name, type_name ? type_name : "<null>",
+                     mc.err[0] ? mc.err : "unparseable array length");
+            mc_ctx_free(&mc);
+            aetb_gen_destroy(aetb);
+            return 1;
+        }
 
         /*
          * 优化：PulseMemory 优化策略
@@ -11126,6 +12422,21 @@ int codegen_generate(CodeGenerator *gen, ASTNode *ast) {
                 } else if (mc_eval_const_expr(&mc, decl->data.var_decl.init, &init_value) == 0 &&
                            storage_size <= 8) {
                     memcpy(mc.truth.data + mc.truth.size, &init_value, storage_size);
+                } else if (decl->data.var_decl.init->type != AST_ARRAY_LITERAL &&
+                           mc_eval_const_expr(&mc, decl->data.var_decl.init, &init_value) != 0) {
+                    /* SD-2 (must not be silent): a top-level initializer the
+                     * compiler cannot evaluate used to leave the cell zero-filled.
+                     * The value is either emitted or the build fails -- it is never
+                     * silently replaced by 0.  (Measured before the change: the
+                     * AethelOS tree and the compiler corpus contain no such
+                     * declaration, so this is a gate, not a behaviour change.) */
+                    snprintf(gen->error, sizeof(gen->error),
+                             "Global '%s' initializer is not a compile-time constant "
+                             "(line %d); SD-2: the cell would otherwise be emitted as 0",
+                             decl->data.var_decl.name, decl->line);
+                    mc_ctx_free(&mc);
+                    aetb_gen_destroy(aetb);
+                    return 1;
                 }
             } else if (storage_size == 0) {
                 memcpy(mc.truth.data + mc.truth.size, &zero, 1);
@@ -11162,6 +12473,9 @@ int codegen_generate(CodeGenerator *gen, ASTNode *ast) {
             entry_idx = i;
         }
     }
+    /* E-0.4: record the *fact* that this unit declared an entry, independently of
+     * whether its offset happens to be 0 (which is a legal ActFlow offset). */
+    gen->has_explicit_entry = found_entry;
 
     /* 执行死代码消除 (DCE) 分析 */
     int *reachable_flags = (int *)calloc(ast->data.program.decl_count, sizeof(int));
@@ -11304,6 +12618,12 @@ int codegen_generate(CodeGenerator *gen, ASTNode *ast) {
             }
         } else if (decl->type == AST_VAR_DECL) {
             const char *var_name = decl->data.var_decl.name;
+            /* E-0.3: ABI prelude constants live only in the compile-time constant
+             * table (see the ConstantTruth loop above).  They must not land in
+             * MirrorState as "default mutable globals with an 8-byte zero
+             * placeholder" -- that would both fabricate storage the ABI never asked
+             * for and push ~254 spurious entries into the AETB symbol table. */
+            if (decl->data.var_decl.is_abi_prelude) continue;
             if (var_name) {
                 McSymbol *gsym = mc_find_symbol(mc.global_symbols, mc.global_symbol_count, var_name);
                 if (gsym) {
@@ -11355,6 +12675,62 @@ int codegen_generate(CodeGenerator *gen, ASTNode *ast) {
     }
 
     uint32_t mirror_state_size = aetb->mirror_state_size;
+    uint64_t cr2_pulse_base_file = 0;   /* CR-2b: computed below, before the fixups */
+
+    /* =====================================================================
+     * CR-2b: the zero tail's base, as the EMITTER will write it.
+     *
+     * The emitters (CR-2) append an explicit zero pad after their last zone and
+     * write `pulse/memory offset` (0xF0) = the PADDED file length.  Every
+     * RIP-relative reference to a zero-tail global must be resolved against that
+     * padded length: `ModuleLoader.ae::ml/vitalize` maps the region at
+     * `window base + pulse/off`, so a reference resolved against the unpadded
+     * content end is short by exactly the pad.
+     *
+     * Measured on `Keybd.hda`: the ring page was addressed at file 0x1ABA while
+     * pulse/off was 0x2000, so the runtime ring VA was `0x100201ABA` (`& 7 == 2`)
+     * and `Hdw/PlsB` refused it with `Err/Args r=4`; the keyboard never armed and
+     * Acli.aeb was rejected with `why=0x40`.
+     *
+     * The content end depends on the container, because the pad starts after the
+     * LAST zone its writer emits:
+     *   .aetb/.aeb  header + act/flow + mirror + truth + reloc + symtab + strtab
+     *   .hda/.srv   header + act/flow + mirror + truth          (no tables)
+     *   .aki        the weaver's nexus layout (its own branch below)
+     * Everything else (flat .bin/.let/.rom/...) keeps the historical content-end
+     * base -- those writers append no pad, so there is nothing to align to.
+     *
+     * The function symbols must be counted here, which is why their emission moved
+     * above this block: they are what sizes the symtab and the strtab.
+     * ===================================================================== */
+    for (i = 0; i < (int)mc.func_count; i++) {
+        aetb_gen_add_symbol(aetb,
+                            mc.funcs[i].name,
+                            1,
+                            1,
+                            1,
+                            mc.funcs[i].offset,
+                            mc.funcs[i].size);
+    }
+
+    {
+        int cr2_tf = gen->target_format;
+        int cr2_pads = (cr2_tf == MC_TF_AETB || cr2_tf == MC_TF_AEB ||
+                        cr2_tf == MC_TF_AKI || cr2_tf == MC_TF_SRV ||
+                        cr2_tf == MC_TF_HDA);
+        uint64_t cr2_zone_end = (uint64_t)AETHEL_HEADER_SIZE + (uint64_t)mc.code.size +
+                                (uint64_t)mirror_state_size + (uint64_t)mc.truth.size;
+        if (cr2_tf == MC_TF_AETB || cr2_tf == MC_TF_AEB) {
+            cr2_zone_end += (uint64_t)aetb->reloc_count * 16u +
+                            (uint64_t)aetb->symbol_count * 32u +
+                            (uint64_t)aetb->strtab_size;
+        }
+        cr2_pulse_base_file = cr2_pads
+            ? ((cr2_zone_end + ((uint64_t)AETB_PULSE_ALIGN - 1)) &
+               ~((uint64_t)AETB_PULSE_ALIGN - 1))
+            : cr2_zone_end;
+    }
+
     for (i = 0; i < (int)mc.truth_fixup_count; i++) {
         size_t code_off = mc.truth_fixups[i].code_off;
         size_t truth_off = mc.truth_fixups[i].truth_off;
@@ -11392,8 +12768,15 @@ int codegen_generate(CodeGenerator *gen, ASTNode *ast) {
             if (is_pulse) {
                 uint64_t nexus_offset = (aethela_logic_offset + expanded_constant_size + 15) & ~15ULL;
                 uint64_t nexus_size = 16 + 8 * 72; /* sizeof(AKINexusHeader) + 8 * sizeof(AKINexusEntry) = 592 */
-                uint64_t pulse_memory_offset = (nexus_offset + nexus_size + 15) & ~15ULL;
-                
+                /* CR-2b: the AKI weaver pads the artifact to AETB_PULSE_ALIGN before
+                 * it writes `pulse/off` (0xF0), so the base every zero-tail global is
+                 * addressed against is the PAGE-aligned length, not the 16-aligned
+                 * content end.  Resolving here against the unpadded end left each
+                 * reference `pad` bytes short of the region the header declares. */
+                uint64_t pulse_memory_offset =
+                    (nexus_offset + nexus_size + ((uint64_t)AETB_PULSE_ALIGN - 1)) &
+                    ~((uint64_t)AETB_PULSE_ALIGN - 1);
+
                 target_off = (int64_t)pulse_memory_offset - 256 + (int64_t)truth_off;
             } else {
                 /* 显式利用物理头部偏移计算 target_off，拒绝隐藏逻辑 */
@@ -11410,10 +12793,27 @@ int codegen_generate(CodeGenerator *gen, ASTNode *ast) {
                 target_off = (int64_t)code_aligned + (int64_t)mirror_aligned + (int64_t)truth_off;
             }
         } else {
+            /* The code buffer starts 256 bytes into the file for every format that
+             * reaches this branch (`.aetb`/`.aeb`, `.hda`, `.srv`), so a buffer
+             * offset is a file offset minus AETHEL_HEADER_SIZE. */
+            uint64_t truth_base = (uint64_t)mc.code.size + (uint64_t)mirror_state_size;
             if (is_pulse) {
-                target_off = (int64_t)mc.code.size + (int64_t)mirror_state_size + (int64_t)mc.truth.size + (int64_t)truth_off;
+                /* CR-2b: the zero tail's base is the artifact's FILE LENGTH, and the
+                 * emitter (CR-2) pads the file to AETB_PULSE_ALIGN.  The base a
+                 * zero-tail global is addressed against is therefore the PADDED
+                 * length, not the content end.
+                 *
+                 * Measured before this fix on `Keybd.hda`: the code addressed the
+                 * ring page at file 0x1ABA while `pulse/off` (the declared base, and
+                 * the offset ModuleLoader maps the zero tail at) was 0x2000 -- a
+                 * 0x546-byte stale skew.  Runtime ring VA = 0x1002000000 + 0x1ABA,
+                 * `& 7 == 2`, so `Hdw/PlsB` refused it with `Err/Args r=4`, the
+                 * keyboard never armed and Acli.aeb was rejected with `why=0x40`.
+                 * Every one of these references was short by exactly the pad. */
+                target_off = (int64_t)cr2_pulse_base_file - (int64_t)AETHEL_HEADER_SIZE +
+                             (int64_t)truth_off;
             } else {
-                target_off = (int64_t)mc.code.size + (int64_t)mirror_state_size + (int64_t)truth_off;
+                target_off = (int64_t)truth_base + (int64_t)truth_off;
             }
         }
 
@@ -11444,16 +12844,6 @@ int codegen_generate(CodeGenerator *gen, ASTNode *ast) {
         aetb_gen_emit_constant_truth(aetb, mc.truth.data, (uint32_t)mc.truth.size);
     }
 
-    for (i = 0; i < (int)mc.func_count; i++) {
-        aetb_gen_add_symbol(aetb,
-                            mc.funcs[i].name,
-                            1,
-                            1,
-                            1,
-                            mc.funcs[i].offset,
-                            mc.funcs[i].size);
-    }
-
     if (mc.entry_point == 0 && gen->target_format != FORMAT_EXE) {
         for (i = 0; i < (int)mc.func_count; i++) {
             if (mc.funcs[i].name && strcmp(mc.funcs[i].name, "rom/entry") == 0) {
@@ -11463,9 +12853,67 @@ int codegen_generate(CodeGenerator *gen, ASTNode *ast) {
         }
     }
 
+    /* =====================================================================
+     * CR-12: the `.aki` entry is POSITIONAL -- and only `.aki`'s is.
+     *
+     * `AethelOS/Genernal/src/boot/uefi/Stage1.ae:2071` builds the module table
+     * entry as
+     *     entry = buf + M/Ld64(buf + AKI/OFF/ACT/OFFSET)
+     * i.e. the FIRST BYTE of the ActFlow zone, and jumps there.  The `.aki`
+     * header does carry `genesis/pt@0x30`, but nothing in the boot chain reads it
+     * (the weaver even fills it with the `0x100000` placeholder when the input
+     * genesis is 0), so "the first emitted function IS the entry" is real
+     * semantics, not a convention.
+     *
+     * Measured failure this closes: two helper functions were added before
+     * `@entry kernel/main` in `KernelMain.ae`.  aethelc emits functions in source
+     * order, so ActFlow began with a helper prologue; the machine took
+     * `IY/EXC vec=0x6 #UD` immediately, printed no `Kernel.aki active` line, and
+     * the whole build had rc=0 with no warning.
+     *
+     * The other containers are NOT positional: `ModuleLoader.ae` reads an explicit
+     * field and adds it to the ActFlow zone offset --
+     *     .aeb/.iya  act/flow@0x40 + genesis@0x30
+     *     .srv       act/flow@0x40 + genesis@0x30
+     *     .hda       act/flow@0x60 + contract/pt@0x30   (0 => explicit refusal)
+     * -- and the compiler writes the real `@entry` offset into all of them
+     * (measured: entry in the middle of the file -> field = 0x2C, matching the
+     * AethelBinary symbol table's `cr12/Main addr=0x2c`).  So this check is
+     * deliberately `.aki`-only; for the other four the explicit field is the
+     * contract and `tests/e0_assert.py --only entry-explicit` locks it.
+     * ===================================================================== */
+    if (gen->target_format == MC_TF_AKI && mc.entry_point != 0 &&
+        mc.func_count > 0 && mc.entry_point != (uint64_t)mc.funcs[0].offset) {
+        const char *entry_name = NULL;
+        const char *first_name = mc.funcs[0].name ? mc.funcs[0].name : "<anonymous>";
+        for (i = 0; i < (int)mc.func_count; i++) {
+            if ((uint64_t)mc.funcs[i].offset == mc.entry_point) {
+                entry_name = mc.funcs[i].name;
+                break;
+            }
+        }
+        snprintf(gen->error, sizeof(gen->error),
+                 "the `.aki` entry is the FIRST emitted function (CR-12): the boot loader "
+                 "enters at act/flow@0x40, i.e. offset 0 of the ActFlow zone "
+                 "(Stage1.ae:2071), so '@entry %s' at +0x%llx is unreachable while "
+                 "'%s' is emitted first at +0x0.  Move the `@entry` function to the top of "
+                 "its unit, or move '%s' after it (aethelc emits functions in source order)",
+                 entry_name ? entry_name : "<entry>",
+                 (unsigned long long)mc.entry_point, first_name, first_name);
+        mc_ctx_free(&mc);
+        aetb_gen_destroy(aetb);
+        free(reachable_flags);
+        return 1;
+    }
+
     aetb_gen_set_entry_point(aetb, mc.entry_point);
     /* 新增：将本层编译产生的 PulseMemory 大小写回 CodeGenerator 外部通道 */
     gen->pulse_memory_size = mc.pulse_memory_size;
+    /* D-79：`.aetb`/`.aeb` 也要**声明**零尾段（大小与起点）。此前 AETB 的
+     * mirror/state 恒为 0，无初值全局的地址落在文件末尾之后却没有任何声明，
+     * 装载器只能靠猜（实际用的是 64 KiB 兜底，于是 BSS 带着固件机器码开局）。
+     * 唯一来源就是这里的 pulse_memory_size，与 `.aki`/`.hda` 同源。 */
+    aetb_gen_set_pulse_memory_size(aetb, mc.pulse_memory_size);
     mc_ctx_free(&mc);
     
     if (aetb_gen_finalize(aetb) != 0) {

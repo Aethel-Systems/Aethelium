@@ -1,0 +1,11 @@
+/* SD-8 negative: `break` with no enclosing loop used to be a silent `return 0`. */
+func probe/bad() : UInt64 {
+    break
+    return 1
+}
+
+@entry
+func app/start() {
+    while true {
+    }
+}

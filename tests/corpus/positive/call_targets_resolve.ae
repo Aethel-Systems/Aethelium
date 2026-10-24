@@ -1,0 +1,34 @@
+// R-56 lock (defect-1 disproof), callee-first ordering.
+//
+// A `call rel32` whose displacement is `-(rel_off + 4)` disassembles as
+// `call 0x0` when the code section is disassembled from offset 0. That byte
+// pattern is NOT evidence of a broken relocation: it is the exact encoding of a
+// call to the function that the compiler happened to emit FIRST, i.e. the
+// function whose symbol address is 0. Acli.aeb was reported as having "32 of 88
+// call sites broken" on exactly this reading; all 32 turned out to be genuine
+// calls to `acli/print`, the first emitted function.
+//
+// This fixture pins both halves of the truth:
+//   * `c/a` is declared (and therefore emitted) FIRST, so the calls to it from
+//     `c/start` really do encode `E8 xx xx xx xx` with target 0;
+//   * `c/b` calls `c/c`, which is declared LAST (a forward reference);
+//   * every `call` target must be the address of a section-1 symbol, which
+//     `tests/e0_assert.py --only call-targets` proves against the AETB symbol
+//     table, and the same caller->callee edge set must come out of the
+//     entry-first ordering in `call_targets_order.ae` (declaration order must
+//     never move the rel32 base).
+var g/target/resolve: UInt64 = 0
+
+func c/a() : UInt64 { return 1 }
+
+func c/b() : UInt64 { return c/c() }
+
+@entry
+func c/start() : UInt64 {
+    let x = c/a()
+    let y = c/b()
+    g/target/resolve = x + y
+    return g/target/resolve
+}
+
+func c/c() : UInt64 { return 3 }

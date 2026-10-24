@@ -1,0 +1,19 @@
+// CR-1: trailing junk in an array length is an ERROR, not "parse the prefix and
+// ignore the rest".
+//
+// The old loop `while (next && *next != '\0') { if (*next == '*') ... else break; }`
+// silently stopped at the first character it did not understand, so `[16Q]UInt8`
+// meant 16 bytes and `[16 Q]UInt8` meant 16 as well -- a typo could not be told
+// apart from a valid declaration.  Only `<count>` and `<count>*<count>...` (with
+// optional spaces around the `*`) are accepted now.
+@packed
+struct CR1/Bad/Junk {
+    gap: [16Q]UInt8
+}
+
+var g/cr1/bad/junk: CR1/Bad/Junk
+
+@entry
+func cr1/bad/junk/probe() : UInt64 {
+    return 0
+}

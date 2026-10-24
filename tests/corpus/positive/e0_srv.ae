@@ -1,0 +1,14 @@
+// E-0.4 positive: a `.srv` build with real inputs.  The header must land on the
+// design offsets (docs/design/AethelOS 二进制及目录结构.txt part 4), the CRC at
+// 0xFC must cover 0x00..0xFB, and sphere/id must be derived from --srv-domain /
+// --srv-function rather than from a literal.
+//
+// The @entry function is required: srv/genesis (0x30) is the service life point
+// and is never allowed to be a silent zero.
+@entry
+func idc/broker/entry() : UInt64 {
+    hardware {
+        hardware\isa\hlt()
+    }
+    return 0
+}

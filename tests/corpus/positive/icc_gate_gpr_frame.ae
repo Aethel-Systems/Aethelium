@@ -1,0 +1,32 @@
+// R-54 lock, kernel-entry half: ICC.md §2 freezes "必须被保持: RBX、RBP、R8-R15
+// （入口全程保持，外部核验器会逐位比对）". For an interrupt gate the compiler is
+// the one that establishes and tears down that frame, so the save/restore of the
+// whole elastic group is part of the ABI, not an optimisation.
+//
+// `@gate(type: \interrupt, frame: \gpr)` must therefore bracket the gate body with
+// a 15-GPR push and its exact inverse pop:
+//
+//   push r15,r14,r13,r12,r11,r10,r9,r8,rbp,rdi,rsi,rdx,rcx,rbx,rax
+//   ...body...
+//   pop  rax,rbx,rcx,rdx,rsi,rdi,rbp,r8,r9,r10,r11,r12,r13,r14,r15 ; iretq
+//
+// "exact inverse" is the whole point: the elastic group is restored bit for bit so
+// that the code interrupted mid-ICC (or mid-anything) sees R8-R15 unchanged. A
+// push without the matching pop, or the wrong order, silently corrupts the very
+// registers the ICC contract promises to keep.
+//
+// A gate body must not `return` explicitly (that would suppress the compiler's
+// IRETQ epilogue), so the body is a single `hlt`.
+@gate(type: \interrupt, frame: \gpr)
+hardware func icc/gate/gpr/frame() {
+    hardware {
+        hardware\isa\hlt()
+    }
+}
+
+@entry
+func kernel/entry() {
+    hardware {
+        hardware\isa\hlt()
+    }
+}

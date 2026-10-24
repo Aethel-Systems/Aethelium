@@ -41,6 +41,7 @@ Because `/` is reserved for identifiers, mathematical operators have changed as 
 | :--- | :--- | :--- | :--- |
 | Division | `÷` | `a = 100 ÷ 4` | Must use the UTF-8 character `0xC3 0xB7` |
 | Member Access | `\` | `ctx\rip` | Accessing struct members or object properties |
+| Address-of (prefix) | `&` | `&x`, `&p\field`, `&p\field[0]` | Takes the address of an lvalue; see §3.3 |
 | Enum Reference | `\` | `\Success` | Referencing enum values or states |
 | Path Separator | `/` | `sys/io/port` | **Part of the identifier name itself** |
 
@@ -82,6 +83,21 @@ let acpi/table = raw/ptr as view<ACPI/Header>
 // Read directly without memcpy
 if acpi/table\signature == 0x54445352 { ... }
 ```
+
+#### 3.3.1 Member access on a pointer is an lvalue
+
+`\` is C's `.` **or `->`** (see §2.2).  When the base is a pointer — `ptr<T>`,
+`view<T>`, or any pointer-valued expression such as a cast — `p\field` denotes the
+member itself, i.e. C's `p->field`, which is an **lvalue**.  Therefore:
+
+*   `&p\field` is the **address of that member**, not its value;
+*   `&p\field[i]` is the address of element `i`: `base + offsetof(field) + i * sizeof(element)`;
+*   the base may be an arbitrary pointer-valued expression, so
+    `&(E as ptr<S>)\field[i]` means "cast `E` to `ptr<S>`, then take the address of
+    `field[i]`";
+*   writing `(object as ptr<S>)\field` where `object` is a struct **object** (not an
+    address) is a compile error: the pointer value would be the object's first word.
+    Write `&object` instead.
 
 ### 3.4 Hardware-Bound Types
 *   `reg<"name", T>`: Physical register binding. Maps a variable directly to a CPU register.
@@ -259,7 +275,8 @@ Aethelium currently uses compilation rules for automatic imports.
 | `\` | Member Access | `.` or `->` | Used for struct members and enum values |
 | `as` | Type Casting | `(Type)` | e.g., `val as UInt8` |
 | `^` | Bitwise XOR | `^` | |
-| `&` | Bitwise AND | `&` | |
+| `&` (infix) | Bitwise AND | `&` | |
+| `&` (prefix) | Address-of | `&` | Takes the address of an lvalue: `&x`, `&p\field`, `&p\field[i]`; `p\field` is an lvalue (§3.3.1) |
 | `|` | Bitwise OR | `|` | |
 | `<<` | Left Shift | `<<` | |
 | `>>` | Right Shift | `>>` | |

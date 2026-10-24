@@ -33,6 +33,11 @@
 #include <stdint.h>
 #include <errno.h>
 #include "../include/binary_format.h"
+/* D-73: the AETB header offsets live in exactly one place. */
+#include "aetb_layout.h"
+/* SRV's live header layout (design part four, E-0.4) -- the validator below
+ * must agree with the emitter, not with the stale `srv_header_t`. */
+#include "srv_layout.h"
 
 /* ============================================================================
    CRC32 Implementation - Complete, Not Simplified
@@ -123,34 +128,61 @@ int validate_aki_header(const aki_header_t *header) {
     return 1;
 }
 
-/* Validate SRV header integrity */
+/* Validate SRV header integrity.
+ *
+ * This reads the header through the LIVE design layout
+ * (`core/toolsC/compiler/src/formats/srv_layout.h`, implemented by
+ * `formats/srv/srv_gen.c` and asserted by `tests/e0_assert.py::srv-header`)
+ * rather than through `srv_header_t`.  `srv_header_t` in
+ * `core/toolsC/include/binary_format.h` is the OLD layout -- it puts
+ * schema/nexus at 0x70 (live: 0x60), privilege/lvl at 0xB0 (live: 0x70),
+ * mode/behavior at 0xB4 (live: 0x74) and header/crc at 0xC8 (live: 0xFC) --
+ * so a validator built on it rejected every real `.srv` for two independent
+ * reasons (the magic constant, fixed above, and the CRC offset).
+ *
+ * The pre-existing `srv_header_t` declaration is left in place (it is a
+ * published struct; removing it is the owner's call) and registered as stale in
+ * docs/E0-COMPILER.md §8.7.  This function takes the same pointer type for ABI
+ * compatibility and reads the bytes by offset.
+ */
 int validate_srv_header(const srv_header_t *header) {
     if (!header) {
         fprintf(stderr, "Error: SRV header is NULL\n");
         return 0;
     }
-    
-    if (header->magic != SRV_MAGIC) {
-        fprintf(stderr, "Error: Invalid SRV magic: 0x%08X\n", header->magic);
+
+    const uint8_t *p = (const uint8_t *)header;
+
+    uint32_t magic;
+    uint32_t version;
+    uint32_t stored_crc;
+    memcpy(&magic, p + SRV_OFF_MAGIC, sizeof(magic));
+    memcpy(&version, p + SRV_OFF_VERSION, sizeof(version));
+    memcpy(&stored_crc, p + SRV_OFF_CRC, sizeof(stored_crc));
+
+    if (magic != SRV_MAGIC) {
+        fprintf(stderr, "Error: Invalid SRV magic: 0x%08X\n", magic);
         return 0;
     }
-    
-    if (header->version != FORMAT_VERSION_V1) {
-        fprintf(stderr, "Error: Unsupported SRV version: %u\n", header->version);
+
+    if (version != FORMAT_VERSION_V1) {
+        fprintf(stderr, "Error: Unsupported SRV version: %u\n", version);
         return 0;
     }
-    
-    uint32_t stored_crc = header->header_crc;
-    srv_header_t temp = *header;
-    temp.header_crc = 0;
-    uint32_t calculated_crc = calculate_crc32((uint8_t *)&temp, 
-                                               offsetof(srv_header_t, header_crc));
-    
+
+    /* The CRC covers every byte before the CRC field itself, with the field
+     * zeroed while it is computed -- exactly what `srv_gen.c` writes. */
+    uint8_t copy[SRV_HDR_SIZE];
+    memcpy(copy, p, SRV_HDR_SIZE);
+    memset(copy + SRV_OFF_CRC, 0, sizeof(stored_crc));
+    uint32_t calculated_crc = calculate_crc32(copy, SRV_OFF_CRC);
+
     if (stored_crc != calculated_crc) {
-        fprintf(stderr, "Error: SRV header CRC mismatch\n");
+        fprintf(stderr, "Error: SRV header CRC mismatch: stored 0x%08X, "
+                        "recomputed 0x%08X\n", stored_crc, calculated_crc);
         return 0;
     }
-    
+
     return 1;
 }
 
@@ -205,8 +237,8 @@ int validate_aetb_header(const aetb_header_t *header) {
     uint32_t stored_crc = header->header_crc;
     aetb_header_t temp = *header;
     temp.header_crc = 0;
-    uint32_t calculated_crc = calculate_crc32((uint8_t *)&temp,
-                                               offsetof(aetb_header_t, header_crc));
+    /* D-73: the validator and the emitter must agree on where the CRC lives. */
+    uint32_t calculated_crc = calculate_crc32((uint8_t *)&temp, AETB_CRC_COVERAGE);
     
     if (stored_crc != calculated_crc) {
         fprintf(stderr, "Error: AETB header CRC mismatch\n");

@@ -60,6 +60,12 @@ typedef struct {
     uint8_t *mirror_state;       /* 存放全局可变变量 */
     uint32_t mirror_state_size;
     uint32_t mirror_state_capacity;
+
+    /* D-79: 零尾段（PulseMemory / BSS）的字节数。它**不写入文件**：`finalize`
+     * 把 `pulse_memory_offset` 写成产物文件长度、`pulse_memory_size` 写成这个值，
+     * 装载器据此零写 `[offset, offset+size)`。唯一来源：codegen 的
+     * `pulse_memory_size`（无初值顶层全局的累加大小）。 */
+    uint64_t pulse_memory_size;
     
     uint8_t *constant_truth;     /* 存放字符串、常量 */
     uint32_t constant_truth_size;
@@ -91,6 +97,9 @@ uint32_t aetb_gen_add_symbol(AETBGenerator *gen, const char *name, uint8_t type,
 uint32_t aetb_gen_add_string(AETBGenerator *gen, const char *str);
 void aetb_gen_add_relocation_ex(AETBGenerator *gen, uint64_t offset, uint32_t symbol_idx, uint16_t reloc_type, int16_t addend);
 void aetb_gen_set_entry_point(AETBGenerator *gen, uint64_t entry_point);
+
+/* D-79: declare the zero-tail (PulseMemory) length; see aetb_gen.c::aetb_gen_finalize. */
+void aetb_gen_set_pulse_memory_size(AETBGenerator *gen, uint64_t size);
 int aetb_gen_finalize(AETBGenerator *gen);
 
 #endif /* _AETB_GEN_H_ */

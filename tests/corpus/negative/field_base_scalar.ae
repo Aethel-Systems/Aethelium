@@ -1,0 +1,19 @@
+/* SD-3 negative: `X\field` requires a pointer-to-struct (or a struct value).
+ * An integer/scalar base must be a compile-time ERROR, never a silent
+ * `[rax + 0x0]` read.  This is the minimal case that disabled a whole ICC bus
+ * (the three PulseChoreographer.ae accessors). */
+@packed
+struct S {
+    a: UInt64
+    b: UInt64
+}
+
+func probe/implicit(raw: UInt64) : UInt64 {
+    return raw\b
+}
+
+@entry
+func app/start() {
+    while true {
+    }
+}

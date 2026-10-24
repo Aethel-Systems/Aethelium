@@ -1,0 +1,23 @@
+// CR-10: the exact shape that killed the keyboard chain.
+//
+// `keybd/bind()` wrote `g/keybd/ring/page/upcall\abi = ...` -- a `/` where the
+// member separator had to be `\`.  The base name `g/keybd/ring/page/upcall` is not
+// a declared global, so the address builder failed, the assignment emitter threw
+// the store away and reported SUCCESS: eight ring-header stores vanished, the ring
+// header stayed all-zero, `Hdw/PlsB` refused the binding with `Err/Args r=0x20`.
+//
+// The diagnostic must name the unresolved path AND point at the declared global
+// that the path was meant to reach, i.e. suggest `g/cr10/page\upcall\abi`.
+struct CR10/Upcl { abi: UInt64  mask: UInt64 }
+struct CR10/Page { upcall: CR10/Upcl  other: UInt64 }
+var g/cr10/page: CR10/Page
+
+func cr10/BindBad() {
+    g/cr10/page/upcall\abi = 0x1111
+}
+
+@entry
+func cr10/EntryBad() : UInt64 {
+    cr10/BindBad()
+    return 0
+}

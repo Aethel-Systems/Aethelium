@@ -1,0 +1,12 @@
+/* SD-8 negative: `continue` with no enclosing loop must be a compile error, not
+ * a silent no-op. */
+func probe/bad() : UInt64 {
+    continue
+    return 1
+}
+
+@entry
+func app/start() {
+    while true {
+    }
+}

@@ -1,0 +1,6 @@
+// SD-6 negative: `.hda` contract/pt (design 0x30, the hardware contract
+// negotiation entry) is the real @entry offset.  With no @entry it cannot be
+// determined, so the build must fail instead of writing a zero placeholder.
+func keybd/like/helper() : UInt64 {
+    return 1
+}

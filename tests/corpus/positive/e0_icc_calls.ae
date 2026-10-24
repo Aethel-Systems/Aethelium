@@ -1,0 +1,17 @@
+// E-0.2 positive: named EightCC intent calls.
+//
+// Each of the three calls below must compile to exactly one ICC call:
+//   RAX <- the 8-byte ASCII immediate (little-endian fold)
+//   RDI/RSI/RDX <- arg 1..3 (a missing argument is zeroed)
+//   0F 05 90 90 90 90   (the fixed 6-byte slot, D-32)
+// and nothing else: no `call rel32`, no library stub, no hand-written constant.
+//
+// `tests/e0_assert.py icc-slot` asserts the emitted bytes, and
+// `tests/mutation_check.sh` proves that assertion can fail.
+@entry
+func app/start() : UInt64 {
+    var byte: UInt64 = Hdw/PioB(0x60)
+    var span: UInt64 = Mem/PrjW(0x1000, ICC/Ctrl/Attr/Write, 0)
+    var yielded: UInt64 = Act/YldQ()
+    return byte + span + yielded
+}

@@ -21,6 +21,10 @@
  */
 
 #include "aetb_gen.h"
+/* D-73: the AETB header offsets are frozen in exactly one place.  This
+ * translation unit is the emitter, so it must reference that file rather than
+ * repeat a bare hexadecimal offset. */
+#include "aetb_layout.h"
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
@@ -74,36 +78,72 @@ static uint32_t crc32_calculate(const uint8_t *data, size_t len) {
 }
 
 /* 生成 AethelOS 纪元 AethelID (A1<Timestamp<Entropy...) */
-static void generate_aethel_id(AethelID *id) {
+/*
+ * E-0.5: this used to take its entropy from `rand()` after `srand(time(NULL))`,
+ * i.e. two compiles of the same source in the same second still differed, and
+ * nothing about the id was derived from the artifact at all.  Now the entropy is
+ * a deterministic expansion (splitmix64) of the build clock and the AETB header
+ * fields, so an identical build (same SOURCE_DATE_EPOCH, same inputs) yields an
+ * identical AethelID, and `.aeb` vs `.aetb` are byte-comparable.
+ */
+static uint64_t aetb_splitmix64(uint64_t x) {
+    x += 0x9E3779B97F4A7C15ULL;
+    x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    x = (x ^ (x >> 27)) * 0x94D049BB133111EBULL;
+    return x ^ (x >> 31);
+}
+
+static void generate_aethel_id(AethelID *id, uint64_t build_seconds) {
+    uint64_t current_time = build_seconds * 1000;
+    uint64_t state;
+
     memset(id->bytes, 0, 32);
     /* 0-3 bit: 版本标识 A (1010) */
     id->bytes[0] = 0xA0;
-    
-    /* 时间戳：模拟从 2026-01-06 开始的毫秒数 */
-    uint64_t current_time = (uint64_t)time(NULL) * 1000;
-    id->bytes[1] = (current_time >> 40) & 0xFF;
-    id->bytes[2] = (current_time >> 32) & 0xFF;
-    id->bytes[3] = (current_time >> 24) & 0xFF;
-    id->bytes[4] = (current_time >> 16) & 0xFF;
-    id->bytes[5] = (current_time >> 8) & 0xFF;
-    id->bytes[6] = current_time & 0xFF;
-    
-    /* 填充高熵随机数和占位加密载荷 */
-    for(int i = 7; i < 30; i++) {
-        id->bytes[i] = rand() & 0xFF;
+
+    /* 时间戳：AethelOS 纪元起的毫秒数（高 4 位留在版本号里） */
+    id->bytes[0] |= (current_time >> 44) & 0x0F;
+    id->bytes[1] = (current_time >> 36) & 0xFF;
+    id->bytes[2] = (current_time >> 28) & 0xFF;
+    id->bytes[3] = (current_time >> 20) & 0xFF;
+    id->bytes[4] = (current_time >> 12) & 0xFF;
+    id->bytes[5] = (current_time >> 4) & 0xFF;
+
+    /* 高熵区：由（构建时钟 + 固定域标签）确定性展开，不再用 rand() */
+    state = aetb_splitmix64(0x41455442ULL /* "AETB" */ ^ current_time);
+    for (int i = 6; i < 30; i++) {
+        if ((i - 6) % 8 == 0) state = aetb_splitmix64(state);
+        id->bytes[i] = (uint8_t)((state >> (((i - 6) % 8) * 8)) & 0xFF);
     }
-    
-    /* 最后两字节填入简单的 Checksum */
+
+    /* 最后两字节填入校验 */
     uint32_t cs = crc32_calculate(id->bytes, 30);
     id->bytes[30] = (cs >> 8) & 0xFF;
     id->bytes[31] = cs & 0xFF;
 }
 
-/* 辅助：动态扩容宏 */
+/* 辅助：动态扩容宏（**字节缓冲区**：act_flow / mirror_state / constant_truth / strtab）。
+ * `capacity` 以字节计，`realloc` 的长度就是 `capacity`。 */
 #define ENSURE_CAPACITY(ptr, current_size, add_size, capacity) \
     while ((current_size) + (add_size) > (capacity)) { \
+        if ((capacity) == 0) (capacity) = 8; \
         (capacity) *= 2; \
         (ptr) = realloc((ptr), (capacity)); \
+    }
+
+/* 辅助：**元素数组**动态扩容宏（symbols / relocs）。
+ *
+ * 修复（本轮 E-0.5 取证时由 AddressSanitizer 抓到）：元素数组原来也走
+ * ENSURE_CAPACITY，于是 `realloc(ptr, capacity)` 把数组按**字节**而不是按
+ * `capacity * sizeof(element)` 扩容 —— AETBSymbol 是 32 字节、AETBRelocation
+ * 是 16 字节，一旦条目数达到初始容量（1024）就立刻越界写堆。真实症状是大镜像
+ * 编译到一半 `Abort trap: 6`（malloc 报堆损坏），且**与源码内容无关**，只取决于
+ * 符号数是否跨过 1024。 */
+#define ENSURE_ELEM_CAPACITY(ptr, current_count, add_count, capacity, elem_size) \
+    while ((current_count) + (add_count) > (capacity)) { \
+        if ((capacity) == 0) (capacity) = 8; \
+        (capacity) *= 2; \
+        (ptr) = realloc((ptr), (size_t)(capacity) * (size_t)(elem_size)); \
     }
 
 AETBGenerator* aetb_gen_create(FILE *output, int opt_level, int debug) {
@@ -137,7 +177,7 @@ AETBGenerator* aetb_gen_create(FILE *output, int opt_level, int debug) {
     gen->strtab[0] = '\0';
     gen->strtab_size = 1;
     
-    srand((unsigned int)time(NULL));
+    /* 确定性构建：不再 srand(time(NULL))（见 generate_aethel_id 的说明） */
     return gen;
 }
 
@@ -185,7 +225,7 @@ uint32_t aetb_gen_add_string(AETBGenerator *gen, const char *str) {
 
 uint32_t aetb_gen_add_symbol(AETBGenerator *gen, const char *name, uint8_t type, uint8_t binding, uint16_t section_idx, uint64_t address, uint64_t size) {
     if (!gen) return 0;
-    ENSURE_CAPACITY(gen->symbols, gen->symbol_count, 1, gen->symbol_capacity);
+    ENSURE_ELEM_CAPACITY(gen->symbols, gen->symbol_count, 1, gen->symbol_capacity, sizeof(AETBSymbol));
     uint32_t idx = gen->symbol_count++;
     AETBSymbol *sym = &gen->symbols[idx];
     sym->name_offset = aetb_gen_add_string(gen, name);
@@ -201,7 +241,7 @@ uint32_t aetb_gen_add_symbol(AETBGenerator *gen, const char *name, uint8_t type,
 
 void aetb_gen_add_relocation_ex(AETBGenerator *gen, uint64_t offset, uint32_t symbol_idx, uint16_t reloc_type, int16_t addend) {
     if (!gen) return;
-    ENSURE_CAPACITY(gen->relocs, gen->reloc_count, 1, gen->reloc_capacity);
+    ENSURE_ELEM_CAPACITY(gen->relocs, gen->reloc_count, 1, gen->reloc_capacity, sizeof(AETBRelocation));
     AETBRelocation *reloc = &gen->relocs[gen->reloc_count++];
     reloc->offset = offset;
     reloc->symbol_idx = symbol_idx;
@@ -211,6 +251,11 @@ void aetb_gen_add_relocation_ex(AETBGenerator *gen, uint64_t offset, uint32_t sy
 
 void aetb_gen_set_entry_point(AETBGenerator *gen, uint64_t entry_point) {
     if (gen) gen->entry_point = entry_point;
+}
+
+/* D-79: 零尾段（PulseMemory / BSS）长度。只在内存里，不在镜像字节里。 */
+void aetb_gen_set_pulse_memory_size(AETBGenerator *gen, uint64_t size) {
+    if (gen) gen->pulse_memory_size = size;
 }
 
 /* 核心：严谨计算偏移并序列化 */
@@ -225,7 +270,7 @@ int aetb_gen_finalize(AETBGenerator *gen) {
     hdr.version = 1;
     hdr.app_type = 0;
     hdr.flags = (gen->debug_info ? 0x0010 : 0); // AETB_FLAG_DEBUG
-    generate_aethel_id(&hdr.logic_id);
+    generate_aethel_id(&hdr.logic_id, aethelium_reproducible_seconds());
     
     /* 2. 入口点：物理上通常是0，表示基于 ActFlow 起点的偏移 */
     hdr.genesis_pt = gen->entry_point; 
@@ -261,15 +306,42 @@ int aetb_gen_finalize(AETBGenerator *gen) {
     // String Table (For symbol names)
     hdr.strtab_offset = current_offset;
     hdr.strtab_size = gen->strtab_size;
+    current_offset += hdr.strtab_size;
+
+    /* D-79: 零尾段（PulseMemory / BSS）声明。它紧随最后一个落盘 zone，所以
+     * `pulse_memory_offset` 恰等于本产物的文件长度——这段字节**不在文件里**。
+     * 偏移取自权威常量头（aetb_layout.h），不写裸数字。 */
+    /* =====================================================================
+     * CR-2: the zero tail (PulseMemory / BSS) starts exactly at the artifact's
+     * FILE LENGTH (owner ruling D-79), and the loader maps that region page by
+     * page.  A base that is not page aligned therefore gives every zero-tail
+     * global a page SKEW: D-78 freezes "the character ring sits at +0x800 inside
+     * its ring page", so the ring the kernel maps and the ring the artifact
+     * declares silently differ (nothing on either side reports it).
+     *
+     * The emitted bytes are padded with an EXPLICIT zero run up to
+     * AETB_PULSE_ALIGN (4 KiB) and the padded length is what goes into
+     * pulse/off at 0xF0 -- so `pulse/off == file length` (D-79) still holds and
+     * the pad is declared, not a hole.
+     * ===================================================================== */
+    uint64_t content_end = current_offset;
+    uint64_t padded_end = (content_end + ((uint64_t)AETB_PULSE_ALIGN - 1)) &
+                          ~((uint64_t)AETB_PULSE_ALIGN - 1);
+    hdr.pulse_memory_offset = padded_end;
+    /* size 是 u32：0xFC..0xFF 必须留给 `.hda`/`.srv` 的 header/crc（它们在 0xFC，
+     * 不像 AETB/AKI 在 0xD8）。超过 4 GiB 的零尾不是本工具链的真实形状。 */
+    if (gen->pulse_memory_size > 0xFFFFFFFFull) return -1;
+    hdr.pulse_memory_size = (uint32_t)gen->pulse_memory_size;
     
     /* 4. 时间戳与版本 */
     hdr.mode_restriction = 0; // Sandbox
-    hdr.build_timestamp = (uint64_t)time(NULL);
+    hdr.build_timestamp = aethelium_reproducible_seconds();
     hdr.build_version = 1;
     hdr.compiler_version = 2026;
     
-    /* 5. 校验和计算 (只计算 0x00 到 0xD7 的范围) */
-    hdr.header_crc = crc32_calculate((uint8_t*)&hdr, 0xD8);
+    /* 5. 校验和计算：覆盖 header/crc 之前的全部字节（D-73：crc 固定在 0xD8，
+     *    所以覆盖范围就是 [0x00, 0xD8)）。偏移取自权威常量头，不写裸数字。 */
+    hdr.header_crc = crc32_calculate((uint8_t*)&hdr, AETB_CRC_COVERAGE);
     // total_crc 可选，需要计算全部 payload
     
     /* 6. 顺序写出到文件 (严禁产生空洞) */
@@ -280,6 +352,18 @@ int aetb_gen_finalize(AETBGenerator *gen) {
     if (gen->reloc_count) fwrite(gen->relocs, 1, hdr.reloc_nexus_size, gen->output);
     if (gen->symbol_count) fwrite(gen->symbols, 1, hdr.symtab_size, gen->output);
     if (gen->strtab_size) fwrite(gen->strtab, 1, gen->strtab_size, gen->output);
+
+    /* CR-2: the explicit zero pad that lifts the file length to the page
+     * boundary declared in pulse/off.  Written byte for byte, never a file hole. */
+    if (padded_end > content_end) {
+        static const uint8_t zero_pad[64] = {0};
+        uint64_t left = padded_end - content_end;
+        while (left > 0) {
+            size_t chunk = (left > sizeof(zero_pad)) ? sizeof(zero_pad) : (size_t)left;
+            if (fwrite(zero_pad, 1, chunk, gen->output) != chunk) return -1;
+            left -= chunk;
+        }
+    }
     
     return 0;
 }

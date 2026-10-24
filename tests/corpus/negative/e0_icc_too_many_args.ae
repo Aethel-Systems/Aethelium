@@ -1,0 +1,10 @@
+// E-0.2 negative: the frozen four-register matrix carries exactly three input
+// operands (RDI/RSI/RDX) beyond the intent in RAX. A fourth argument has no
+// defined home, so it is refused rather than invented (see
+// docs/EMIT-PLACEHOLDERS.md "待所有者裁定").
+//
+// Expected diagnostic: at most 3 (RDI, RSI, RDX)
+@entry
+func app/start() : UInt64 {
+    return Hdw/PioB(1, 2, 3, 4)
+}

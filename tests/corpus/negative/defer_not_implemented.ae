@@ -1,0 +1,12 @@
+/* SD-8 negative: `defer` is not emitted; it used to be dropped silently. */
+func probe/bad() : UInt64 {
+    defer {
+    }
+    return 1
+}
+
+@entry
+func app/start() {
+    while true {
+    }
+}

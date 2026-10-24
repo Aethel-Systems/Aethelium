@@ -66,3 +66,5 @@ __pycache__/
 Thumbs.db
 
 Aethelium.md
+# Nested tool build outputs (all levels)
+build/

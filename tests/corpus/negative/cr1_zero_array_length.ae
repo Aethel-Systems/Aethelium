@@ -1,0 +1,19 @@
+// CR-1: a zero array length is an ERROR, never a silent 1.
+//
+// `[0]T` / `[0x0]T` used to parse as count 0 and then be coerced to a one-byte
+// array (`if (count == 0) count = 1;`).  AethelOS declared a hex page size
+// (`[0x3C0]UInt8`) and got exactly that silent collapse, so the layout of the
+// whole `Keybd/Ring/Page` structure was wrong while rc stayed 0.  A length is now
+// required to be a non-zero number; a failed parse and a zero count are no longer
+// the same silent path.
+@packed
+struct CR1/Bad/Zero {
+    gap: [0x0]UInt8
+}
+
+var g/cr1/bad/zero: CR1/Bad/Zero
+
+@entry
+func cr1/bad/zero/probe() : UInt64 {
+    return 0
+}

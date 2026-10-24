@@ -1,0 +1,81 @@
+// R-54 lock: the EightCC elastic extended-register group is a CALL OPERAND CHANNEL.
+//
+// The frozen design (docs/design/AethelOS内核直接调用规范设计-EightCC.md §1.1/§1.2,
+// AethelOS/docs/ICC.md §2) splits the GPR file into
+//
+//   4 core call registers   RAX (EightCC intent / status), RDI (op1),
+//                           RSI (slice control), RDX (op2)
+//   elastic extension group RBX, RBP, R8-R15 -- "由 RAX 中的 EightCC 动态激活";
+//                           while inactive the entry path must not stack, modify
+//                           or even read them, and ICC.md §2 freezes
+//                           "必须被保持: RBX、RBP、R8-R15（入口全程保持）".
+//
+// So the pattern below is a real, documented calling convention, not a trick:
+// the caller loads the elastic group and then issues ONE named EightCC call. The
+// compiler owes the caller two things:
+//
+//   * nothing it generates between the channel load and the ICC slot (0F 05) may
+//     write R8-R15 -- otherwise the operand the author just loaded is gone;
+//   * the code after the call must not use those registers as scratch either, so
+//     the capture below reads back exactly what was loaded.
+//
+// Both were broken before R-54. R-38 had moved the comparison scratch from RCX to
+// R10 (`pop r10; cmp r10,rax`), and R-47 picked the store scratch as {RCX, R10},
+// so as soon as RCX was live-bound the store borrowed R10 too. Measured on the
+// real ICC entry `syscall/entry` (AethelOS Complete/src/DMKkernel/core/PerCpu.ae),
+// whose first statement is `g/cpu/0\syscall/rcx = ret/rip` with `reg<"rcx">` bound:
+// the very first store of the kernel entry replaced the user's R10 with the return
+// RIP. Silent, no diagnostic, and the extended operand never reaches the handler.
+//
+// R-54 removes every extended register from the compiler's scratch set
+// (comparisons borrow nothing: `cmp [rsp],rax`; division borrows nothing:
+// `div qword [rsp]`; the store scratch is RCX only, push/pop protected when bound).
+//
+// The comparison below is part of the lock on purpose: it is the exact construct
+// that used to eat R10, and it sits in the window between the channel load and the
+// ICC slot.
+var g/x: UInt64 = 1
+var g/y: UInt64 = 1
+var g/ext/r8: UInt64 = 0
+var g/ext/r9: UInt64 = 0
+var g/ext/r10: UInt64 = 0
+var g/ext/r11: UInt64 = 0
+
+@entry
+func icc/ext/operand/channel() : UInt64 {
+    // 1. load the elastic extension group with known bits.
+    hardware {
+        reg<"r8">  = 0x1111111111111111
+        reg<"r9">  = 0x2222222222222222
+        reg<"r10"> = 0x3333333333333333
+        reg<"r11"> = 0x4444444444444444
+    }
+
+    // 2. a live use of the accumulator/stack while the channel is up: this is
+    //    where `pop r10` used to replace the channel with an operand.
+    var same: UInt64 = 0
+    if g/x == g/y {
+        same = 1
+    }
+
+    // 3. one named EightCC call -> RAX = "Sys/AudW", RDI/RSI/RDX = args,
+    //    0F 05 90 90 90 90. R8/R9/R10 must still hold the loaded bits here.
+    //    (R11 is written by the SYSCALL hardware itself -- it receives RFLAGS --
+    //    which is exactly why the design forbids RCX/R11 as input operands; the
+    //    compiler must still not be the one that changes it.)
+    var st: UInt64 = Sys/AudW(1, 0, 0)
+
+    // 4. capture: reading a `reg<"X">` is a bare `mov rax, X`, so the four loads
+    //    below are only meaningful if the call path preserved the channel.
+    hardware {
+        var cap/r8:  reg<"r8",  UInt64>
+        var cap/r9:  reg<"r9",  UInt64>
+        var cap/r10: reg<"r10", UInt64>
+        var cap/r11: reg<"r11", UInt64>
+        g/ext/r8  = cap/r8
+        g/ext/r9  = cap/r9
+        g/ext/r10 = cap/r10
+        g/ext/r11 = cap/r11
+    }
+    return st + same
+}

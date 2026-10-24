@@ -1,0 +1,37 @@
+/* SD-10 regression lock: `as` binds tighter than `+ - * / % << >>`.
+ *
+ * Before the fix `&EXPR as T + K` compiled as `(&EXPR as T)` with the `+ K`
+ * tokens abandoned: the statement parser turned them into a *separate* dead
+ * statement emitted after the function's `ret`, so the function returned the
+ * address without the offset -- no diagnostic, no missing bytes to notice.
+ * In AEFS that made every pool/volume/node index and walk depth evaluate to 0
+ * (8 sites), so the whole run-time read chain had never really worked.
+ *
+ * The six writings below are the reporter's comparison table.  Each uses its own
+ * distinctive constant so the assertion can prove the `+ K` runs on the returned
+ * path (same function window as the address computation) rather than after `ret`.
+ */
+var g/ix/nodes: UInt64[4]
+
+func c1() : UInt64 { return &g/ix/nodes[0] as UInt64 + 0x1111 }
+func c2() : UInt64 { return (&g/ix/nodes[0] as UInt64) + 0x2222 }
+func c3() : UInt64 {
+    let b = &g/ix/nodes[0] as UInt64
+    return b + 0x3333
+}
+func c4() : UInt64 { return cast<UInt64>(&g/ix/nodes[0]) + 0x4444 }
+func c5() : UInt64 { return &g/ix/nodes[0] + 0x5555 }
+func c6() : UInt64 { return g/ix/nodes[0] as UInt64 + 0x6666 }
+
+/* the same shape with a computed offset: the multiply must be on the returned path */
+func i1(index: UInt64) : UInt64 { return &g/ix/nodes[0] as UInt64 + index*8 }
+
+/* a cast followed by a *tighter* operator than the old level, and the reverse order */
+func o1(index: UInt64) : UInt64 { return index as UInt64 * 8 + 1 }
+func o2(index: UInt64) : UInt64 { return 1 + index as UInt64 }
+
+@entry
+func app/start() {
+    while true {
+    }
+}

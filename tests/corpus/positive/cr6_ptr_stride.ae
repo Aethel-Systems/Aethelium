@@ -1,0 +1,83 @@
+// CR-6 lock: indexing through a cast pointer steps by sizeof(T), whichever
+// spelling the author used -- and the spellings must compile to the SAME bytes.
+//
+// The three spellings are the same cast:
+//
+//     cast<ptr<UInt16>>(p)[i]     (the cast target is `ptr<UInt16>`)
+//     ptr<UInt16>(p)[i]           (the same cast, call-shaped)
+//     (p as ptr<UInt16>)[i]       (the `as` form)
+//
+// They did not agree.  `mc_access_index_elem_size` took the text between the first
+// `<` and the LAST `>` of the callee name and handed it to the element-size helper:
+//   * `ptr<UInt16>`       -> inner text "UInt16"    -- not a pointer form -> 1
+//   * `cast<ptr<UInt16>>` -> inner text "ptr<UInt16" (the outer `>` is eaten) -> 1
+// so both spellings stepped ONE byte and loaded ONE byte (`movzx eax,byte [rax]`)
+// whatever `T` was.  `ptr<UInt32>(p)[i]` read the low byte of the wrong dword;
+// `ptr<UInt64>(p)[i]` the same.  rc=0, no diagnostic.  Only the `as` form was
+// right, because it carries the complete `ptr<UInt16>` type name.
+//
+// `tests/e0_assert.py --only cr6-ptr-stride` asserts, byte for byte:
+//   * `cr6/rd8/loop` (cast spelling) == `cr6/rd8/loop/as` (`as` spelling), and
+//     `cr6/rd8/cast` == `cr6/rd8/as` -- the per-byte scan of 0..N is identical;
+//   * the (stride, load width) pair of each access is sizeof(T): 1/byte,
+//     2/word, 4/dword, 8/qword -- for BOTH the `ptr<T>(p)` and the
+//     `cast<ptr<T>>(p)` spellings.
+var g/cr6/buf: [64]UInt8
+
+func cr6/rd8/cast(p: UInt64, i: UInt64) : UInt8 {
+    return cast<ptr<UInt8>>(p)[i]
+}
+
+func cr6/rd8/as(p: UInt64, i: UInt64) : UInt8 {
+    return (p as ptr<UInt8>)[i]
+}
+
+func cr6/rd16/ptr(p: UInt64, i: UInt64) : UInt16 {
+    return ptr<UInt16>(p)[i]
+}
+
+func cr6/rd16/cast(p: UInt64, i: UInt64) : UInt16 {
+    return cast<ptr<UInt16>>(p)[i]
+}
+
+func cr6/rd32/ptr(p: UInt64, i: UInt64) : UInt32 {
+    return ptr<UInt32>(p)[i]
+}
+
+func cr6/rd64/ptr(p: UInt64, i: UInt64) : UInt64 {
+    return ptr<UInt64>(p)[i]
+}
+
+// The 0..N byte-scan the product actually needs (NUL search / text mirror).
+func cr6/rd8/loop(p: UInt64, n: UInt64) : UInt64 {
+    var i: UInt64 = 0
+    var acc: UInt64 = 0
+    while i < n {
+        acc = acc + cast<UInt64>(cast<ptr<UInt8>>(p)[i])
+        i = i + 1
+    }
+    return acc
+}
+
+func cr6/rd8/loop/as(p: UInt64, n: UInt64) : UInt64 {
+    var i: UInt64 = 0
+    var acc: UInt64 = 0
+    while i < n {
+        acc = acc + cast<UInt64>((p as ptr<UInt8>)[i])
+        i = i + 1
+    }
+    return acc
+}
+
+@entry
+func cr6/entry() : UInt64 {
+    let p = cast<UInt64>(&g/cr6/buf)
+    return cast<UInt64>(cr6/rd8/cast(p, 3))
+         + cast<UInt64>(cr6/rd8/as(p, 3))
+         + cast<UInt64>(cr6/rd16/ptr(p, 3))
+         + cast<UInt64>(cr6/rd16/cast(p, 3))
+         + cast<UInt64>(cr6/rd32/ptr(p, 3))
+         + cr6/rd64/ptr(p, 3)
+         + cr6/rd8/loop(p, 8)
+         + cr6/rd8/loop/as(p, 8)
+}

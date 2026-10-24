@@ -1,0 +1,28 @@
+/* SD-11 regression lock: `&(E as ptr<S>)\field[...]` must be the field's ADDRESS.
+ *
+ * The indexed form used to fall back to *evaluating* the object, so the function
+ * returned the field's content (or 0) where an address was asked for -- AEFS hit
+ * it as a #GP.  The unindexed form and the bound-local form were always correct;
+ * this fixture pins all of them plus the rvalue read (which must still load).
+ *
+ * Offsets: id@0x00 ([16]UInt8), count@0x10 (UInt64), arr@0x18 ([8]UInt64). */
+struct Probe/Vol {
+    id: [16]UInt8
+    count: UInt64
+    arr: [8]UInt64
+}
+
+func w1(v: UInt64) : UInt64 { return &(v as ptr<Probe/Vol>)\id[0] as UInt64 }
+func w2(v: UInt64, k: UInt64) : UInt64 { return &(v as ptr<Probe/Vol>)\arr[k] as UInt64 }
+func w3(v: UInt64) : UInt64 { return (v as ptr<Probe/Vol>)\count }
+func w4(v: UInt64) : UInt64 { return &(v as ptr<Probe/Vol>)\count as UInt64 }
+func w5(v: UInt64) : UInt64 {
+    let vv = v as ptr<Probe/Vol>
+    return &vv\arr[2] as UInt64
+}
+
+@entry
+func app/start() {
+    while true {
+    }
+}

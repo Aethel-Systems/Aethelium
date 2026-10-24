@@ -106,7 +106,7 @@ void aethel_header_init(AethelBinaryHeader *hdr, uint32_t magic) {
     memset(hdr, 0, sizeof(AethelBinaryHeader));
     hdr->magic = magic;
     hdr->version = FORMAT_VERSION_V1;
-    hdr->build_timestamp = (uint32_t)time(NULL);
+    hdr->build_timestamp = (uint32_t)aethelium_reproducible_seconds();
     hdr->build_version = 1;
     hdr->compiler_version = 2;  /* Pure AE compilation chain */
 }
@@ -300,7 +300,7 @@ AethelID aethel_id_generate(const char *id_type, const uint8_t *encrypted_payloa
     /* 构造AethelID：[版本:4b][时间戳:48b][随机熵:96b][加密负载:96b][校验:12b]
        文档要求版本高 4 位固定为 A(1010)，时间戳为 AethelOS 纪元起的毫秒数。 */
     uint32_t version = 0xA;
-    uint64_t unix_ms = (uint64_t)time(NULL) * 1000;
+    uint64_t unix_ms = aethelium_reproducible_seconds() * 1000;
     uint64_t epoch_ms = (uint64_t)AETHEL_EPOCH_TIMESTAMP * 1000;
     uint64_t timestamp_ms = (unix_ms > epoch_ms) ? (unix_ms - epoch_ms) : 0;
     

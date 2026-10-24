@@ -1,0 +1,18 @@
+// CR-10 (indexed): `g/<path>[i] = v` where nothing declares that name.
+//
+// This used to invent an extern symbol plus a PC32 relocation and compile with
+// rc=0.  Nothing defines that symbol, so the displacement stayed 0: `.hda`/`.srv`
+// have no relocation zone at all, and the store landed on a CODE address while the
+// build reported success.  Found live in the product through this very check:
+// `AethelOS/Complete/src/DMKkernel/reg/RegistryKeys.ae:118` writes a bare
+// `digits[0] = 48` where the declared global is `g/reg/keys/digits` (`digits` is
+// declared nowhere), so the kernel was storing 48 into its own image.
+func cr10/Bind(i: UInt64) {
+    g/cr10/nope[i] = 1
+}
+
+@entry
+func cr10/Entry() : UInt64 {
+    cr10/Bind(3)
+    return 0
+}

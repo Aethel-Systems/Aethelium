@@ -140,6 +140,10 @@ void aecf_config_init(AecfConfig *config) {
         exit(1);
     }
     config->opt_level = -1;
+    /* E-0.4: -1 means "not given by the manifest" for the .srv inputs, so the
+     * command line (or the documented default) can still win. */
+    config->srv_privilege_level = -1;
+    config->srv_mode_behavior = -1;
 }
 
 void aecf_config_destroy(AecfConfig *config) {
@@ -155,6 +159,8 @@ void aecf_config_destroy(AecfConfig *config) {
     free(config->isa);
     free(config->mode);
     free(config->lib_model);
+    free(config->srv_domain);
+    free(config->srv_function);
 }
 
 static void process_key_value(SectionType current_section, const char *k, const char *v, AecfConfig *config, int line) {
@@ -195,6 +201,15 @@ static void process_key_value(SectionType current_section, const char *k, const 
         else if (strcasecmp(k, "bin/flat") == 0 || strcasecmp(k, "bin-flat") == 0) config->bin_flat = (strcasecmp(v, "true") == 0 || strcmp(v, "1") == 0);
         else if (strcasecmp(k, "freestanding") == 0) config->freestanding = (strcasecmp(v, "true") == 0 || strcmp(v, "1") == 0);
         else if (strcasecmp(k, "rom") == 0) config->rom_mode = (strcasecmp(v, "true") == 0 || strcmp(v, "1") == 0);
+        /* E-0.4：.srv 的真实输入（缺任一项 → 生成器显式报错，不写占位） */
+        else if (strcasecmp(k, "srv/domain") == 0) config->srv_domain = strdup(v);
+        else if (strcasecmp(k, "srv/function") == 0) config->srv_function = strdup(v);
+        else if (strcasecmp(k, "srv/sip-policy") == 0) {
+            config->srv_sip_policy = strtoull(v, NULL, 0);
+            config->has_srv_sip_policy = 1;
+        }
+        else if (strcasecmp(k, "srv/privilege") == 0) config->srv_privilege_level = atoi(v);
+        else if (strcasecmp(k, "srv/mode") == 0) config->srv_mode_behavior = atoi(v);
     }
 }
 

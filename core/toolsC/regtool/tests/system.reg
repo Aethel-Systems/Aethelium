@@ -1,0 +1,49 @@
+AethelOS Registry Editor Version 1.00
+
+; system.reg —— 二进制 Hive（>:SYS-CORE-config-system.regf）的文本源
+;   * 与 AEFS-LAYOUT.md §4.2 的 BOOTAE.reg 键集保持一致（D-59 / ESC-X10）
+;   * 类型码覆盖设计 §5.1 的全集（TEXT/INT32/INT64/BYTES/AETHELID/SLICE）
+;   * 本文件是 regtool tests 的夹具；AethelOS 仓内另有一份同内容的
+;     Genernal/src/boot/uefi/config-system.reg 作为运行期注入源。
+
+[AESYS]
+
+[AESYS>Boot]
+"LoaderPath"=">:SYS-CORE-AELoader.efi"
+"EntryPath"=">:SYS-CORE-Entry.aki"
+"KernelPath"=">:SYS-CORE-Kernel.aki"
+"ConfigPath"=">:SYS-CORE-config-system.regf"
+"ModuleCount"=dword:00000002
+"Module0"=">:SYS-CORE-Entry.aki"
+"Module1"=">:SYS-CORE-Kernel.aki"
+"BootStamp"=hex(b):01,00,00,00,00,00,00,00
+"BootFlags"=hex:01,02,03,04
+"BootHiveAethelID"=hex(10):00,00,00,00,11,22,33,44,55,66,77,88,99,AA,BB,CC,DD,EE,FF,00,01,02,03,04,05,06,07,08,09,0A,0B,0C
+"BootSlice"=hex(11):00,10,00,00,00,00,00,05
+
+[AESYS>Security-APC]
+"BehaviorMode"=dword:00000001
+"DimDesktop"=dword:00000001
+
+[AESYS>VMM-SPE]
+"DefaultPageSize"=dword:00001000
+"EnableLazyXSAVE"=dword:00000001
+
+[AESYS>Compositor-GlassEffect]
+"RefractionIndex"=dword:00000091
+"DominantTone"="AquaQuiet"
+"AccentColor"=hex:FF,8F,B9,E8
+
+[AEUSR>Desktop-State]
+"WallpaperPath"=">:SYS-CORE-res-wallpapers-genesis.png"
+"DockAutoHide"=dword:00000000
+"WindowSnapMargin"=dword:00000008
+
+[AEAPP]
+
+[AEHDW]
+
+[AENEX>Associations-Types]
+"iya"="App/Launcher"
+"aki"="Kernel/Loader"
+"ax"="Index/Inspector"

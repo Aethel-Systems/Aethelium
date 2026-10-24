@@ -1,0 +1,18 @@
+// CR-12 positive companion: the SAME "helper before @entry" shape, but for the
+// containers whose entry is an explicit header field (`ModuleLoader.ae`):
+//     .aeb/.iya  act/flow@0x40 + genesis@0x30
+//     .srv       act/flow@0x40 + genesis@0x30
+//     .hda       act/flow@0x60 + contract/pt@0x30   (0 => explicit refusal)
+// The compiler writes the real `@entry` offset there, so declaring helpers first is
+// legal and the entry still lands on `cr12/Main` -- `tests/e0_assert.py --only
+// entry-explicit` checks the field value and the bytes it resolves to, and
+// `--only cr12-aki-entry` checks the `.aki` refusal above.
+var g/cr12/flag: UInt64 = 0
+
+func cr12/Helper() : UInt64 { return 0x1111 }
+
+@entry
+func cr12/Main() : UInt64 {
+    g/cr12/flag = 0xABCD
+    return 0
+}

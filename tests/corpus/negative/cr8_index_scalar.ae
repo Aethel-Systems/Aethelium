@@ -1,0 +1,26 @@
+// CR-8: indexing a *scalar* is a compile error, not a byte-array read.
+//
+// `g/cr8/ctx/va` is a 64-bit scalar, but `g/cr8/ctx/va[i]` used to compile into
+//
+//     lea rax,[&g/cr8/ctx/va] ; add rax,index ; movzx eax,byte [rax]
+//
+// i.e. a one-byte read at `&scalar + index`.  In the product the correct Context
+// virtual address `0x1005204000` came back as `byte[5] == 0`, so a Ring-3 service
+// received a Context pointer of 0 and never attached.  Both directions (load and
+// store) must be rejected, with the object name and its type in the message.
+var g/cr8/ctx/va: UInt64 = 0
+var g/cr8/out: UInt8 = 0
+
+func cr8/load(i: UInt64) : UInt8 {
+    return g/cr8/ctx/va[i]
+}
+
+func cr8/store(i: UInt64, v: UInt8) {
+    g/cr8/ctx/va[i] = v
+}
+
+@entry
+func cr8/entry() : UInt64 {
+    cr8/store(5, 1)
+    return cast<UInt64>(cr8/load(5))
+}

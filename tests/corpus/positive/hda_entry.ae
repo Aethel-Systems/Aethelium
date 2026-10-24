@@ -1,0 +1,21 @@
+/* SD-6 (hda contract/pt): a `.hda` must publish its real `@entry` offset at the
+ * design offset 0x30.  The helper below is emitted BEFORE the entry, so the
+ * entry offset is NOT 0 and a zero placeholder cannot pass the assertion. */
+func helper/before/entry() : UInt64 {
+    return 0x1234
+}
+
+func helper/also/before() : UInt64 {
+    return helper/before/entry()
+}
+
+@entry
+func hda/entry(ctx: Context) {
+    let probe: UInt64 = helper/also/before()
+    if probe == 0x1234 {
+        while true {
+        }
+    }
+    while true {
+    }
+}

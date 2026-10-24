@@ -19,6 +19,7 @@
 
 #include "parser/aec_parser.h"
 #include "lexer/unix_strike.h"
+#include "abi_table.h"
 
 #include <ctype.h>
 #include <stdarg.h>
@@ -32,6 +33,19 @@ typedef struct {
     char *error_buf;
     size_t error_buf_size;
 } SemanticContext;
+
+/* E-0.3: the generated ABI prelude is the one legal definition point of the ABI
+ * constants.  It is recognised either by its synthetic compilation name (the
+ * embedded copy) or by its on-disk name (an explicit import of
+ * `core/abi/AethelABI.ae`).  Nothing else may declare an ABI name. */
+static int abi_source_is_the_prelude(const char *source_file) {
+    const char *base;
+    if (!source_file) return 0;
+    if (strcmp(source_file, ABI_PRELUDE_SOURCE_NAME) == 0) return 1;
+    base = strrchr(source_file, '/');
+    base = base ? base + 1 : source_file;
+    return strcmp(base, "AethelABI.ae") == 0;
+}
 
 static void set_error(SemanticContext *ctx, const char *fmt, ...) {
     va_list args;
@@ -328,6 +342,21 @@ static void analyze_node(const ASTNode *node, SemanticContext *ctx) {
             if (!validate_identifier(node->data.var_decl.name)) {
                 set_error(ctx,
                           "Invalid identifier '%s' at line %d: '_' is forbidden",
+                          node->data.var_decl.name,
+                          node->line);
+            }
+            /* E-0.3: the ABI constants live at exactly one definition point (the
+             * generated prelude).  A hand-copied constant under an ABI name is the
+             * drift this rule exists to kill, so it is a hard error -- and it is a
+             * *compile-time* error whether or not the copied value happens to agree,
+             * because "agrees today" is exactly what stops being true tomorrow. */
+            if (node->data.var_decl.name && node->data.var_decl.is_const &&
+                abi_name_is_reserved(node->data.var_decl.name) &&
+                !abi_source_is_the_prelude(ctx->source_file)) {
+                set_error(ctx,
+                          "ABI constant '%s' is defined by the compiler's ABI table "
+                          "(eightcc/eightcc.tsv + eightcc/icc_status.tsv) at line %d: do not "
+                          "redeclare or hand-copy it; use the ABI name directly",
                           node->data.var_decl.name,
                           node->line);
             }

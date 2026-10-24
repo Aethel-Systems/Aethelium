@@ -1,0 +1,31 @@
+// CR-2b lock: the code must address the zero tail AT the declared base.
+//
+// `pulse/memory offset` (0xF0) is the file length AND the base every zero-tail
+// (PulseMemory/BSS) global is addressed against: the loader maps the region at
+// `window base + pulse/off` (ModuleLoader.ae::ml/vitalize).  CR-2 pads the file to
+// AETB_PULSE_ALIGN (4096) before that offset is written, so the *code* must resolve
+// its zero-tail references against the PADDED length, not the unpadded content end.
+//
+// Measured before the fix on the real `Keybd.hda`: the code addressed the ring page
+// (the first zero-tail global) at file 0x1ABA while `pulse/off` was 0x2000 -- short
+// by exactly the 0x546-byte pad.  Runtime ring VA `0x100201ABA` has `& 7 == 2`, so
+// `Hdw/PlsB` refused it (`Err/Args r=4`), the keyboard never armed, and `Acli.aeb`
+// was rejected with `why=0x40` (no Ring 3).
+//
+// `tests/e0_assert.py --only pulse-refs-base` asserts, for every container:
+//   * `pulse/off % 0x1000 == 0` and `pulse/off == file length` (CR-2);
+//   * the minimum RIP-relative reference at/after the zero tail resolves to EXACTLY
+//     `pulse/off` -- i.e. the first zero-tail global is addressed at the declared
+//     base, not at some stale pre-pad offset;
+//   * no reference runs past `pulse/off + pulse/size`;
+//   * in `.aeb`/`.aetb`, where the symbol table names the zero-tail offsets, every
+//     section-4 symbol offset k is referenced at `pulse/off + k`.
+var g/prb/first: UInt64
+var g/prb/second: UInt64
+
+@entry
+func prb/entry() : UInt64 {
+    g/prb/first = 1
+    g/prb/second = 2
+    return g/prb/first + g/prb/second
+}

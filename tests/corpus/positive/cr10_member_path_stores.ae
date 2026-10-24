@@ -1,0 +1,18 @@
+// CR-10 positive: the CORRECT spelling must still compile AND must actually emit
+// both stores (`registry\upcall\abi` at +0x0, `...\\mask` at +0x8).  rc=0 alone
+// proved nothing before -- the defect shipped rc=0 with no store at all, so the
+// assertion behind this fixture disassembles the ActFlow and looks for the writes.
+struct CR10/Upcl { abi: UInt64  mask: UInt64 }
+struct CR10/Page { upcall: CR10/Upcl  other: UInt64 }
+var g/cr10/page: CR10/Page
+
+func cr10/BindOk() {
+    g/cr10/page\upcall\abi = 0x1111
+    g/cr10/page\upcall\mask = 0x2222
+}
+
+@entry
+func cr10/EntryOk() : UInt64 {
+    cr10/BindOk()
+    return 0
+}

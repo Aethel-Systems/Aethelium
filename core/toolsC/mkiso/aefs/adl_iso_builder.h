@@ -413,7 +413,7 @@ typedef struct {
  */
 typedef struct {
     uint8_t type;                               /* 0x00 = 启动记录 */
-    uint8_t identifier[5];                      /* "EL TORITO SPECIFICATION" 的开始 */
+    uint8_t identifier[5];                      /* "EL TO"（"EL TORITO SPECIFICATION" 的开头 5 字节） */
     uint8_t version;                            /* 0x01 */
     uint32_t boot_catalog_lba;                  /* 启动目录对应的LBA */
     uint8_t unused[32 - 13];                    /* 填充至32字节 */

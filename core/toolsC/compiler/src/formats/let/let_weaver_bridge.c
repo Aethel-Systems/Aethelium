@@ -423,19 +423,49 @@ int let_weave_to_target(const char *let_file,
                 "[LET-WEAVER] Warning: LET ActFlow is placeholder machine code (55 48 89 E5 90 5D C3)\n");
     }
 
+    /* ------------------------------------------------------------------
+     * `.let` -> executable container is a RETIRED route.
+     *
+     * Aethelium is linker-less: the authoritative emission path for every
+     * container is the direct one, `.ae -> <format>`, with no intermediate
+     * weaving step.  This bridge used to assemble AKI/SRV/HDA/AETB headers in
+     * assembly from a `.let` stream, and those headers did not follow the
+     * frozen contracts (`formats/{aetb,aki,hda,srv}_layout.h`): the AETB one
+     * declared relocation and import tables it never wrote and put
+     * `app_priority` on top of `iya/link/id`, the AKI one published a file
+     * offset as the SIP vector and put the header CRC at 0xFC, and the SRV one
+     * wrote the magic `SVR!`.
+     *
+     * A route that silently produces a wrong-layout artifact is worse than no
+     * route, so these four targets now REFUSE instead of emitting.  The
+     * assembly weavers are still present (they are the evidence for the
+     * retirement, and `_weave_aki_structure` is additionally reachable from the
+     * DIRECT `.ae -> .aki` path via `aki_generate_image()`); what is gone is the
+     * ability to reach the retired ones from a `.let` input.
+     *
+     * `BIN` and `ROM` are deliberately NOT refused: neither carries one of the
+     * frozen 256-byte headers (a flat code image has no header at all), and the
+     * ROM target calls the same C generator the direct `.ae -> .rom` path uses.
+     * ------------------------------------------------------------------ */
     switch (target_format) {
         case LET_WEAVE_TARGET_AKI:
-            ret = weave_aki_structure(&input);
-            break;
         case LET_WEAVE_TARGET_SRV:
-            ret = weave_srv_structure(&input);
-            break;
         case LET_WEAVE_TARGET_HDA:
-            ret = weave_hda_structure(&input);
-            break;
         case LET_WEAVE_TARGET_AETB:
-            ret = weave_aetb_structure(&input);
-            break;
+            fprintf(stderr,
+                    "[LET-WEAVER] REFUSED: `.let` -> %s is a retired route.\n"
+                    "             Aethelium is linker-less: emit the container directly from\n"
+                    "             source (`.ae -> %s`).  The `.let` weaving layout does not\n"
+                    "             follow the frozen header contract, and a wrong-layout\n"
+                    "             artifact must not be produced silently.\n",
+                    target_format == LET_WEAVE_TARGET_AKI ? "AKI" :
+                    target_format == LET_WEAVE_TARGET_SRV ? "SRV" :
+                    target_format == LET_WEAVE_TARGET_HDA ? "HDA" : "AETB",
+                    target_format == LET_WEAVE_TARGET_AKI ? "aki" :
+                    target_format == LET_WEAVE_TARGET_SRV ? "srv" :
+                    target_format == LET_WEAVE_TARGET_HDA ? "hda" : "aetb");
+            goto cleanup;
+
         case LET_WEAVE_TARGET_BIN:
             ret = weave_bin_structure(&input);
             if (ret == 0) {

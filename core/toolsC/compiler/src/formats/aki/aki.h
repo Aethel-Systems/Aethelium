@@ -43,9 +43,14 @@
 
 /**
  * AKI特定的头部扩展字段
- * 
+ *
  * 在AethelBinaryHeader的format_specific区域（0x70-0x7F）和
- * extended_metadata区域（0x80-0xD7）中的布局：
+ * extended_metadata区域（0x80-0xD7）中的布局。
+ *
+ * 每个成员的绝对偏移由 `formats/aki_layout.h`（AKI_OFF_*）冻结，并由该文件的
+ * `_Static_assert` 逐条绑定到本结构体上 —— 这里曾经写成 mode@0x80、
+ * aethela_flags@0x88、reserved_0@0x90，但结构体的自然对齐根本给不出这些位置，
+ * 于是"注释里的布局"和"编译器看到的布局"是两张皮。现在只有一张。
  */
 typedef struct {
     /* 0x70-0x77: SIP核心权限向量 */
@@ -54,14 +59,23 @@ typedef struct {
     /* 0x78-0x7F: 物理加载原点 (通常0x100000) */
     uint64_t genesis_point;
     
-    /* 0x80-0x87: 模式亲和度 (0=强制沙盒, 1=架构师优先) */
+    /* 0x80: 模式亲和度 (0=强制沙盒, 1=架构师优先) */
     uint8_t mode_affinity;
     
-    /* 0x88-0x8F: AethelA编译器标记 */
+    /* 0x81: AethelA编译器标记 */
     uint8_t aethela_flags;
     
-    /* 0x90-0x9F: 预留 */
-    uint8_t reserved_0[16];
+    /* 0x82-0x8F: 保留 (14 字节，补齐到 0x90) */
+    uint8_t reserved_0[14];
+    
+    /* 0x90-0x97: IdentityNexus blob 在文件中的偏移（0 = 无）
+     * 这是 AKI 扩展字段：`.let -> .aki` 织造路径真的会写出这块 Nexus，
+     * 因此必须有一个可读的落点。共享头视图把 0x90 起记为"预留"，
+     * 该预留段的第一条 8 字节即此字段。 */
+    uint64_t nexus_offset;
+    
+    /* 0x98-0x9F: 保留 */
+    uint8_t reserved_1[8];
     
     /* 0xA0-0xA7: vCore调度器偏移 */
     uint64_t vcore_scheduler_offset;

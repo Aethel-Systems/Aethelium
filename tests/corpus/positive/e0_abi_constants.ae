@@ -1,0 +1,17 @@
+// E-0.3 positive: the ABI constants (status words, EightCC immediates, slice
+// control word bits, ICC slot shape, Sys/Info + Sys/MemT layouts) are
+// automatically visible -- no import, no hand-copied constants.
+//
+// `tests/e0_assert.py abi-constants` reads the expected immediates out of
+// `eightcc/eightcc.tsv` and `eightcc/icc_status.tsv` (never out of this file) and
+// asserts the compiled bytes carry exactly those values.
+@entry
+func app/start() : UInt64 {
+    var finished: UInt64 = Res/Done
+    var refused: UInt64 = Err/Args
+    var intent: UInt64 = Mem/PrjW
+    var slot: UInt64 = ICC/Slot/Size
+    var attr: UInt64 = ICC/Ctrl/Attr/Write
+    var infomin: UInt64 = Sys/Info/Span/Min
+    return finished + refused + intent + slot + attr + infomin
+}

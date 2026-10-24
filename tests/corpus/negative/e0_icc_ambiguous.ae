@@ -1,0 +1,13 @@
+// E-0.2 negative: a name that is BOTH a user-defined function and an ICC intent
+// is ambiguous. Conflict resolution is documented (user definition wins only when
+// no intent shares the name); when both exist the compiler refuses to guess.
+//
+// Expected diagnostic: Ambiguous call to 'Mem/PrjW'
+func Mem/PrjW(a: UInt64) : UInt64 {
+    return a
+}
+
+@entry
+func app/start() : UInt64 {
+    return Mem/PrjW(1)
+}

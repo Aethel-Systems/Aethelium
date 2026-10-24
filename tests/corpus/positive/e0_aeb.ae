@@ -1,0 +1,16 @@
+// E-0.5 positive: `.aeb` is an independently loadable AETB core (D-45).  The
+// payload must be byte-for-byte a `.aetb`; only the container extension differs.
+//
+// `app/helper` is declared FIRST on purpose: the entry function then lands at a
+// non-zero ActFlow offset, so `genesis/pt` cannot be satisfied by a zero
+// placeholder -- `tests/e0_assert.py aeb` asserts the offset really points at the
+// entry function's prologue.
+func app/helper() : UInt64 {
+    return 7
+}
+
+@entry
+func app/start() : UInt64 {
+    var st: UInt64 = Sys/Info(0, 32, 0x2000)
+    return st + app/helper()
+}

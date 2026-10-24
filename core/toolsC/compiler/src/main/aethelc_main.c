@@ -48,6 +48,7 @@
 #include "semantic_checker.h"
 #include "../frontend/import_resolver.h"
 #include "../frontend/aecf_parser.h"
+#include "../frontend/abi_table.h"
 #include <libgen.h>
 #include "aec_codegen.h"
 #include "let_gen.h"
@@ -57,6 +58,9 @@
 #include "../frontend/preprocessor.h"
 #include "../frontend/lexer/unix_strike.h"
 #include "../formats.h"
+/* D-73: the AETB offsets the consumer below walks are frozen in exactly one
+ * place -- `formats/aetb_layout.h`.  Never spell one out here. */
+#include "aetb_layout.h"
 #include "../formats/common/format_common.h"
 #include "../formats/efi/pe.h"
 #include "../formats/macho/macho_weaver.h"
@@ -96,6 +100,12 @@
 #define FORMAT_IM4P 10       /* Image4 Payload 容器 (iBoot + Apple Silicon) */
 #define FORMAT_EXE  11       /* Windows PE32+ Console Executable (独立完整实现) */
 #define FORMAT_WSYS 12       /* Windows Kernel Driver (.sys) 格式 */
+/* E-0.5 / D-45: `.aeb` is a standalone loadable AETB core.  The core format is
+ * byte-for-byte the same as `.aetb`; only the container extension differs (the
+ * design document keeps `.aetb` = "always inside a .iya", so it is not changed).
+ * It is a distinct compiler target only so that the extension can be sniffed,
+ * reported, and asserted. */
+#define FORMAT_AEB  13
 
 #define EXE_PORTAL_IAT_MARK_NTWRITEFILE               0x11F1E1A1U
 #define EXE_PORTAL_IAT_MARK_NTTERMINATEPROCESS        0x22F2E2A2U
@@ -404,8 +414,47 @@ static int extract_zones_from_binary(const uint8_t *binary_data, size_t binary_s
 
 
 
-/* 直接从缓冲区生成AKI格式 - 纯AE编译链（零C代码） */
-static int generate_aki_image_from_buffer(const char *output_file, const uint8_t *code, size_t code_size) {
+/* ============================================================================
+ * RETIRED / DO-NOT-WIRE.
+ *
+ * `.ae -> .aki` is `aki_generate_image()` (`formats/aki/aki_gen.c`, which builds
+ * the buffers in C) followed by `weave_aki_structure()`
+ * (`core/toolsASM/src/core/binary_weaver.asm`, which writes the header, the zone
+ * layout and the file).  That pair is the authoritative direct path and it is
+ * boot-verified: AethelOS loads `.aki` images produced by it (owner acceptance:
+ * "Kernel ready.").
+ *
+ * This function is a leftover from before that pair existed.  It has ZERO
+ * callers, and if anyone wires it up it produces an AKI whose header does not
+ * follow `aki_header_t`:
+ *   - the zone table is right (act/flow 0x40/0x48, mirror/state 0x50/0x58,
+ *     constant/truth 0x60/0x68), but
+ *   - build/timestamp, build/version and compiler/version are written at
+ *     0xE0/0xE8/0xEC, which are the AETB positions, while `aki_header_t`
+ *     declares them at 0xC8/0xD0/0xD4, and
+ *   - the "checksum" at 0xD8 is an XOR of the header bytes, not CRC32.
+ *
+ * The owner's standing rule is that a source file is deleted only when it is
+ * useless; a retired path is therefore kept and made to FAIL LOUDLY instead of
+ * being removed here.  Deletion is the owner's call.
+ * ========================================================================== */
+static int __attribute__((unused)) generate_aki_image_from_buffer(const char *output_file, const uint8_t *code, size_t code_size) {
+    fprintf(stderr,
+            "[AKI] REFUSED: this is the retired hard-coded AKI header writer.\n"
+            "      `.ae -> .aki` is served by `aki_generate_image()` +\n"
+            "      `weave_aki_structure()`, which is the boot-verified path.\n"
+            "      This function writes build/version at the AETB offsets\n"
+            "      (0xE0/0xE8/0xEC, aki_header_t says 0xC8/0xD0/0xD4) and an XOR\n"
+            "      instead of CRC32, so it must never produce an artifact.\n"
+            "      See docs/E0-COMPILER.md §8.6.\n");
+    (void)output_file;
+    (void)code;
+    (void)code_size;
+    return -1;
+}
+
+static int __attribute__((unused))
+generate_aki_image_from_buffer_unused_body(const char *output_file, const uint8_t *code, size_t code_size) {
     FILE *out = fopen(output_file, "wb");
     if (!out) {
         fprintf(stderr, "Error: Cannot create output file '%s'\n", output_file);
@@ -524,8 +573,19 @@ static int generate_aki_image_from_buffer(const char *output_file, const uint8_t
 }
 
 
-/* 生成 AKI 格式镜像 - 纯AE编译链 */
-static int generate_aki_image(const char *input_file, const char *output_file) {
+/* RETIRED / DO-NOT-WIRE -- see the banner on `generate_aki_image_from_buffer`.
+ * Zero callers; refuses instead of emitting (docs/E0-COMPILER.md §8.6). */
+static int __attribute__((unused)) generate_aki_image(const char *input_file, const char *output_file) {
+    fprintf(stderr,
+            "[AKI] REFUSED: retired AKI writer (zero callers).  `.ae -> .aki` goes\n"
+            "      through `aki_generate_image()` + `weave_aki_structure()`.\n");
+    (void)input_file;
+    (void)output_file;
+    return -1;
+}
+
+static int __attribute__((unused))
+generate_aki_image_unused_body(const char *input_file, const char *output_file) {
     // 读取编译产生的二进制
     FILE *in = fopen(input_file, "rb");
     if (!in) {
@@ -726,6 +786,16 @@ typedef struct {
     uint64_t macho_phys_base;   /* --base <addr>: Mach-O 物理基址 (default: 0x800000000) */
     const char *im4p_identifier; /* --is im4p <name>: IM4P 标识符名称 (default: "krnl") */
     const char *config_file;     /* --config 或 /config */
+    /* E-0.3 ABI 前置模块（ICC/EightCC + ABI 常量唯一来源） */
+    int no_abi_prelude;          /* --no-abi-prelude: 不隐式编译 ABI 前置模块 */
+    const char *dump_abi_prelude; /* --dump-abi-prelude <path|->: 导出内嵌前置模块文本 */
+    /* E-0.4 .srv 真实输入（消灭恒 0 占位；缺必填项即报错） */
+    const char *srv_domain;      /* --srv-domain <D>     -> sphere/id 派生 */
+    const char *srv_function;    /* --srv-function <F>   -> sphere/id 派生 */
+    int srv_has_sip_policy;      /* --srv-sip-policy 是否给出 */
+    uint64_t srv_sip_policy;     /* --srv-sip-policy <hex> -> design 0x38 */
+    int srv_privilege_level;     /* --srv-privilege <n>  -> design 0x70（-1 = 未给出） */
+    int srv_mode_behavior;       /* --srv-mode <0|1|2>   -> design 0x74（-1 = 未给出） */
 } CompilerOptions;
 
 static int compiler_append_input_file(CompilerOptions *opts, char *path) {
@@ -1003,7 +1073,17 @@ static void print_usage(const char *prog) {
     fprintf(stderr, "  Dump:    %s --dump-reloc-dna <input.let> [-o <output.txt>]\n", prog);
     fprintf(stderr, "  ISO:     %s --iso -o <output.iso> --kernel <kernel> --efi <boot.efi> [--size <MB>]\n", prog);
     fprintf(stderr, "\nOutput Formats:\n");
-    fprintf(stderr, "  --emit aetb|let|aki|srv|hda|efi|pe|exe|bin|rom|macho|im4p|wsys\n");
+    fprintf(stderr, "  --emit aetb|aeb|let|aki|srv|hda|efi|pe|exe|bin|rom|macho|im4p|wsys\n");
+    fprintf(stderr, "                       aeb = standalone loadable AETB core (D-45; byte-identical to aetb)\n");
+    fprintf(stderr, "\nICC / ABI Options:\n");
+    fprintf(stderr, "  --dump-abi-prelude <path|->  Write the embedded ABI prelude (single ABI source) and exit\n");
+    fprintf(stderr, "  --no-abi-prelude             Do not implicitly compile the ABI prelude\n");
+    fprintf(stderr, "\nSRV Options (E-0.4; identity and life point are required, never placeholders):\n");
+    fprintf(stderr, "  --srv-domain <D>      sphere/id domain  (id decrypts to Aethel/Srv/Domain/Function)\n");
+    fprintf(stderr, "  --srv-function <F>    sphere/id function\n");
+    fprintf(stderr, "  --srv-sip-policy <n>  sip/policy bitmap (design 0x38; default 0 = deny-by-default)\n");
+    fprintf(stderr, "  --srv-privilege <n>   privilege/lvl (design 0x70; default 0)\n");
+    fprintf(stderr, "  --srv-mode <0|1|2>    mode/behavior (design 0x74; 0 sandbox / 1 architect / 2 shared; default 2)\n");
     fprintf(stderr, "\nBare-metal Mach-O (Apple Silicon) Options:\n");
     fprintf(stderr, "  --emit macho         Generate bare-metal Mach-O firmware image\n");
     fprintf(stderr, "  --base <address>     Physical load address (default: 0x800000000)\n");
@@ -1096,6 +1176,15 @@ static int parse_args(int argc, char **argv, CompilerOptions *opts) {
     opts->macho_phys_base = 0x800000000ULL;
     opts->im4p_identifier = "krnl";
     opts->config_file = NULL; // [新增此行] 显式初始化为 NULL
+    /* E-0.4 .srv 真实输入缺省：身份必填（NULL → 报错），其余给出显式且保守的缺省 */
+    opts->no_abi_prelude = 0;
+    opts->dump_abi_prelude = NULL;
+    opts->srv_domain = NULL;
+    opts->srv_function = NULL;
+    opts->srv_has_sip_policy = 0;
+    opts->srv_sip_policy = 0;          /* 缺省 = 默认拒绝（fail-closed），可显式给出 */
+    opts->srv_privilege_level = 0;     /* 缺省 = 最低权限等级 */
+    opts->srv_mode_behavior = 2;       /* 缺省 = 共有（与既有 .srv 行为一致） */
     
     for (int i = 1; i < argc; i++) {
 #ifdef _WIN32
@@ -1302,7 +1391,8 @@ static int parse_args(int argc, char **argv, CompilerOptions *opts) {
                 if (strcmp(fmt, "aetb") == 0 || strcmp(fmt, "let") == 0 || strcmp(fmt, "aki") == 0 ||
                     strcmp(fmt, "efi") == 0 || strcmp(fmt, "uefi_app") == 0 || strcmp(fmt, "pe") == 0 ||
                     strcmp(fmt, "hda") == 0 || strcmp(fmt, "srv") == 0 || strcmp(fmt, "bin") == 0 ||
-                    strcmp(fmt, "rom") == 0 || strcmp(fmt, "macho") == 0 || strcmp(fmt, "im4p") == 0 || strcmp(fmt, "exe") == 0 || strcmp(fmt, "wsys") == 0) {
+                    strcmp(fmt, "rom") == 0 || strcmp(fmt, "macho") == 0 || strcmp(fmt, "im4p") == 0 || strcmp(fmt, "exe") == 0 || strcmp(fmt, "wsys") == 0 ||
+                    strcmp(fmt, "aeb") == 0) {
                     opts->output_format = fmt;
                     opts->emit_format = fmt;
                 } else {
@@ -1361,6 +1451,27 @@ static int parse_args(int argc, char **argv, CompilerOptions *opts) {
             opts->freestanding = 1;
         } else if (strcmp(argv[i], "--no-stack-check") == 0) {
             opts->no_stack_check = 1;
+        } else if (strcmp(argv[i], "--no-abi-prelude") == 0) {
+            /* E-0.3 escape hatch: suppress the implicit ABI prelude.  Used by the
+             * compiler's own tests to prove that the built-in ABI table alone
+             * resolves the same names, and by anyone who wants a prelude-free
+             * compilation. */
+            opts->no_abi_prelude = 1;
+        } else if (strcmp(argv[i], "--dump-abi-prelude") == 0) {
+            if (i + 1 < argc) opts->dump_abi_prelude = argv[++i];
+        } else if (strcmp(argv[i], "--srv-domain") == 0) {
+            if (i + 1 < argc) opts->srv_domain = argv[++i];
+        } else if (strcmp(argv[i], "--srv-function") == 0) {
+            if (i + 1 < argc) opts->srv_function = argv[++i];
+        } else if (strcmp(argv[i], "--srv-sip-policy") == 0) {
+            if (i + 1 < argc) {
+                opts->srv_sip_policy = strtoull(argv[++i], NULL, 0);
+                opts->srv_has_sip_policy = 1;
+            }
+        } else if (strcmp(argv[i], "--srv-privilege") == 0) {
+            if (i + 1 < argc) opts->srv_privilege_level = atoi(argv[++i]);
+        } else if (strcmp(argv[i], "--srv-mode") == 0) {
+            if (i + 1 < argc) opts->srv_mode_behavior = atoi(argv[++i]);
         } else if (strcmp(argv[i], "--no-default-libs") == 0) {
             opts->no_default_libs = 1;
         } else if (strcmp(argv[i], "--no-shared-libs") == 0) {
@@ -1928,7 +2039,12 @@ static int run_compiler(CompilerOptions *opts) {
         else if (strcmp(opts->emit_format, "macho") == 0) target_format = FORMAT_MACHO;
         else if (strcmp(opts->emit_format, "im4p") == 0) target_format = FORMAT_IM4P;
         else if (strcmp(opts->emit_format, "wsys") == 0) target_format = FORMAT_WSYS;
+        else if (strcmp(opts->emit_format, "aeb") == 0) target_format = FORMAT_AEB;
         else target_format = FORMAT_AETB;
+    } else if (strstr(output_file, ".aeb") != NULL) {
+        /* E-0.5 / D-45: standalone loadable AETB core.  Sniffed BEFORE `.aetb`
+         * style fallbacks; the payload is byte-for-byte a `.aetb`. */
+        target_format = FORMAT_AEB;
     } else if (strstr(output_file, ".aki") != NULL) {
         target_format = FORMAT_AKI;
     } else if (strstr(output_file, ".let") != NULL) {
@@ -1968,6 +2084,7 @@ static int run_compiler(CompilerOptions *opts) {
             case FORMAT_MACHO: fmt_name = "Mach-O (Bare-metal Apple Silicon)"; break;
             case FORMAT_IM4P: fmt_name = "IM4P (Image4 Payload for iBoot)"; break;
             case FORMAT_WSYS: fmt_name = "WSYS (Windows Kernel Driver)"; break;
+            case FORMAT_AEB: fmt_name = "AEB (standalone loadable AETB core; D-45)"; break;
         }
         printf("[INFO] 目标格式: %s\n", fmt_name);
     }
@@ -2099,7 +2216,8 @@ static int run_compiler(CompilerOptions *opts) {
     /* 设置编译目标格式（用于print()机器码生成）*/
     gen->target_format = target_format;
     gen->use_uefi = (target_format == FORMAT_EFI || target_format == FORMAT_PE);
-    gen->use_syscall = (target_format == FORMAT_AETB || target_format == FORMAT_AKI || 
+    gen->use_syscall = (target_format == FORMAT_AETB || target_format == FORMAT_AEB ||
+                        target_format == FORMAT_AKI || 
                         target_format == FORMAT_SRV || target_format == FORMAT_HDA ||
                         target_format == FORMAT_ROM);
     if (opts->entry_point && opts->entry_point[0] != '\0' && strcmp(opts->entry_point, "main") != 0) {
@@ -2117,6 +2235,72 @@ static int run_compiler(CompilerOptions *opts) {
     SemanticResult semantic_agg;
     int frontend_failed = 0;
     semantic_result_init(&semantic_agg);
+
+    /* ============================================================================
+     * E-0.3 -- implicit ABI prelude.
+     *
+     * `core/abi/AethelABI.ae` (generated from eightcc/eightcc.tsv +
+     * eightcc/icc_status.tsv) is the ONE definition point of the ICC status words,
+     * the 200 EightCC immediates, the slice-control-word bits, the ICC slot shape
+     * and the Sys/Info / Sys/MemT receive layouts.  It is embedded in the compiler
+     * binary (`g_abi_prelude_source`) and parsed as the first input of every
+     * compilation, so the names are automatically visible to any `.ae` -- with no
+     * import, no copy/paste, and no way for the copies to drift apart.
+     *
+     * Its declarations are marked `is_abi_prelude` so they register as compile-time
+     * constants without consuming ConstantTruth storage; see the emission loop in
+     * aec_codegen.c.  The reserved-name guard in semantic_checker.c refuses a user
+     * redeclaration of any ABI name, so a hand-copied constant is a compile error
+     * rather than a silent second definition.
+     * ============================================================================ */
+    if (!opts->no_abi_prelude) {
+        int explicit_prelude = 0;
+        for (int k = 0; k < opts->input_count; k++) {
+            const char *p = opts->input_files[k];
+            const char *base = p ? strrchr(p, '/') : NULL;
+            base = base ? base + 1 : p;
+            if (base && strcmp(base, "AethelABI.ae") == 0) {
+                explicit_prelude = 1;   /* user already names the prelude: no double parse */
+                break;
+            }
+        }
+        if (!explicit_prelude) {
+            Lexer *pl_lexer = lexer_create(g_abi_prelude_source);
+            Token *pl_tokens = lexer_tokenize(pl_lexer);
+            const char *pl_lex_err = lexer_get_error(pl_lexer);
+            Parser *pl_parser = parser_create(pl_tokens, opts->debug);
+            ASTNode *pl_ast = parser_parse_program(pl_parser);
+            const char *pl_parse_err = parser_get_error(pl_parser);
+            if ((pl_lex_err && pl_lex_err[0] != '\0') ||
+                (pl_parse_err && pl_parse_err[0] != '\0') ||
+                parser_get_error_count(pl_parser) > 0 || parser_is_panic(pl_parser) ||
+                !pl_ast) {
+                fprintf(stderr,
+                        "[FATAL] ABI prelude failed to parse (this is a compiler build defect, "
+                        "not a source error): lexer='%s' parser='%s'\n",
+                        (pl_lex_err && pl_lex_err[0]) ? pl_lex_err : "-",
+                        (pl_parse_err && pl_parse_err[0]) ? pl_parse_err : "-");
+                parser_destroy(pl_parser);
+                lexer_destroy(pl_lexer);
+                codegen_destroy(gen);
+                fclose(temp_output);
+                return 1;
+            }
+            for (int d = 0; d < pl_ast->data.program.decl_count; d++) {
+                ASTNode *decl = pl_ast->data.program.declarations[d];
+                if (decl && decl->type == AST_VAR_DECL) {
+                    decl->data.var_decl.is_abi_prelude = 1;
+                }
+            }
+            merged_ast = pl_ast;
+            parser_destroy(pl_parser);
+            lexer_destroy(pl_lexer);
+            if (opts->verbose) {
+                printf("[INFO] ABI prelude 已隐式链接: core/abi/AethelABI.ae (%d declarations)\n",
+                       pl_ast->data.program.decl_count);
+            }
+        }
+    }
     
     /* 处理所有输入文件（含递归导入解析） */
     for (int file_idx = 0; file_idx < opts->input_count; file_idx++) {
@@ -2318,6 +2502,8 @@ static int run_compiler(CompilerOptions *opts) {
 
     /* 提取 BSS PulseMemory 大小，防止后续 gen 销毁后丢失 */
     uint64_t pulse_mem_sz = gen->pulse_memory_size;
+    /* E-0.4: capture the entry fact before the generator is destroyed. */
+    int codegen_has_entry = gen->has_explicit_entry;
 
     codegen_destroy(gen);
     
@@ -2379,6 +2565,30 @@ static int run_compiler(CompilerOptions *opts) {
             rom_entry_offset = hdr->genesis_point;
         }
     }
+
+    /* The "genesis" of a container is the offset of its real entry point inside
+     * ActFlow.  It is computed ONCE here, from the code generator's
+     * `genesis_point`, and handed to every container format that publishes an
+     * entry offset:
+     *     .srv -> srv/genesis (design 0x30)
+     *     .hda -> contract/pt (design 0x30)  <- same chain, no second mechanism
+     * A format that needs it and cannot get it fails the build; it never writes 0
+     * as a placeholder (E-0.4 for `.srv`, and the `.hda` contract/pt defect). */
+    uint64_t emit_genesis = 0;
+    int emit_has_genesis = 0;
+    {
+        if (binary_size >= sizeof(AethelBinaryHeader)) {
+            const AethelBinaryHeader *hdr = (const AethelBinaryHeader *)binary_data;
+            emit_genesis = hdr->genesis_point;
+            /* "有入口"是一个事实（@entry/--entry 存在），不是"偏移非 0"：
+             * 入口函数就是行为流第一段时偏移合法地为 0。 */
+            emit_has_genesis = codegen_has_entry;
+        }
+    }
+    /* E-0.4: `.srv` 的 srv/genesis（设计偏移 0x30）必须来自真实的 @entry 偏移；
+     * 取不到就由 srv_generate_image_ex() 显式报错，绝不写 0 占位。 */
+    uint64_t srv_genesis = emit_genesis;
+    int srv_has_genesis = emit_has_genesis;
     
     if (target_format == FORMAT_AKI) {
         if (opts->verbose) {
@@ -2447,20 +2657,54 @@ static int run_compiler(CompilerOptions *opts) {
                                            opts->rom_fill_byte);
     }
     else if (target_format == FORMAT_SRV) {
+        SrvEmitOptions srv_opts;
         if (opts->verbose) {
             printf("[INFO] 使用模块化后端生成 SRV 系统服务: %s\n", output_file);
         }
-        format_result = srv_generate_image(output_file, code, code_size,
-                                          mirror_data, mirror_size,
-                                          constant_data, constant_size);
+        /* E-0.4：每一个字段都从真实输入取值；取不到的字段由生成器显式报错。
+         *  - sphere/id   <- --srv-domain / --srv-function（必填）
+         *  - sip/policy  <- --srv-sip-policy（缺省 0 = fail-closed）
+         *  - privilege   <- --srv-privilege（缺省 0）
+         *  - mode        <- --srv-mode（缺省 2 = 共有）
+         *  - genesis     <- @entry 偏移（无 @entry 即报错）
+         *  - act/mirror/schema 三段的偏移/大小 <- 实际写入布局
+         */
+        srv_opts.domain = opts->srv_domain;
+        srv_opts.function = opts->srv_function;
+        srv_opts.sip_policy = opts->srv_sip_policy;
+        srv_opts.privilege_level = (uint32_t)opts->srv_privilege_level;
+        srv_opts.mode_behavior = (uint8_t)opts->srv_mode_behavior;
+        srv_opts.pulse_memory_size = pulse_mem_sz;  /* D-79：零尾段（BSS）字节数 */
+        srv_opts.genesis = srv_genesis;
+        srv_opts.has_genesis = srv_has_genesis;
+        srv_opts.machine_type = (opts->isa && strcmp(opts->isa, "aarch64") == 0)
+                                ? (uint32_t)SRV_MACHINE_TYPE_ARM64
+                                : (uint32_t)SRV_MACHINE_TYPE_X86_64;
+        format_result = srv_generate_image_ex(output_file, code, code_size,
+                                             mirror_data, mirror_size,
+                                             constant_data, constant_size,
+                                             &srv_opts);
     }
     else if (target_format == FORMAT_HDA) {
+        HdaEmitOptions hda_opts;
         if (opts->verbose) {
             printf("[INFO] 使用模块化后端生成 HDA 硬件驱动: %s\n", output_file);
         }
-        format_result = hda_generate_image(output_file, code, code_size,
-                                          mirror_data, mirror_size,
-                                          constant_data, constant_size);
+        /* 与 `.srv` 同一个 genesis：`contract/pt`(0x30) = 真实 @entry 偏移。
+         * 取不到 → hda_generate_image_ex() 显式报错，不写 0 占位。
+         * 其余字段本轮没有 CLI 输入，由调用方**显式**给出冻结值（不是"没人写"）。 */
+        memset(&hda_opts, 0, sizeof(hda_opts));
+        hda_opts.contract_entry = emit_genesis;
+        hda_opts.has_contract_entry = emit_has_genesis;
+        hda_opts.device_type_id = 0;    /* hw/blueprint[0]：无输入（EMIT-PLACEHOLDERS 登记） */
+        hda_opts.hw_fingerprint = 0;    /* hw/blueprint[1]：无输入（同上） */
+        hda_opts.sip_requirement = 0;   /* sip/requirement：0 = 最低要求，显式 */
+        hda_opts.mode_support = 0x03;   /* mode/support：沙盒 + 架构师（设计允许的最大集合） */
+        hda_opts.pulse_memory_size = pulse_mem_sz;  /* D-79：零尾段（BSS）字节数 */
+        format_result = hda_generate_image_ex(output_file, code, code_size,
+                                             mirror_data, mirror_size,
+                                             constant_data, constant_size,
+                                             &hda_opts);
     }
     else if (target_format == FORMAT_EFI) {
         if (opts->verbose) {
@@ -2763,9 +3007,12 @@ static int run_compiler(CompilerOptions *opts) {
         }
     }
     else {
-        /* 格式为AETB - 直接复制到最终文件 */
+        /* AETB（`.iya` 内的运行对象）与 AEB（E-0.5/D-45：独立可装载的 AETB 核心）
+         * 走同一条发射路径：直接写出代码生成器产出的 256 字节头 + 各 Zone。
+         * 两种容器**逐字节同构**，只有扩展名不同 —— 这正是 D-45 的裁定。 */
         if (opts->verbose) {
-            printf("[INFO] 直接生成 AETB 格式: %s\n", output_file);
+            printf("[INFO] 直接生成 %s 格式: %s\n",
+                   (target_format == FORMAT_AEB) ? "AEB" : "AETB", output_file);
         }
         
         FILE *out = fopen(output_file, "wb");
@@ -2849,6 +3096,20 @@ int main(int argc, char **argv) {
                     opts.input_files[opts.input_count++] = aecf.input_files[i];
                 }
             }
+
+            /* E-0.4: .srv 输入来自 AECF（命令行 --srv-* 已给出的优先，不被清单覆盖） */
+            if (aecf.srv_domain && !opts.srv_domain) opts.srv_domain = aecf.srv_domain;
+            if (aecf.srv_function && !opts.srv_function) opts.srv_function = aecf.srv_function;
+            if (aecf.has_srv_sip_policy && !opts.srv_has_sip_policy) {
+                opts.srv_sip_policy = aecf.srv_sip_policy;
+                opts.srv_has_sip_policy = 1;
+            }
+            if (aecf.srv_privilege_level >= 0 && opts.srv_privilege_level == 0) {
+                opts.srv_privilege_level = aecf.srv_privilege_level;
+            }
+            if (aecf.srv_mode_behavior >= 0 && opts.srv_mode_behavior == 2) {
+                opts.srv_mode_behavior = aecf.srv_mode_behavior;
+            }
             
             /* AELibrary 自动化装配装甲 */
             if (aecf.use_lib) {
@@ -2887,6 +3148,26 @@ int main(int argc, char **argv) {
             aecf_config_destroy(&aecf);
             return 1;
         }
+    }
+
+    if (opts.dump_abi_prelude) {
+        /* E-0.3: export the embedded ABI prelude verbatim.  `tests/e0_assert.py`
+         * uses this to prove that the text compiled into the binary is identical to
+         * the committed `core/abi/AethelABI.ae` (one definition, two views). */
+        if (strcmp(opts.dump_abi_prelude, "-") == 0) {
+            fputs(g_abi_prelude_source, stdout);
+        } else {
+            FILE *pf = fopen(opts.dump_abi_prelude, "wb");
+            if (!pf) {
+                fprintf(stderr, "Error: cannot write ABI prelude to '%s'\n", opts.dump_abi_prelude);
+                if (aecf_loaded) aecf_config_destroy(&aecf);
+                return 1;
+            }
+            fputs(g_abi_prelude_source, pf);
+            fclose(pf);
+        }
+        if (aecf_loaded) aecf_config_destroy(&aecf);
+        return 0;
     }
 
     if (opts.verify_let_mode) {

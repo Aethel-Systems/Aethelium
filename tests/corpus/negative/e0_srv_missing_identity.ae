@@ -1,0 +1,9 @@
+// E-0.4 negative: `.srv` sphere/id must come from real input. Emitting a
+// literal-derived "system"/"service" id was the old placeholder; now a missing
+// --srv-domain/--srv-function is an explicit error.
+//
+// Expected diagnostic: pass --srv-domain <D> and --srv-function <F>
+@entry
+func idc/broker/entry() : UInt64 {
+    return 0
+}

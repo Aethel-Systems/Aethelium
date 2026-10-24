@@ -1,0 +1,47 @@
+/* SD-9 regression lock: control flow inside a `hardware { }` block IS emitted.
+ *
+ * This was reported as a sixth silent degradation ("a block-internal `return`
+ * falls through to the statement after the block, so every CAS spin fails").
+ * Direct experiment falsified it -- but the surface is worth a permanent lock:
+ * the fixture exercises an unconditional block-internal return, a conditional
+ * one, and break/continue inside a loop inside the block. */
+hardware func probe/hw/ret() : UInt64 {
+    hardware {
+        return 0x5A5A5A5A
+    }
+    return 0x1234
+}
+
+hardware func probe/hw/cond(x: UInt64) : UInt64 {
+    hardware {
+        if x > 0 {
+            return 0x0BADF00D
+        }
+    }
+    return 0x1234
+}
+
+hardware func probe/hw/loop(n: UInt64) : UInt64 {
+    hardware {
+        var i: UInt64 = 0
+        var hits: UInt64 = 0
+        while i < n {
+            i = i + 1
+            if i == 2 {
+                continue
+            }
+            if i == 5 {
+                break
+            }
+            hits = hits + 1
+        }
+        return hits
+    }
+    return 0x1234
+}
+
+@entry
+func app/start() {
+    while true {
+    }
+}

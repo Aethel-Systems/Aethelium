@@ -1,0 +1,16 @@
+// CR-8: the same rule for a struct field whose declared type is a scalar.
+// `mc_access_index_elem_size` resolves the field through the struct layout, so a
+// field of type UInt8/UInt64 that is indexed must be diagnosed, not treated as an
+// array (`\byte[2]` is not a byte-array subscript).
+@packed
+struct CR8/Cell {
+    head: UInt64
+    byte: UInt8
+}
+
+var g/cr8/cell: CR8/Cell
+
+@entry
+func cr8/entry() : UInt64 {
+    return cast<UInt64>(g/cr8/cell\byte[2])
+}

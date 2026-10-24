@@ -1,0 +1,27 @@
+// R-56 lock (defect-1 disproof), entry-first ordering.
+//
+// Byte-for-byte the same program as `call_targets_resolve.ae`, with the only
+// difference being the DECLARATION ORDER: here `c/start` is emitted first, so the
+// calls it makes to `c/a`/`c/b` are forward references and their rel32 fields must
+// be positive displacements instead of `call 0x0`.
+//
+// `tests/e0_assert.py --only call-targets` requires the two images to expose the
+// *same* caller->callee edge set (c/b->c/c, c/start->c/a, c/start->c/b) and every
+// call target to be the address of a real symbol. That is the property the
+// "declaration order changes the rel32 base" hypothesis claimed was broken; it
+// never was, and this pair makes a future regression impossible to miss.
+var g/target/resolve: UInt64 = 0
+
+@entry
+func c/start() : UInt64 {
+    let x = c/a()
+    let y = c/b()
+    g/target/resolve = x + y
+    return g/target/resolve
+}
+
+func c/a() : UInt64 { return 1 }
+
+func c/b() : UInt64 { return c/c() }
+
+func c/c() : UInt64 { return 3 }

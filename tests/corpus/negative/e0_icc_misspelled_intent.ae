@@ -1,0 +1,9 @@
+// E-0.2 negative: a misspelled EightCC intent must FAIL and must name the
+// closest legal item. Silent fallback to "undefined function" (or worse, to a
+// plain zero) is exactly what this rule exists to prevent.
+//
+// Expected diagnostic: closest legal ICC/ABI item is 'Hdw/PioB'
+@entry
+func app/start() : UInt64 {
+    return Hdw/PiooB(0x60)
+}

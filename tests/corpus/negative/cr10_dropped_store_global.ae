@@ -1,0 +1,12 @@
+// CR-10 (bare name): `g/<path> = value` where nothing declares that global.
+// This fell through the whole identifier branch to "success": no store, no symbol
+// and no printed diagnostic (`mc_error` only surfaces when emission fails).
+func cr10/Bind() {
+    g/cr10/nosuchglobal = 0x1111
+}
+
+@entry
+func cr10/Entry() : UInt64 {
+    cr10/Bind()
+    return 0
+}

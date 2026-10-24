@@ -41,10 +41,33 @@
 #include <stdint.h>
 #include <stddef.h>
 #include <time.h>
+#include <stdlib.h>
 
 #ifdef __cplusplus
 extern "C" {
 #endif
+
+/* ----------------------------------------------------------------------------
+ * Reproducible-build clock.
+ *
+ * Every header carries a build timestamp and every AethelID carries a
+ * milliseconds-since-epoch component, so two compiles of identical sources are
+ * normally *not* byte-identical.  `SOURCE_DATE_EPOCH` (the standard
+ * reproducible-builds variable) pins that clock: when it is set to a decimal
+ * Unix second count, headers and AethelIDs become deterministic and whole-image
+ * byte comparison becomes possible (used by the E-0 tests and by
+ * `checkDeterminism`).  When it is not set, the historical `time(NULL)`
+ * behaviour is preserved exactly.
+ * -------------------------------------------------------------------------- */
+static inline uint64_t aethelium_reproducible_seconds(void) {
+    const char *sde = getenv("SOURCE_DATE_EPOCH");
+    if (sde && sde[0] != '\0') {
+        char *end = NULL;
+        unsigned long long v = strtoull(sde, &end, 10);
+        if (end && *end == '\0') return (uint64_t)v;
+    }
+    return (uint64_t)time(NULL);
+}
 
 /* ============================================================================
    AethelID v1 System - 256-bit Proprietary Identifier for IPC
@@ -75,7 +98,15 @@ typedef struct {
 
 /* Magic Numbers - Little-endian 32-bit format */
 #define AKI_MAGIC      0x21494B41   /* "!AKI" in little-endian */
-#define SRV_MAGIC      0x21525653   /* "!SRV" in little-endian */
+/* 0x21565253 is the live `.srv` magic: little-endian bytes 53 52 56 21 = "SRV!".
+ * This used to read 0x21525653, whose bytes are 53 56 52 21 = "SVR!" -- so
+ * every validator that compared against it rejected every real `.srv`.  The
+ * emitters (`formats/srv/srv_gen.c`, `formats/srv/srv.h`, `format_common.h`)
+ * have always written the correct one, and `tests/e0_assert.py::srv-header`
+ * asserts the bytes `SRV!`.  Owner-authorised fix (P0 magic audit); it changes
+ * no emitted byte, only the constants consumers compare against.
+ * `srv_layout.h` (SRV_MAGIC) is the single authority for this value. */
+#define SRV_MAGIC      0x21565253   /* "SRV!" in little-endian */
 #define HDA_MAGIC      0x21414448   /* "!HDA" in little-endian */
 #define AETB_MAGIC     0x42544541   /* "AETB" as uint32_t host read value */
 #define IYA_MAGIC      0x21415941   /* "!AYA" in little-endian */
@@ -418,8 +449,32 @@ typedef struct {
     uint64_t build_timestamp;    /* 0xE0: Build timestamp */
     uint32_t build_version;      /* 0xE8: Build version */
     uint32_t compiler_version;   /* 0xEC: AE compiler version */
-    
-    uint8_t reserved2[16];       /* 0xF0-0xFF: Reserved */
+
+    /* 0xF0/0xF8: 零尾段（PulseMemory / zero tail）声明 —— owner ruling D-79.
+     *
+     * 语义（`.aetb`/`.aeb`、`.aki`、`.hda` 三者**同一对字段、同一偏移、同一语义**）：
+     *   pulse_memory_offset  该段的起始地址，**恰等于产物的文件长度**：这段字节
+     *                        **不在文件里**（BSS），装载器必须在进入入口前零写它；
+     *   pulse_memory_size    该段的字节数；`0` 表示该产物没有零尾。
+     * 唯一来源：`CodeGenerator::pulse_memory_size`（无初值顶层全局的累加大小）。
+     * 写成裸数字的 0xF0/0xF8 一律视为缺陷；见 aetb_layout.h / docs/COMPILER-SILENT-DEFECTS.md §11。
+     * 注意宽度：offset 是 u64（0xF0..0xF7），size 是 **u32**（0xF8..0xFB）——0xFC..0xFF
+     * 留给 `.hda`/`.srv` 的 header/crc（它们的 CRC 在 0xFC，不像 AETB/AKI 在 0xD8）。
+     *
+     * CR-2（页对齐不变量，与 D-79 同一条口径）：offset 既然是**文件长度**，而装载器
+     * 对零尾是**逐页**映射（`ModuleLoader.ae::ml/vitalize`），那么 offset 必须落在
+     * 页边界上——否则零尾里每一个全局的虚址都带一个 `offset % 4096` 的 skew，而
+     * D-78 冻结的"字符环落在环页内 +0x800"就会与实体读到的切片**静默错位**。
+     * 因此每个产物在最后一个 zone 之后都要有一**显式零填充**（< 4096 字节，全部为 0），
+     * 把文件长度补齐到 `AETB_PULSE_ALIGN`；这段 pad 由本对字段**声明**：offset 即补齐后
+     * 的长度，`offset == 文件长度` 依旧成立，pad 里没有任何内容可藏。
+     * 唯一的实现例外：`.hda`/`.srv` 的 header/crc 覆盖 0x00..0xFB（含本对字段），所以
+     * 它们的 pad 长度在被 CRC 覆盖的范围内；`.aetb`/`.aeb`/`.aki` 的 header/crc 被
+     * D-73 冻结在 0xD8（覆盖不到 0xF0），其长度一致性由本条不变量与装载器的
+     * `pulse/off == span` 校验共同保证（见 `tests/check_aetb_layout.py::declared_page_pad`）。 */
+    uint64_t pulse_memory_offset; /* 0xF0: zero-tail start (== file size) */
+    uint32_t pulse_memory_size;   /* 0xF8: zero-tail length in bytes (u32) */
+    uint8_t reserved3[4];         /* 0xFC-0xFF: reserved (HDA/SRV put their CRC here) */
 } aetb_header_t;
 
 typedef struct {

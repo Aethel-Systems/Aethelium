@@ -1,0 +1,56 @@
+/* SD-8: `continue` must jump back to the innermost loop head.  The fixture is
+ * built so the assertion can count backward jumps: the loop head must receive
+ * TWO of them (the `continue` and the loop-end jump) while a no-op `continue`
+ * leaves only one.  The second loop nests, and a third lives inside a
+ * `hardware { }` block, so "innermost" and "hardware block" are both covered. */
+func probe/loop(n: UInt64) : UInt64 {
+    var i: UInt64 = 0
+    var hits: UInt64 = 0
+    while i < n {
+        i = i + 1
+        if i == 2 {
+            continue
+        }
+        hits = hits + 1
+    }
+    return hits
+}
+
+func probe/nested(n: UInt64) : UInt64 {
+    var i: UInt64 = 0
+    var j: UInt64 = 0
+    var inner: UInt64 = 0
+    while i < n {
+        i = i + 1
+        j = 0
+        while j < n {
+            j = j + 1
+            if j == 1 {
+                continue
+            }
+            inner = inner + 1
+        }
+    }
+    return inner
+}
+
+hardware func probe/hw(n: UInt64) : UInt64 {
+    hardware {
+        var k: UInt64 = 0
+        var seen: UInt64 = 0
+        while k < n {
+            k = k + 1
+            if k == 3 {
+                continue
+            }
+            seen = seen + 1
+        }
+        return seen
+    }
+}
+
+@entry
+func app/start() {
+    while true {
+    }
+}

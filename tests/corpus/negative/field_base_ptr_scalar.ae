@@ -1,0 +1,12 @@
+/* SD-3 negative: the same mistake written with a cast -- a pointer whose element
+ * type is a scalar is not `ptr<Struct>` and has no field to address. */
+func probe/ptrscalar(raw: UInt64) : UInt64 {
+    let p = raw as ptr<UInt32>
+    return p\anything
+}
+
+@entry
+func app/start() {
+    while true {
+    }
+}

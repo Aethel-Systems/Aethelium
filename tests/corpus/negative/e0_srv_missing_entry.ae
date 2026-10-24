@@ -1,0 +1,7 @@
+// E-0.4 negative: srv/genesis (design 0x30, the service life point) must be a
+// real @entry offset; a zero placeholder is not acceptable.
+//
+// Expected diagnostic: no @entry function
+func idc/broker/helper() : UInt64 {
+    return 1
+}

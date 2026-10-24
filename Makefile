@@ -18,8 +18,8 @@
 # Migrated from AethelOS core bootstrap compiler chain
 # ============================================================================
 
-.PHONY: all build-dirs compilerCore check-platform clean distclean help status \
-        test test-compiler test-isa
+.PHONY: all build-dirs compilerCore check-platform clean distclean help status FORCE \
+        test test-compiler test-isa test-e0 test-layout test-mutation tools aefstool aefstool-test
 
 ifeq ($(OS),Windows_NT)
 export UNAME_S := Windows_NT
@@ -51,6 +51,11 @@ endif
 # Toolchain common flags
 export NATIVE_LDFLAGS :=
 export NATIVE_LDLIBS :=
+
+# Header dependency tracking for the C objects (see the `-include` lines at the
+# bottom of the object rules).  `-MP` also emits phony targets so a deleted header
+# does not break the next build.
+DEPFLAGS := -MMD -MP
 
 # Toolchain
 ifeq ($(UNAME_S),Darwin)
@@ -184,6 +189,10 @@ COMPILER_C_SEMANTIC := $(COMPILER_C_FRONTEND_DIR)/semantic_checker.c
 COMPILER_C_SILICON_SEM := $(COMPILER_C_FRONTEND_DIR)/silicon_semantics.c
 COMPILER_C_IMPORT_RESOLVER := $(COMPILER_C_FRONTEND_DIR)/import_resolver.c
 COMPILER_C_AECF_PARSER := $(COMPILER_C_FRONTEND_DIR)/aecf_parser.c
+# E-0.2/E-0.3: the generated ICC/EightCC + ABI constant table (single source:
+# eightcc/eightcc.tsv + eightcc/icc_status.tsv; regenerate with
+# `tools/gen_abi_table.py --write`; `tools/gen_abi_table.py --check` is a gate).
+COMPILER_C_ABI_TABLE := $(COMPILER_C_FRONTEND_DIR)/abi_table.c
 COMPILER_C_HARDWARE_LAYER := $(COMPILER_C_FRONTEND_DIR)/hardware_layer.c
 COMPILER_C_HARDWARE_GATES := $(COMPILER_C_FRONTEND_DIR)/hardware_gates.c
 COMPILER_C_CODEGEN := $(COMPILER_C_CODEGEN_DIR)/aec_codegen.c
@@ -218,6 +227,7 @@ COMPILER_C_FORMAT_IM4P := $(COMPILER_C_FORMATS_DIR)/im4p/im4p_generator.c
 COMPILER_C_SRCS := $(COMPILER_C_MAIN) $(COMPILER_C_AETHELC) \
 	$(COMPILER_C_LEXER) $(COMPILER_C_UNIX_STRIKE) $(COMPILER_C_STRING_TABLE) $(COMPILER_C_STRING_TABLE_INTEGRATION) \
 	$(COMPILER_C_PREPROCESS) $(COMPILER_C_SEMANTIC) $(COMPILER_C_PARSER) $(COMPILER_C_SILICON_SEM) $(COMPILER_C_IMPORT_RESOLVER) $(COMPILER_C_AECF_PARSER) \
+	$(COMPILER_C_ABI_TABLE) \
 	$(COMPILER_C_HARDWARE_LAYER) $(COMPILER_C_HARDWARE_GATES) \
 	$(COMPILER_C_CODEGEN) $(COMPILER_C_BINARY_FMT) $(COMPILER_C_SILICON_CODEGEN) $(COMPILER_C_ZERO_COPY_VIEW) $(COMPILER_C_BUILTIN_PRINT) \
 	$(COMPILER_C_HARDWARE_CODEGEN) $(COMPILER_C_X86_ENCODER) $(COMPILER_C_AARCH64_ENCODER) \
@@ -230,10 +240,14 @@ COMPILER_C_SRCS := $(COMPILER_C_MAIN) $(COMPILER_C_AETHELC) \
 
 COMPILER_C_OBJS := $(patsubst $(ROOT)/%.c,$(OUTPUT_DIR)/%$(OBJ_EXT),$(COMPILER_C_SRCS))
 
-all: compilerCore
+# `all` 同时构建编译器与 C 工具链（aefstool）。两者互不依赖，
+# 单独构建仍可用 `make compilerCore` / `make aefstool`。
+all: compilerCore aefstool
 
 build-dirs:
 	@mkdir -p $(OUTPUT_DIR)
+
+FORCE:
 
 check-platform:
 	@echo "OS: $(UNAME_S)"
@@ -251,7 +265,11 @@ compilerCore: $(COMPILER_CORE)
 	@echo "  Binary: $(COMPILER_CORE)"
 	@echo "================================================================================"
 
-$(COMPILER_CORE): $(COMPILER_C_OBJS) $(AETB_GEN_OBJ) $(TOOLS_ASM_OBJS) | build-dirs
+# `FORCE` makes the link run on every `make`: GNU make 3.81 (macOS) compares
+# mtimes at 1-second granularity, so an object rebuilt in the same second as the
+# previous link would leave the OLD binary in place -- a silently stale compiler.
+# Relinking costs about a second; a stale compiler costs a wrong artifact.
+$(COMPILER_CORE): $(COMPILER_C_OBJS) $(AETB_GEN_OBJ) $(TOOLS_ASM_OBJS) FORCE | build-dirs
 	@echo "================================================================================"
 	@echo "Linking Core Compiler (native C bootstrap compiler + assembly layer)"
 	@echo "  C Objects: $(words $(COMPILER_C_OBJS)) files"
@@ -264,7 +282,7 @@ $(COMPILER_CORE): $(COMPILER_C_OBJS) $(AETB_GEN_OBJ) $(TOOLS_ASM_OBJS) | build-d
 $(OUTPUT_DIR)/core/toolsC/compiler/%$(OBJ_EXT): $(ROOT)/core/toolsC/compiler/%.c
 	@mkdir -p $(dir $@)
 	@echo "  [CC] Compiling: $(notdir $<)"
-	$(NATIVE_CC) -c $(NATIVE_CFLAGS) \
+	$(NATIVE_CC) -c $(NATIVE_CFLAGS) $(DEPFLAGS) \
 		-I$(TOOLS_C_INCLUDE) \
 		-I$(TOOLS_ASM_INCLUDE) \
 		-I$(COMPILER_C_FRONTEND_DIR) \
@@ -275,6 +293,7 @@ $(OUTPUT_DIR)/core/toolsC/compiler/%$(OBJ_EXT): $(ROOT)/core/toolsC/compiler/%.c
 		-I$(COMPILER_C_CODEGEN_DIR) \
 		-I$(COMPILER_C_LINKER_DIR) \
 		-I$(COMPILER_C_MAIN_DIR) \
+		-I$(COMPILER_C_FORMATS_DIR) \
 		-I$(COMPILER_C_FORMATS_DIR)/common \
 		-I$(COMPILER_C_FORMATS_DIR)/aki \
 		-I$(COMPILER_C_FORMATS_DIR)/hda \
@@ -296,20 +315,57 @@ $(OUTPUT_DIR)/core/toolsC/compiler/%$(OBJ_EXT): $(ROOT)/core/toolsC/compiler/%.c
 $(OUTPUT_DIR)/core/toolsC/aetb/%$(OBJ_EXT): $(ROOT)/core/toolsC/aetb/%.c
 	@echo "[CC] Compiling AETB Generator: $<"
 	@mkdir -p $(@D)
-	$(NATIVE_CC) -c $(NATIVE_CFLAGS) \
+	$(NATIVE_CC) -c $(NATIVE_CFLAGS) $(DEPFLAGS) \
 		-I$(TOOLS_C_INCLUDE) \
 		-I$(TOOLS_C_DIR)/aetb/src \
+		-I$(COMPILER_C_FORMATS_DIR) \
 		$< -o $@
 
 $(OUTPUT_DIR)/core/toolsC/mkiso/%$(OBJ_EXT): $(ROOT)/core/toolsC/mkiso/%.c
 	@mkdir -p $(dir $@)
 	@echo "  [CC] Compiling mkiso source: $(notdir $<)"
-	$(NATIVE_CC) -c $(NATIVE_CFLAGS) -I$(TOOLS_C_INCLUDE) $< -o $@
+	$(NATIVE_CC) -c $(NATIVE_CFLAGS) $(DEPFLAGS) -I$(TOOLS_C_INCLUDE) $< -o $@
 
-$(OUTPUT_DIR)/core/toolsASM/%$(OBJ_EXT): $(ROOT)/core/toolsASM/%.asm
+# The assembly view of the C layout headers.  `binary_weaver.asm` `%include`s it
+# and bakes those offsets into every AKI it weaves, so it must be RE-BAKED when a
+# layout header changes -- exactly the "input changed but the target was not
+# regenerated" family (the gate `layout-inc-fresh` would catch the staleness, but
+# `make all` alone would happily weave the old offsets).
+AETHEL_LAYOUT_INC := $(ROOT)/core/toolsASM/include/aethel_layout.inc
+LAYOUT_HEADERS := $(wildcard $(COMPILER_C_FORMATS_DIR)/aetb_layout.h) \
+                  $(wildcard $(COMPILER_C_FORMATS_DIR)/aki_layout.h) \
+                  $(wildcard $(COMPILER_C_FORMATS_DIR)/hda_layout.h) \
+                  $(wildcard $(COMPILER_C_FORMATS_DIR)/srv_layout.h)
+
+# Same family as the layout view below: `abi_table.c` / `abi_table.h` and
+# `core/abi/AethelABI.ae` are GENERATED from `eightcc/*.tsv`.  `make test`'s
+# `gen_abi_table --check` gate catches a stale artifact, but a plain `make all`
+# would quietly compile the old tables -- "the input changed and the target was
+# not re-baked".  The recipe rewrites all three outputs and is idempotent.
+ABI_TABLE_SOURCES := $(wildcard $(ROOT)/eightcc/*.tsv) $(ROOT)/tools/gen_abi_table.py
+
+$(COMPILER_C_ABI_TABLE): $(ABI_TABLE_SOURCES)
+	@echo "  [GEN] Regenerating the ABI artifacts from eightcc/*.tsv"
+	@$(PYTHON) tools/gen_abi_table.py --root $(ROOT) --write
+
+$(AETHEL_LAYOUT_INC): $(LAYOUT_HEADERS) tools/gen_layout_inc.py
+	@echo "  [GEN] Regenerating $(notdir $@) from the layout headers"
+	@$(PYTHON) tools/gen_layout_inc.py --root $(ROOT) --write
+
+$(OUTPUT_DIR)/core/toolsASM/%$(OBJ_EXT): $(ROOT)/core/toolsASM/%.asm $(AETHEL_LAYOUT_INC)
 	@mkdir -p $(dir $@)
 	@echo "  [NASM] Assembling: $(notdir $<)"
 	nasm $(NASM_FLAGS) $(NASM_INCLUDE) -o $@ $<
+
+# Header dependencies.  The object rules above only list the `.c` file as a
+# prerequisite, so WITHOUT this a header-only edit (a struct field added to
+# `hda.h`, an offset added to `*_layout.h`) left every object that includes it
+# stale and silently linked two different views of the same struct -- observed
+# for real while landing D-79, where `aethelc_main.o` still had the old, smaller
+# `HdaEmitOptions` and `hda_gen.o` read a field past the end of it (garbage in
+# `pulse/memory`).  `-MMD -MP` records those headers at compile time.
+-include $(COMPILER_C_OBJS:$(OBJ_EXT)=.d)
+-include $(AETB_GEN_OBJ:$(OBJ_EXT)=.d)
 
 clean:
 	rm -rf $(BUILD_DIR)
@@ -321,14 +377,66 @@ compilerCore: $(COMPILER_CORE)
 
 status:
 	@test -f "$(COMPILER_CORE)" && echo "✓ Core Compiler" || echo "✗ Core Compiler (missing)"
+	@test -f "$(AEFSTOOL_OUT)" && echo "✓ aefstool" || echo "✗ aefstool (missing)"
 
 help:
-	@echo "make all            - Build core compiler"
+	@echo "make all            - Build core compiler + aefstool"
 	@echo "make all os=win     - Cross-build Windows x64 on macOS (mingw-w64 required)"
 	@echo "make compilerCore   - Build core compiler"
+	@echo "make aefstool       - Build the host-side AEFS disk tool (build/output/aefstool)"
+	@echo "make tools          - Same as 'make aefstool'"
+	@echo "make aefstool-test  - Run the aefstool test suite"
 	@echo "make check-platform - Show platform/toolchain info"
 	@echo "make clean          - Remove build outputs"
 	@echo "make test           - Run the compiler test suite (corpus + ISA goldens)"
+
+# =============================================================================
+# core/toolsC/aefstool -- AethelOS 宿主侧磁盘工具
+#
+# 纯 C11，除 libc 外无依赖。产物 build/output/aefstool。
+# 权威依据：AethelOS/docs/design/AEFS.md、AethelOS/docs/AEFS-LAYOUT.md，
+#           以及 aefstool/LAYOUT.md（池内部结构的位级冻结）。
+# =============================================================================
+AEFSTOOL_DIR := $(TOOLS_C_DIR)/aefstool
+AEFSTOOL_INCLUDE := $(AEFSTOOL_DIR)/include
+AEFSTOOL_SRC := $(AEFSTOOL_DIR)/src
+AEFSTOOL_OUT := $(OUTPUT_DIR)/aefstool$(EXE_EXT)
+
+AEFSTOOL_CFLAGS := $(NATIVE_CFLAGS) -std=c11 -I$(AEFSTOOL_INCLUDE) -I$(AEFSTOOL_SRC)
+
+AEFSTOOL_SRCS := \
+	$(AEFSTOOL_SRC)/common/util.c \
+	$(AEFSTOOL_SRC)/common/xxh3.c \
+	$(AEFSTOOL_SRC)/common/aethelid.c \
+	$(AEFSTOOL_SRC)/disk/layout.c \
+	$(AEFSTOOL_SRC)/disk/blockio.c \
+	$(AEFSTOOL_SRC)/disk/adl.c \
+	$(AEFSTOOL_SRC)/disk/gpt.c \
+	$(AEFSTOOL_SRC)/aefs/path.c \
+	$(AEFSTOOL_SRC)/aefs/aefs.c \
+	$(AEFSTOOL_SRC)/cli/cliutil.c \
+	$(AEFSTOOL_SRC)/cli/main.c \
+	$(AEFSTOOL_SRC)/cli/cmd-format.c \
+	$(AEFSTOOL_SRC)/cli/cmd-show.c \
+	$(AEFSTOOL_SRC)/cli/cmd-edit.c \
+	$(AEFSTOOL_SRC)/cli/cmd-fsck.c
+
+tools: aefstool
+
+aefstool: $(AEFSTOOL_OUT)
+
+$(AEFSTOOL_OUT): $(AEFSTOOL_SRCS) | build-dirs
+	@echo "================================================================================"
+	@echo "Building aefstool (host-side AEFS disk tool)"
+	@echo "  Sources: $(words $(AEFSTOOL_SRCS)) C files"
+	@echo "  Output:  $@"
+	@echo "================================================================================"
+	$(NATIVE_CC) $(AEFSTOOL_CFLAGS) -o $@ $(AEFSTOOL_SRCS) $(NATIVE_LDLIBS)
+	@echo "✓ aefstool built: $@"
+
+# 独立跑 aefstool 自己的测试套件（不并入 `make test` 的 9 道门，保持门禁不变）
+aefstool-test: $(AEFSTOOL_OUT)
+	@AEFSTOOL=$(AEFSTOOL_OUT) sh $(AEFSTOOL_DIR)/tests/run_tests.sh
 
 # =============================================================================
 # Compiler test suite
@@ -343,17 +451,50 @@ help:
 #   tests/gen_isa_corpus.py  -- source of truth for corpus/isa/*.ae + isa_expected.tsv
 #   tests/isa_golden.py      -- byte-level golden; NASM is an independent reference
 #   tests/run_compiler_tests.sh -- positive/negative/pending corpus, bounded time
+#                                 (with per-entry `.args` / `.expect` sidecars, so a
+#                                  negative test asserts its *message*, not just rc)
+#   tests/e0_assert.py       -- E-0.1..E-0.5 byte-level artifact assertions
+#   tools/gen_abi_table.py   -- generated ABI artifacts must match their tables
 # =============================================================================
 PYTHON ?= python3
 
 test: test-compiler
 
 test-compiler: $(COMPILER_CORE)
-	@chmod +x tests/run_compiler_tests.sh tests/gen_isa_corpus.py tests/isa_golden.py
+	@chmod +x tests/run_compiler_tests.sh tests/gen_isa_corpus.py tests/isa_golden.py \
+	          tests/e0_assert.py tests/check_aetb_layout.py tests/mutation_check.sh \
+	          tests/scan_silent_defects.py tests/check_layout_comment_lengths.py \
+	          tools/gen_abi_table.py tools/gen_layout_inc.py
 	@$(PYTHON) tests/gen_isa_corpus.py
 	@$(PYTHON) tests/isa_golden.py --root $(ROOT) --aethelc $(COMPILER_CORE)
 	@tests/run_compiler_tests.sh $(COMPILER_CORE)
+	@$(PYTHON) $(ROOT)/tools/gen_abi_table.py --root $(ROOT) --check
+	@$(PYTHON) tests/e0_assert.py --root $(ROOT) --aethelc $(COMPILER_CORE)
+	@$(PYTHON) tests/check_aetb_layout.py --root $(ROOT) --aethelc $(COMPILER_CORE)
+	@$(PYTHON) tests/check_layout_comment_lengths.py --root $(ROOT)
+	@$(PYTHON) tests/scan_silent_defects.py --root $(ROOT) --no-consumer --gate
 
 # ISA byte-level golden only (fast; same independent NASM reference).
 test-isa: $(COMPILER_CORE)
 	@$(PYTHON) tests/isa_golden.py --root $(ROOT) --aethelc $(COMPILER_CORE)
+
+# AETB/`AethelBinaryHeader` layout gate only (owner ruling D-73 -- the frozen
+# offsets, the generated assembly view, the real emitters, the real consumer and
+# the `.let` weave paths).
+test-layout: $(COMPILER_CORE)
+	@chmod +x tests/check_aetb_layout.py tests/check_layout_comment_lengths.py tools/gen_layout_inc.py
+	@$(PYTHON) tests/check_aetb_layout.py --root $(ROOT) --aethelc $(COMPILER_CORE)
+	@$(PYTHON) tests/check_layout_comment_lengths.py --root $(ROOT)
+
+# E-0.1..E-0.5 byte-level assertions only.
+test-e0: $(COMPILER_CORE)
+	@chmod +x tests/e0_assert.py
+	@$(PYTHON) tests/e0_assert.py --root $(ROOT) --aethelc $(COMPILER_CORE)
+
+# Mutation verification: prove every E-0 assertion can fail (R-25/R-31/R-41/R-47
+# discipline).  Builds a private copy of the repository and mutates it, so it is
+# slower than `make test` and never touches this working tree.  Deliberately NOT
+# part of `make test`; run it whenever an assertion is added or changed.
+test-mutation:
+	@chmod +x tests/mutation_check.sh
+	@tests/mutation_check.sh

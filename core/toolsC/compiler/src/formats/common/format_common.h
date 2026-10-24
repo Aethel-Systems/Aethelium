@@ -30,10 +30,13 @@
 #define AETHEL_FORMAT_COMMON_H
 
 #include <stdint.h>
+#include <stddef.h>
 #include <time.h>
 #include <string.h>
 #include <stdio.h>
-#include "../../../include/binary_format.h"
+#include "../../../../include/binary_format.h"
+/* D-73: the AETB/`AethelBinaryHeader` zone offsets have exactly one authority. */
+#include "aetb_layout.h"
 
 /* ============================================================================
  * 通用常数定义
@@ -119,12 +122,44 @@ typedef struct {
     /* 0xE4-0xE7: Compiler Version (4 bytes) */
     uint32_t compiler_version;
     
-    /* 0xE8-0xFF: 保留用于未来扩展 (24 bytes) */
-    uint8_t  reserved_future[24];
+    /* 0xE8-0xEF: 保留（`.aki` 在这里放它的 `pulse/memory` size 别名，见 aki_layout.h） */
+    uint8_t  reserved_future[8];
+
+    /* 0xF0/0xF8: 零尾段（PulseMemory / zero tail）声明 —— owner ruling D-79。
+     *
+     * 与 `aetb_header_t` 的 `pulse_memory_offset`/`pulse_memory_size` **同一偏移、
+     * 同一语义**：`pulse_memory_offset` 恰等于产物文件长度，这段字节不在文件里，
+     * 由装载器在进入入口前零写；`pulse_memory_size == 0` 表示没有零尾。
+     * 见 `aetb_layout.h` / `aki_layout.h` / `docs/COMPILER-SILENT-DEFECTS.md §11`。 */
+    uint64_t pulse_memory_offset;  /* 0xF0: zero-tail start (== file size) */
+    uint32_t pulse_memory_size;    /* 0xF8: zero-tail length in bytes (u32) */
+    uint8_t  reserved_tail[4];     /* 0xFC-0xFF: reserved (HDA/SRV put their CRC here) */
 } AethelBinaryHeader;
 
 _Static_assert(sizeof(AethelBinaryHeader) == AETHEL_HEADER_SIZE, 
                "AethelBinaryHeader must be exactly 256 bytes");
+
+/* ---------------------------------------------------------------------------
+ * D-73: `AethelBinaryHeader` is the view the *consumer* side uses
+ * (`extract_zones_from_binary()` casts the compiled AETB to it) and the view the
+ * AKI/HDA/AX/ROM emitters use.  Its three leading zones must therefore sit on
+ * exactly the same offsets as `aetb_header_t`, and the header CRC must too.
+ * These asserts are what makes that a build-time fact instead of a comment.
+ * ------------------------------------------------------------------------- */
+_Static_assert(offsetof(AethelBinaryHeader, act_flow_offset) == AETB_OFF_ACT_FLOW,
+               "act/flow must be at 0x40 in every 256-byte header (D-73)");
+_Static_assert(offsetof(AethelBinaryHeader, act_flow_size) == AETB_OFF_ACT_FLOW_SIZE,
+               "act/flow size must be at 0x48 (D-73)");
+_Static_assert(offsetof(AethelBinaryHeader, mirror_state_offset) == AETB_OFF_MIRROR_STATE,
+               "mirror/state must be at 0x50 (D-73)");
+_Static_assert(offsetof(AethelBinaryHeader, mirror_state_size) == AETB_OFF_MIRROR_SIZE,
+               "mirror/state size must be at 0x58 (D-73)");
+_Static_assert(offsetof(AethelBinaryHeader, constant_truth_offset) == AETB_OFF_CONSTANT_TRUTH,
+               "constant/truth must be at 0x60 (D-73)");
+_Static_assert(offsetof(AethelBinaryHeader, constant_truth_size) == AETB_OFF_CONSTANT_SIZE,
+               "constant/truth size must be at 0x68 (D-73)");
+_Static_assert(offsetof(AethelBinaryHeader, header_crc) == AETB_OFF_CRC,
+               "header/crc must be at 0xD8 (D-73)");
 
 /* ============================================================================
  * AethelID 结构与接口

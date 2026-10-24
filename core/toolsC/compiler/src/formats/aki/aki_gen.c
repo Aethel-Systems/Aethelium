@@ -48,6 +48,10 @@
 */
 
 #include "aki.h"
+/* The AKI header offsets have exactly one authority; including it here also
+ * compiles its `_Static_assert`s, so a drift in `AKI_SpecificHeader` or in the
+ * shared `AethelBinaryHeader` stops the build. */
+#include "aki_layout.h"
 #include "asm_interface.h"
 #include <stdio.h>
 #include <stdlib.h>

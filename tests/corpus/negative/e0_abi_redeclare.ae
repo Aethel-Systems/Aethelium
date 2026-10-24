@@ -1,0 +1,11 @@
+// E-0.3 negative: hand-copying an ABI constant (the drift this rule exists to
+// kill) is a hard compile error, whether or not the copied value happens to
+// agree today.
+//
+// Expected diagnostic: do not redeclare or hand-copy it
+const Res/Done: UInt64 = 0x656E6F442F736552
+
+@entry
+func app/start() : UInt64 {
+    return Res/Done
+}

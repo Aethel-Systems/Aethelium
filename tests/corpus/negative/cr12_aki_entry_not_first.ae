@@ -1,0 +1,30 @@
+// CR-12: the `.aki` entry is POSITIONAL -- the boot loader jumps to the first byte
+// of the ActFlow zone.
+//
+// `AethelOS/Genernal/src/boot/uefi/Stage1.ae:2071` builds the module-table entry as
+//     entry = buf + M/Ld64(buf + AKI/OFF/ACT/OFFSET)
+// i.e. `act/flow@0x40`, offset 0 of the ActFlow zone -- the FIRST emitted function.
+// aethelc emits functions in source order, so a helper declared before the `@entry`
+// function becomes the machine's entry point:
+//
+//   good  0x100: 55 48 89 e5 48 81 ec 10 01 00 00 48 89 f8   (kernel/main prologue)
+//   bad   0x100: 55 48 89 e5 48 83 ec 40 ... movabs rax,"AEMODTB1"
+//
+// The bad build took `IY/EXC vec=0x6 #UD` immediately and never printed
+// `Kernel.aki active`, with rc=0 and no diagnostic.  The `.aki` header's
+// `genesis/pt@0x30` is NOT read by the boot chain (the weaver even fills it with the
+// 0x100000 placeholder), so this cannot be fixed by writing the field: the entry
+// function must be emitted first.
+//
+// The other containers are explicit instead (`.aeb`/`.srv`: act/flow@0x40 +
+// genesis@0x30, `.hda`: act/flow@0x60 + contract/pt@0x30) and are covered by
+// positive/cr12_explicit_entry.ae.
+var g/cr12/flag: UInt64 = 0
+
+func cr12/Helper() : UInt64 { return 0x1111 }
+
+@entry
+func cr12/Main() : UInt64 {
+    g/cr12/flag = 0xABCD
+    return 0
+}

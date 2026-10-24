@@ -1,0 +1,90 @@
+================================================================
+aefstool 测试套件
+  可执行文件：/Users/jyld/Documents/GitHub/AethelOSDEV/Aethelium/build/output/aefstool
+  工作目录：  /var/folders/qp/1_v59j8d7ynf0dl1t4s772km0000gn/T//aefstool-tests-28461
+================================================================
+
+A. XXH3 规范一致性
+  [PASS] 启动即通过 XXH3 内建自检
+  [PASS] 固化向量表存在（525 条，含官方 xxhash 3.6.0 产出标记）
+  [PASS] 变异校验：改坏 XXH3 后测试确实 FAIL
+
+B. format -> mkpool -> mkvol -> mkdir -> cp -> ls -> cat -> rm -> fsck 往返
+  （测试镜像尺寸 = 41 MiB = info --minimal --esp-mb 34 的推导结果）
+  [PASS] format（82MB，--esp-mb 34，首个池留一半空间）
+  [PASS] format 拒绝覆盖已含 ADL 的镜像
+  [PASS] format --force 允许覆盖
+  [PASS] mkpool 追加以外一个池
+  [PASS] mkpool 拒绝重名池
+  [PASS] format 拒绝小于推导下限的尺寸
+  [PASS] mkvol 建卷 SYS（含别名）
+  [PASS] mkvol 拒绝重名卷
+  [PASS] mkdir 建枢纽 >:SYS-CORE
+  [PASS] cp 注入小文件（内联路径）
+  [PASS] cp 注入大文件（内容块路径）
+  [PASS] cp 拒绝覆盖已存在实体（无 --force）
+  [PASS] cp --force 覆盖（先写墓碑再追加）
+  [PASS] ls 列枢纽内容（--long）
+  [PASS] ls 列卷根（绝对形态 >|-池->:卷）
+  [PASS] cat 取出内联实体
+  [PASS] cat 输出内容正确
+  [PASS] rm 追加墓碑
+  [PASS] rm 不存在的实体必须失败
+  [PASS] fsck 全量检查通过
+
+C. 往返一致性：注入后取出，字节逐位相同
+  [PASS] cp --to-host 取出大文件
+  [PASS] 大文件往返字节逐位相同（20000 字节，内容块路径）
+  [PASS] 重新注入小文件
+  [PASS] cp --to-host 取出小文件
+  [PASS] 小文件往返字节逐位相同（内联路径）
+  [PASS] cp 注入 0 字节文件
+  [PASS] cp --to-host 取出 0 字节文件
+  [PASS] 0 字节文件往返一致
+
+D. 改坏一个字节：fsck 必须报错且退出码非零
+  [PASS] 已改坏池内块 1026 的一个字节（偏移 40034404）
+  [PASS] fsck 检出块尾 XXH3-32 失败并返回退出码 2
+  [PASS] fsck 明确报出块尾 XXH3-32 校验失败
+  [PASS] fsck 检出 ADL 头部校验失败并返回退出码 2
+
+D2. 盘上核心元数据逐类变异：fsck 必须全部检出（且结论与退出码一致）
+  [PASS] ADL 头部（magic 字节）：被检出（rc=2，结论=发现不一致）
+  [PASS] Anchor 副本 0（块尾校验）：被检出（rc=2，结论=发现不一致）
+  [PASS] Checkpoint（块尾校验）：被检出（rc=2，结论=发现不一致）
+  [PASS] 内容块（数据块块尾校验）：被检出（rc=2，结论=发现不一致）
+
+D3. 日志条目自身的 entry/checksum 与内容块块尾校验（P0-3c 回归）
+  [PASS] 只改坏条目的 entry/checksum（块校验重算正确）：fsck rc=2 且诊断层级正确；读取路径硬失败
+  [PASS] 只改坏条目的载荷一个字节（块校验重算正确）：fsck rc=2 且诊断层级正确；读取路径硬失败
+  [PASS] 只改坏实体引用的内容块一个字节：fsck rc=2 且诊断层级正确；读取路径硬失败
+
+E. 幂等、安全与路径语法
+  [PASS] 已废弃写法 >:SYS->:CORE 必须报错
+  [PASS] 名字含下划线必须报错
+  [PASS] 路径不以 >| 或 > 开头必须报错
+  [PASS] 不存在的卷必须报错
+  [PASS] 不存在的实体必须报错
+  [PASS] 未知命令必须报错
+  [PASS] 每条命令都有 --help
+
+F. 机器可读输出（info / dump / fsck 的 JSON 必须可被独立解析器解析）
+  [PASS] info --json 可解析
+  [PASS] dump --json 可解析且含必要字段
+  [PASS] fsck --json 可解析且结论为通过
+  [PASS] dump --json --json-output=<file> 写文件
+  [PASS] dump 输出文件非空
+
+G. bake 清单驱动批量注入
+  [PASS] format 干净镜像用于 bake
+  [PASS] mkvol 供 bake 使用
+  [PASS] bake 按清单注入 5 步
+  [PASS] bake 后 fsck 通过
+  [PASS] bake 结果可取出并核对
+  [PASS] bake 注入的实体往返字节逐位相同
+  [PASS] bake 遇到未知动作必须非零退出
+
+================================================================
+通过 61 项，失败 0 项
+全部通过
+================================================================
