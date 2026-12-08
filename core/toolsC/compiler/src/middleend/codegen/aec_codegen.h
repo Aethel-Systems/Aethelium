@@ -24,7 +24,27 @@
 #define AEC_CODEGEN_H
 
 #include "aec_parser.h"
+#include "abi_profile.h"
 #include <stdio.h>
+
+/*
+ * One unresolved call to a host symbol.  The target-format weaver owns the
+ * symbol -> stub/GOT/import translation; codegen only records the call site
+ * and the logical (dylib, symbol) pair so a hosted image can be linked by the
+ * loader at run time without a separate linker.
+ *
+ * `code_offset` is the offset of the instruction/immediate inside ActFlow
+ * (AArch64: the `bl` instruction; x86-64: the rel32 field).  `symbol` is the
+ * raw C name without the ABI symbol prefix (the weaver applies it).
+ */
+typedef struct {
+    uint32_t code_offset;
+    uint32_t rel_width;      /* 26 for AArch64 BL, 4 for x86-64 rel32 */
+    const char *symbol;
+    const char *dylib;
+} CodegenExternalCall;
+
+typedef struct CodegenRuntime CodegenRuntime;
 
 typedef struct {
     FILE *output;
@@ -48,6 +68,11 @@ typedef struct {
      * 与 `entry_point` 的区别：入口函数的偏移**可以是 0**（它是行为流的第一段），
      * 因此"偏移为 0"不能用来判断"没有入口"。.srv 的 srv/genesis 需要这个事实。 */
     int has_explicit_entry;
+
+    /* Hosted-runtime contract: set by the driver before codegen.  A NULL
+     * profile means the target is freestanding and must not emit host calls. */
+    const AetheliumAbiProfile *abi_profile;
+    CodegenRuntime *runtime;
 } CodeGenerator;
 
 /**
@@ -58,6 +83,9 @@ typedef struct {
 CodeGenerator* codegen_create(FILE *output);
 
 int codegen_set_target(CodeGenerator *gen, const char *isa, int machine_bits);
+
+/* Attach the [ABI] profile used by hosted targets. */
+void codegen_set_abi_profile(CodeGenerator *gen, const AetheliumAbiProfile *abi);
 
 /**
  * 析构代码生成器
@@ -79,5 +107,35 @@ int codegen_generate(CodeGenerator *gen, ASTNode *ast);
  * @return 错误字符串
  */
 const char* codegen_get_error(CodeGenerator *gen);
+
+/*
+ * Hosted-image helpers.
+ *
+ * `codegen_relocate_zones` re-applies every ActFlow -> ConstantTruth /
+ * PulseMemory displacement against the *final* virtual addresses chosen by a
+ * weaver.  Codegen already applied a default (contiguous) layout; this second
+ * pass is what lets a non-contiguous Mach-O / aecb layout move zones without
+ * silently breaking RIP-relative/ADR references.
+ *
+ * `code` is the ActFlow buffer (including any runtime entry stub that codegen
+ * appended).  `truth_va`/`pulse_va` are virtual addresses; pass 0 for a zone
+ * that does not exist.  Returns 0 on success, -1 on overflow/range error.
+ */
+int codegen_relocate_zones(CodeGenerator *gen, uint8_t *code, size_t code_size,
+                           uint64_t code_va, uint64_t truth_va,
+                           uint64_t pulse_va);
+
+/* Runtime entry stub offset inside ActFlow (LC_MAIN target), 0 if none. */
+uint64_t codegen_runtime_entry_offset(CodeGenerator *gen);
+
+/* User @entry function offset inside ActFlow, 0 if none. */
+uint64_t codegen_user_entry_offset(CodeGenerator *gen);
+
+/*
+ * External calls collected during codegen.  The returned array is owned by the
+ * generator and remains valid until codegen_destroy().  `count` may be NULL.
+ */
+const CodegenExternalCall *codegen_external_calls(CodeGenerator *gen,
+                                                  size_t *count);
 
 #endif /* AEC_CODEGEN_H */

@@ -1,0 +1,20 @@
+// Aethelium Linux arm64 ABI / Runtime Profile
+//
+// Used by the generic aecb weaver's ELF acceptance test.  Linux is a raw
+// syscall ABI: no dylibs, no dyld.  The numbers below are the Linux arm64
+// syscall table entries for write(2) and exit(2).
+
+> [ABI] : \linux/arm64
+
+[Pointer/Size]:  [8]
+[Stack/Align]:   [16]
+[Symbol/Prefix]: []
+
+[Runtime/Entry]: [call]
+[Runtime/Write]: [syscall, number=64, fd=1]
+[Runtime/Exit]:  [syscall, number=93]
+
+[Syscall/Instruction]: [svc]
+[Syscall/Number/Register]: [x16]
+[Syscall/Argument/Registers]: [x0, x1, x2, x3, x4, x5]
+[Syscall/Return/Register]: [x0]

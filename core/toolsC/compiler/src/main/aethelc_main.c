@@ -48,8 +48,10 @@
 #include "semantic_checker.h"
 #include "../frontend/import_resolver.h"
 #include "../frontend/aecf_parser.h"
+#include "abi_profile.h"
 #include "../frontend/abi_table.h"
 #include <libgen.h>
+#include <unistd.h>
 #include "aec_codegen.h"
 #include "let_gen.h"
 #include "let_weaver_bridge.h"
@@ -64,6 +66,7 @@
 #include "../formats/common/format_common.h"
 #include "../formats/efi/pe.h"
 #include "../formats/macho/macho_weaver.h"
+#include "macho_exec.h"
 #include "../formats/im4p/im4p_generator.h"
 #include "../middleend/builtin_print.h"
 #include <stdio.h>
@@ -106,6 +109,7 @@
  * It is a distinct compiler target only so that the extension can be sniffed,
  * reported, and asserted. */
 #define FORMAT_AEB  13
+#define FORMAT_MACOS 14      /* macOS arm64 dynamic MH_EXECUTE (libSystem/dyld) */
 
 #define EXE_PORTAL_IAT_MARK_NTWRITEFILE               0x11F1E1A1U
 #define EXE_PORTAL_IAT_MARK_NTTERMINATEPROCESS        0x22F2E2A2U
@@ -227,6 +231,36 @@ static const ExeImportPatchSpec g_exe_import_patch_specs[] = {
     { EXE_IMPORT_USER32, "BringWindowToTop", EXE_HOST_IAT_MARK_BRINGWINDOWTOTOP, 1 },
     { EXE_IMPORT_USER32, "GetSystemMetrics", EXE_HOST_IAT_MARK_GETSYSTEMMETRICS, 1 }
 };
+
+static const char *g_argv0 = "aethelc";
+
+/* Locate a compiler-shipped .ae module (core/runtime/...) using the same
+ * installation-relative search order as the ABI profiles. */
+static int resolve_tool_ae_file(const char *relative, char *out, size_t out_size) {
+    const char *env = getenv("AETHELIUM_RUNTIME_DIR");
+    char candidate[1024];
+    char exe_dir[1024];
+    char *slash;
+    if (!relative || !out || out_size == 0) return -1;
+    if (env && env[0]) {
+        snprintf(candidate, sizeof(candidate), "%s/%s", env, relative);
+        if (access(candidate, R_OK) == 0) { snprintf(out, out_size, "%s", candidate); return 0; }
+    }
+    snprintf(candidate, sizeof(candidate), "core/%s", relative);
+    if (access(candidate, R_OK) == 0) { snprintf(out, out_size, "%s", candidate); return 0; }
+    snprintf(candidate, sizeof(candidate), "%s", relative);
+    if (access(candidate, R_OK) == 0) { snprintf(out, out_size, "%s", candidate); return 0; }
+    if (g_argv0 && g_argv0[0]) {
+        snprintf(exe_dir, sizeof(exe_dir), "%s", g_argv0);
+        slash = strrchr(exe_dir, '/');
+        if (slash) *slash = '\0'; else snprintf(exe_dir, sizeof(exe_dir), ".");
+        snprintf(candidate, sizeof(candidate), "%s/../../core/%s", exe_dir, relative);
+        if (access(candidate, R_OK) == 0) { snprintf(out, out_size, "%s", candidate); return 0; }
+        snprintf(candidate, sizeof(candidate), "%s/../share/aethelium/%s", exe_dir, relative);
+        if (access(candidate, R_OK) == 0) { snprintf(out, out_size, "%s", candidate); return 0; }
+    }
+    return -1;
+}
 
 static int create_temp_file_path(char *path_out, size_t path_out_sz, const char *prefix) {
     if (!path_out || path_out_sz == 0 || !prefix) {
@@ -750,6 +784,7 @@ typedef struct {
     const char *emit_format;    /* --emit override */
     int machine_bits;           /* 16/32/64 */
     const char *isa;            /* x86|x86_64|aarch64 */
+    int isa_explicit;           /* user/AECF selected an ISA, not the default */
     int bin_flat;               /* --bin-flat */
     int bin_with_map;           /* --bin-with-map */
     const char *bin_entry;      /* --bin-entry <offset|symbol> */
@@ -1021,7 +1056,7 @@ static void print_usage(const char *prog) {
     fprintf(stderr, "  Dump:    %s /dump-reloc-dna:<input.let> [/o:<output.txt>]\n", prog);
     fprintf(stderr, "  ISO:     %s /iso /o:<output.iso> /kernel:<kernel> /efi:<boot.efi> [/size:<MB>]\n", prog);
     fprintf(stderr, "\nOutput Formats:\n");
-    fprintf(stderr, "  /emit:<aetb|let|aki|srv|hda|efi|pe|exe|bin|rom|macho|im4p|wsys>\n");
+    fprintf(stderr, "  /emit:<aetb|let|aki|srv|hda|efi|pe|exe|bin|rom|macho|macos|im4p|wsys>\n");
     fprintf(stderr, "\nBare-metal Mach-O (Apple Silicon) Options:\n");
     fprintf(stderr, "  /emit:macho         Generate bare-metal Mach-O firmware image\n");
     fprintf(stderr, "  /base:<address>     Physical load address (default: 0x800000000)\n");
@@ -1073,7 +1108,7 @@ static void print_usage(const char *prog) {
     fprintf(stderr, "  Dump:    %s --dump-reloc-dna <input.let> [-o <output.txt>]\n", prog);
     fprintf(stderr, "  ISO:     %s --iso -o <output.iso> --kernel <kernel> --efi <boot.efi> [--size <MB>]\n", prog);
     fprintf(stderr, "\nOutput Formats:\n");
-    fprintf(stderr, "  --emit aetb|aeb|let|aki|srv|hda|efi|pe|exe|bin|rom|macho|im4p|wsys\n");
+    fprintf(stderr, "  --emit aetb|aeb|let|aki|srv|hda|efi|pe|exe|bin|rom|macho|macos|im4p|wsys\n");
     fprintf(stderr, "                       aeb = standalone loadable AETB core (D-45; byte-identical to aetb)\n");
     fprintf(stderr, "\nICC / ABI Options:\n");
     fprintf(stderr, "  --dump-abi-prelude <path|->  Write the embedded ABI prelude (single ABI source) and exit\n");
@@ -1244,7 +1279,7 @@ static int parse_args(int argc, char **argv, CompilerOptions *opts) {
             if (strcmp(fmt, "aetb") == 0 || strcmp(fmt, "let") == 0 || strcmp(fmt, "aki") == 0 ||
                 strcmp(fmt, "efi") == 0 || strcmp(fmt, "uefi_app") == 0 || strcmp(fmt, "pe") == 0 ||
                 strcmp(fmt, "hda") == 0 || strcmp(fmt, "srv") == 0 || strcmp(fmt, "bin") == 0 ||
-                strcmp(fmt, "rom") == 0 || strcmp(fmt, "macho") == 0 || strcmp(fmt, "im4p") == 0 || strcmp(fmt, "exe") == 0 || strcmp(fmt, "wsys") == 0) {
+                strcmp(fmt, "rom") == 0 || strcmp(fmt, "macho") == 0 || strcmp(fmt, "macos") == 0 || strcmp(fmt, "im4p") == 0 || strcmp(fmt, "exe") == 0 || strcmp(fmt, "wsys") == 0) {
                 opts->output_format = fmt;
                 opts->emit_format = fmt;
             } else {
@@ -1259,6 +1294,7 @@ static int parse_args(int argc, char **argv, CompilerOptions *opts) {
             opts->machine_bits = atoi(argv[i] + 14);
         } else if (strncmp(argv[i], "/isa:", 5) == 0) {
             opts->isa = argv[i] + 5;
+            opts->isa_explicit = 1;
         } else if (strncmp(argv[i], "/bin-entry:", 11) == 0) {
             opts->bin_entry = argv[i] + 11;
             if (parse_u64(opts->bin_entry, &opts->bin_entry_offset) == 0) {
@@ -1391,7 +1427,7 @@ static int parse_args(int argc, char **argv, CompilerOptions *opts) {
                 if (strcmp(fmt, "aetb") == 0 || strcmp(fmt, "let") == 0 || strcmp(fmt, "aki") == 0 ||
                     strcmp(fmt, "efi") == 0 || strcmp(fmt, "uefi_app") == 0 || strcmp(fmt, "pe") == 0 ||
                     strcmp(fmt, "hda") == 0 || strcmp(fmt, "srv") == 0 || strcmp(fmt, "bin") == 0 ||
-                    strcmp(fmt, "rom") == 0 || strcmp(fmt, "macho") == 0 || strcmp(fmt, "im4p") == 0 || strcmp(fmt, "exe") == 0 || strcmp(fmt, "wsys") == 0 ||
+                    strcmp(fmt, "rom") == 0 || strcmp(fmt, "macho") == 0 || strcmp(fmt, "macos") == 0 || strcmp(fmt, "im4p") == 0 || strcmp(fmt, "exe") == 0 || strcmp(fmt, "wsys") == 0 ||
                     strcmp(fmt, "aeb") == 0) {
                     opts->output_format = fmt;
                     opts->emit_format = fmt;
@@ -1411,6 +1447,7 @@ static int parse_args(int argc, char **argv, CompilerOptions *opts) {
         } else if (strcmp(argv[i], "--isa") == 0) {
             if (i + 1 < argc) {
                 opts->isa = argv[++i];
+                opts->isa_explicit = 1;
                 if (strcmp(opts->isa, "x86") != 0 &&
                     strcmp(opts->isa, "x86_64") != 0 &&
                     strcmp(opts->isa, "aarch64") != 0) {
@@ -2037,6 +2074,7 @@ static int run_compiler(CompilerOptions *opts) {
         else if (strcmp(opts->emit_format, "bin") == 0) target_format = FORMAT_BIN;
         else if (strcmp(opts->emit_format, "rom") == 0) target_format = FORMAT_ROM;
         else if (strcmp(opts->emit_format, "macho") == 0) target_format = FORMAT_MACHO;
+        else if (strcmp(opts->emit_format, "macos") == 0) target_format = FORMAT_MACOS;
         else if (strcmp(opts->emit_format, "im4p") == 0) target_format = FORMAT_IM4P;
         else if (strcmp(opts->emit_format, "wsys") == 0) target_format = FORMAT_WSYS;
         else if (strcmp(opts->emit_format, "aeb") == 0) target_format = FORMAT_AEB;
@@ -2063,12 +2101,76 @@ static int run_compiler(CompilerOptions *opts) {
         target_format = FORMAT_ROM;
     } else if (strstr(output_file, ".macho") != NULL) {
         target_format = FORMAT_MACHO;
+    } else if (strstr(output_file, ".macos") != NULL) {
+        target_format = FORMAT_MACOS;
     } else if (strstr(output_file, ".im4p") != NULL) {
         target_format = FORMAT_IM4P;
     } else if (strstr(output_file, ".sys") != NULL || strstr(output_file, ".SYS") != NULL) {
         target_format = FORMAT_WSYS;
     }
     
+    AetheliumAbiProfile abi_profile;
+    int have_abi_profile = 0;
+    memset(&abi_profile, 0, sizeof(abi_profile));
+    if (target_format == FORMAT_MACOS) {
+        char abi_path[1024];
+        char abi_err[512];
+        if (opts->isa_explicit && strcmp(opts->isa, "aarch64") != 0) {
+            fprintf(stderr, "Error: --format macos currently supports aarch64 only "
+                            "(requested isa=%s)\n", opts->isa ? opts->isa : "?");
+            return 1;
+        }
+        if (opts->machine_bits != 64) {
+            fprintf(stderr, "Error: --format macos requires --machine-bits 64\n");
+            return 1;
+        }
+        /* The macOS native emitter consumes the [ABI] profile for every host
+         * service (write/exit/entry).  The layout stays native; the ABI is data. */
+        opts->isa = "aarch64";
+        opts->machine_bits = 64;
+        if (aethel_abi_profile_resolve_path("darwin-arm64.aecb", g_argv0,
+                                            abi_path, sizeof(abi_path)) != 0) {
+            fprintf(stderr, "Error: cannot locate ABI profile 'darwin-arm64.aecb' "
+                            "(set AETHELIUM_ABI_DIR or install core/abi)\n");
+            return 1;
+        }
+        if (aethel_abi_profile_load(abi_path, &abi_profile, abi_err, sizeof(abi_err)) != 0) {
+            fprintf(stderr, "Error: invalid ABI profile: %s\n", abi_err);
+            return 1;
+        }
+        have_abi_profile = 1;
+        if (opts->verbose) {
+            printf("[INFO] ABI profile: %s (%s)\n", abi_profile.name, abi_path);
+        }
+        /* Prepend the Darwin runtime module so its Runtime/... wrappers are
+         * visible to the user unit.  It contains only extern declarations and
+         * constants; unused wrappers are removed by DCE. */
+        {
+            char runtime_path[1024];
+            if (resolve_tool_ae_file("runtime/darwin.ae", runtime_path, sizeof(runtime_path)) == 0) {
+                int already = 0;
+                for (int ri = 0; ri < opts->input_count; ri++) {
+                    const char *base = strrchr(opts->input_files[ri], '/');
+                    base = base ? base + 1 : opts->input_files[ri];
+                    if (strcmp(base, "darwin.ae") == 0) { already = 1; break; }
+                }
+                if (!already && opts->input_count > 0) {
+                    if (opts->input_count < MAX_INPUT_FILES) {
+                        for (int ri = opts->input_count; ri > 0; ri--) {
+                            opts->input_files[ri] = opts->input_files[ri - 1];
+                        }
+                        opts->input_files[0] = strdup(runtime_path);
+                        opts->input_count++;
+                        if (opts->verbose) {
+                            printf("[INFO] Darwin runtime prelude: %s\n", runtime_path);
+                        }
+                    }
+                }
+            } else if (opts->verbose) {
+                printf("[INFO] Darwin runtime module not found; user externs are required\n");
+            }
+        }
+    }
     if (opts->verbose) {
         const char *fmt_name = "AETB";
         switch (target_format) {
@@ -2082,6 +2184,7 @@ static int run_compiler(CompilerOptions *opts) {
             case FORMAT_BIN: fmt_name = "BIN"; break;
             case FORMAT_ROM: fmt_name = "ROM (Flash Image)"; break;
             case FORMAT_MACHO: fmt_name = "Mach-O (Bare-metal Apple Silicon)"; break;
+            case FORMAT_MACOS: fmt_name = "Mach-O (macOS arm64 dynamic executable)"; break;
             case FORMAT_IM4P: fmt_name = "IM4P (Image4 Payload for iBoot)"; break;
             case FORMAT_WSYS: fmt_name = "WSYS (Windows Kernel Driver)"; break;
             case FORMAT_AEB: fmt_name = "AEB (standalone loadable AETB core; D-45)"; break;
@@ -2099,6 +2202,7 @@ static int run_compiler(CompilerOptions *opts) {
          target_format == FORMAT_BIN ||
          target_format == FORMAT_ROM ||
          target_format == FORMAT_MACHO ||
+         target_format == FORMAT_MACOS ||
          target_format == FORMAT_IM4P) &&
         strcmp(opts->mode, "architect") != 0) {
         effective_mode = "architect";
@@ -2214,12 +2318,19 @@ static int run_compiler(CompilerOptions *opts) {
     }
     
     /* 设置编译目标格式（用于print()机器码生成）*/
+    if (have_abi_profile) {
+        codegen_set_abi_profile(gen, &abi_profile);
+    }
     gen->target_format = target_format;
     gen->use_uefi = (target_format == FORMAT_EFI || target_format == FORMAT_PE);
     gen->use_syscall = (target_format == FORMAT_AETB || target_format == FORMAT_AEB ||
                         target_format == FORMAT_AKI || 
                         target_format == FORMAT_SRV || target_format == FORMAT_HDA ||
                         target_format == FORMAT_ROM);
+    if (target_format == FORMAT_MACOS) {
+        gen->use_syscall = 0;
+        gen->use_uefi = 0;
+    }
     if (opts->entry_point && opts->entry_point[0] != '\0' && strcmp(opts->entry_point, "main") != 0) {
         gen->entry_point_name = opts->entry_point;
     }
@@ -2505,7 +2616,13 @@ static int run_compiler(CompilerOptions *opts) {
     /* E-0.4: capture the entry fact before the generator is destroyed. */
     int codegen_has_entry = gen->has_explicit_entry;
 
-    codegen_destroy(gen);
+    /* Hosted weavers (macOS now, aecb later) still need the codegen record
+     * (external calls + zone fixups) after ActFlow is extracted.  Keep the
+     * generator alive until the format emitter has run. */
+    if (target_format != FORMAT_MACOS) {
+        codegen_destroy(gen);
+        gen = NULL;
+    }
     
     /* 从临时文件读取编译的二进制数据 */
     fseek(temp_output, 0, SEEK_END);
@@ -2913,6 +3030,32 @@ static int run_compiler(CompilerOptions *opts) {
             printf("[INFO] Mach-O firmware image generated successfully\n");
         }
     }
+    else if (target_format == FORMAT_MACOS) {
+        char macho_err[512];
+        if (opts->verbose) {
+            printf("[INFO] 生成 macOS arm64 动态可执行文件: %s\n", output_file);
+        }
+        if (!have_abi_profile) {
+            fprintf(stderr, "Error: macOS target requires an [ABI] profile\n");
+            free(binary_data);
+            return 1;
+        }
+        macho_err[0] = '\0';
+        format_result = macho_exec_emit(gen,
+                                        code, code_size,
+                                        mirror_data, mirror_size,
+                                        constant_data, constant_size,
+                                        pulse_mem_sz,
+                                        output_file,
+                                        opts->verbose,
+                                        macho_err, sizeof(macho_err));
+        codegen_destroy(gen);
+        gen = NULL;
+        if (format_result != 0) {
+            fprintf(stderr, "Error: macOS Mach-O emission failed: %s\n",
+                    macho_err[0] ? macho_err : "<unknown>");
+        }
+    }
     else if (target_format == FORMAT_IM4P) {
         if (opts->verbose) {
             printf("[INFO] 生成 IM4P Image4 容器（iBoot）: %s\n", output_file);
@@ -3050,6 +3193,7 @@ static int run_compiler(CompilerOptions *opts) {
 }
 
 int main(int argc, char **argv) {
+    if (argc > 0 && argv[0]) g_argv0 = argv[0];
     CompilerOptions opts = {0}; // [修改后] 安全地初始化全部字段为0或NULL
 
     if (parse_args(argc, argv, &opts) != 0) {
@@ -3073,6 +3217,7 @@ int main(int argc, char **argv) {
             }
             if (aecf.isa && strcmp(opts.isa, "x86") == 0) {
                 opts.isa = aecf.isa;
+                opts.isa_explicit = 1;
             }
             if (aecf.machine_bits > 0) {
                 opts.machine_bits = aecf.machine_bits;

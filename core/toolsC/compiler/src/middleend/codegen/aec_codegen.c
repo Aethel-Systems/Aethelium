@@ -33,6 +33,7 @@
 #include "../../frontend/abi_table.h"
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <stdarg.h>
 #include <stdint.h>
 #include <limits.h>
@@ -55,6 +56,7 @@
 #define MC_TF_SRV  2
 #define MC_TF_HDA  3
 #define MC_TF_AEB  13
+#define MC_TF_MACOS 14
 
 #define EXE_PORTAL_STACK_FRAME_SIZE 0x80
 #define EXE_PORTAL_SLOT_NTWRITEFILE 0x00
@@ -1810,6 +1812,244 @@ typedef struct {
     size_t disp_off;
 } McFuncAddrFixup;
 
+/* -------------------------------------------------------------------------
+ * Hosted-runtime bookkeeping (macOS dynamic Mach-O today; aecb later).
+ *
+ * Codegen is the only layer that knows where ActFlow references a truth or
+ * pulse cell, and where a call to an external symbol is.  A hosted weaver
+ * needs those byte offsets *after* it has chosen final zone addresses.  The
+ * records below are the contract between the two halves.  They are copied out
+ * of McCtx before it is freed; the strings are owned by CodegenRuntime.
+ * ------------------------------------------------------------------------- */
+typedef struct {
+    char *name;      /* Aethelium declaration name */
+    char *symbol;    /* C symbol without ABI prefix */
+    char *dylib;     /* logical dylib name, usually "System" */
+} McExternDecl;
+
+typedef struct {
+    uint64_t code_off;
+    uint64_t target_off;  /* truth/pulse buffer offset */
+    int is_pulse;
+} McZoneFixup;
+
+struct CodegenRuntime {
+    const AetheliumAbiProfile *abi;
+
+    McExternDecl *externs;
+    size_t extern_count;
+    size_t extern_cap;
+
+    CodegenExternalCall *calls;
+    size_t call_count;
+    size_t call_cap;
+
+    McZoneFixup *zone_fixups;
+    size_t zone_fixup_count;
+    size_t zone_fixup_cap;
+
+    uint64_t code_size;
+    uint64_t mirror_size;
+    uint64_t truth_size;
+    uint64_t pulse_size;
+    uint64_t user_entry_offset;
+    uint64_t runtime_entry_offset;
+    int has_runtime_entry;
+};
+
+static void codegen_runtime_free(CodegenRuntime *rt) {
+    size_t i;
+    if (!rt) return;
+    for (i = 0; i < rt->extern_count; i++) {
+        free(rt->externs[i].name);
+        free(rt->externs[i].symbol);
+        free(rt->externs[i].dylib);
+    }
+    free(rt->externs);
+    for (i = 0; i < rt->call_count; i++) {
+        free((void *)rt->calls[i].symbol);
+        free((void *)rt->calls[i].dylib);
+    }
+    free(rt->calls);
+    free(rt->zone_fixups);
+    free(rt);
+}
+
+static CodegenRuntime *codegen_runtime_create(void) {
+    CodegenRuntime *rt = (CodegenRuntime *)calloc(1, sizeof(CodegenRuntime));
+    return rt;
+}
+
+static McExternDecl *codegen_runtime_find_extern(CodegenRuntime *rt, const char *name) {
+    size_t i;
+    if (!rt || !name) return NULL;
+    for (i = 0; i < rt->extern_count; i++) {
+        if (rt->externs[i].name && strcmp(rt->externs[i].name, name) == 0) {
+            return &rt->externs[i];
+        }
+    }
+    return NULL;
+}
+
+static int codegen_runtime_add_extern(CodegenRuntime *rt, const char *name,
+                                      const char *symbol, const char *dylib) {
+    McExternDecl *grown;
+    McExternDecl *e;
+    if (!rt || !name || !symbol || !dylib) return -1;
+    if (codegen_runtime_find_extern(rt, name)) return 0;
+    if (rt->extern_count >= rt->extern_cap) {
+        size_t cap = rt->extern_cap ? rt->extern_cap * 2 : 16;
+        grown = (McExternDecl *)realloc(rt->externs, cap * sizeof(McExternDecl));
+        if (!grown) return -1;
+        rt->externs = grown;
+        rt->extern_cap = cap;
+    }
+    e = &rt->externs[rt->extern_count];
+    memset(e, 0, sizeof(*e));
+    e->name = strdup(name);
+    e->symbol = strdup(symbol);
+    e->dylib = strdup(dylib);
+    if (!e->name || !e->symbol || !e->dylib) {
+        free(e->name); free(e->symbol); free(e->dylib);
+        return -1;
+    }
+    rt->extern_count++;
+    return 0;
+}
+
+static int codegen_runtime_add_call(CodegenRuntime *rt, uint32_t code_off,
+                                    uint32_t rel_width, const char *symbol,
+                                    const char *dylib) {
+    CodegenExternalCall *grown;
+    CodegenExternalCall *c;
+    if (!rt || !symbol) return -1;
+    if (rt->call_count >= rt->call_cap) {
+        size_t cap = rt->call_cap ? rt->call_cap * 2 : 32;
+        grown = (CodegenExternalCall *)realloc(rt->calls, cap * sizeof(CodegenExternalCall));
+        if (!grown) return -1;
+        rt->calls = grown;
+        rt->call_cap = cap;
+    }
+    c = &rt->calls[rt->call_count];
+    c->code_offset = code_off;
+    c->rel_width = rel_width;
+    c->symbol = strdup(symbol ? symbol : "");
+    c->dylib = strdup(dylib ? dylib : "System");
+    if (!c->symbol || !c->dylib) {
+        free((void *)c->symbol); free((void *)c->dylib);
+        return -1;
+    }
+    rt->call_count++;
+    return 0;
+}
+
+static int codegen_runtime_add_zone_fixup(CodegenRuntime *rt, uint64_t code_off,
+                                          uint64_t target_off, int is_pulse) {
+    McZoneFixup *grown;
+    if (!rt) return -1;
+    if (rt->zone_fixup_count >= rt->zone_fixup_cap) {
+        size_t cap = rt->zone_fixup_cap ? rt->zone_fixup_cap * 2 : 32;
+        grown = (McZoneFixup *)realloc(rt->zone_fixups, cap * sizeof(McZoneFixup));
+        if (!grown) return -1;
+        rt->zone_fixups = grown;
+        rt->zone_fixup_cap = cap;
+    }
+    rt->zone_fixups[rt->zone_fixup_count].code_off = code_off;
+    rt->zone_fixups[rt->zone_fixup_count].target_off = target_off;
+    rt->zone_fixups[rt->zone_fixup_count].is_pulse = is_pulse;
+    rt->zone_fixup_count++;
+    return 0;
+}
+
+/* Parse @link(dylib: \System, symbol: \write) into its two fields. */
+static int mc_parse_link_attribute(const char *attr, char *dylib, size_t dylib_size,
+                                   char *symbol, size_t symbol_size) {
+    const char *open;
+    const char *p;
+    if (!attr || !dylib || !symbol || dylib_size == 0 || symbol_size == 0) return -1;
+    if (strncasecmp(attr, "@link", 5) != 0) return -1;
+    dylib[0] = '\0';
+    symbol[0] = '\0';
+    open = strchr(attr, '(');
+    if (!open) return 0; /* @link with no arguments: defaults apply */
+    p = open + 1;
+    while (*p && *p != ')') {
+        const char *comma = strchr(p, ',');
+        const char *end = comma ? comma : p + strlen(p);
+        const char *sep = NULL;
+        const char *q;
+        for (q = p; q < end; q++) {
+            if (*q == ':' || *q == '=') { sep = q; break; }
+        }
+        if (sep) {
+            const char *k0 = p;
+            const char *k1 = sep;
+            const char *v0 = sep + 1;
+            const char *v1 = end;
+            char key[32];
+            size_t kn;
+            while (k0 < k1 && isspace((unsigned char)*k0)) k0++;
+            while (k1 > k0 && isspace((unsigned char)k1[-1])) k1--;
+            while (v0 < v1 && isspace((unsigned char)*v0)) v0++;
+            while (v1 > v0 && (isspace((unsigned char)v1[-1]) || v1[-1] == ')')) v1--;
+            kn = (size_t)(k1 - k0);
+            if (kn >= sizeof(key)) kn = sizeof(key) - 1;
+            memcpy(key, k0, kn);
+            key[kn] = '\0';
+            if (v0 < v1 && *v0 == '\\') v0++;
+            while (v0 < v1 && isspace((unsigned char)*v0)) v0++;
+            if (strcasecmp(key, "dylib") == 0) {
+                size_t n = (size_t)(v1 - v0);
+                if (n >= dylib_size) n = dylib_size - 1;
+                memcpy(dylib, v0, n);
+                dylib[n] = '\0';
+            } else if (strcasecmp(key, "symbol") == 0) {
+                size_t n = (size_t)(v1 - v0);
+                if (n >= symbol_size) n = symbol_size - 1;
+                memcpy(symbol, v0, n);
+                symbol[n] = '\0';
+            }
+        }
+        p = comma ? comma + 1 : end;
+    }
+    return 0;
+}
+
+static int codegen_collect_externs(CodeGenerator *gen, ASTNode *ast) {
+    int i;
+    if (!gen || !gen->runtime || !ast) return 0;
+    for (i = 0; i < ast->data.program.decl_count; i++) {
+        ASTNode *decl = ast->data.program.declarations[i];
+        const char *name;
+        char dylib[128];
+        char symbol[AETHEL_ABI_SYMBOL_MAX];
+        int a;
+        if (!decl || decl->type != AST_FUNC_DECL || !decl->data.func_decl.is_extern) continue;
+        name = decl->data.func_decl.name;
+        if (!name) continue;
+        snprintf(dylib, sizeof(dylib), "System");
+        snprintf(symbol, sizeof(symbol), "%s", name);
+        for (a = 0; a < decl->data.func_decl.attr_count; a++) {
+            if (decl->data.func_decl.attributes[a] &&
+                strncasecmp(decl->data.func_decl.attributes[a], "@link", 5) == 0) {
+                char parsed_dylib[128];
+                char parsed_symbol[AETHEL_ABI_SYMBOL_MAX];
+                if (mc_parse_link_attribute(decl->data.func_decl.attributes[a],
+                                            parsed_dylib, sizeof(parsed_dylib),
+                                            parsed_symbol, sizeof(parsed_symbol)) == 0) {
+                    if (parsed_dylib[0]) snprintf(dylib, sizeof(dylib), "%s", parsed_dylib);
+                    if (parsed_symbol[0]) snprintf(symbol, sizeof(symbol), "%s", parsed_symbol);
+                }
+            }
+        }
+        if (codegen_runtime_add_extern(gen->runtime, name, symbol, dylib) != 0) {
+            snprintf(gen->error, sizeof(gen->error), "out of memory collecting extern '%s'", name);
+            return -1;
+        }
+    }
+    return 0;
+}
+
 typedef struct {
     AETBGenerator *aetb;
     McBuf code;                     /* 存放 ActFlow 机器码 */
@@ -1889,6 +2129,8 @@ typedef struct {
      * failure return; this flag lets the emitter refuse to write an artifact at
      * all instead of rounding a rejected type up to 8 bytes. */
     int type_name_error;
+    /* Hosted-runtime bookkeeping owned by CodeGenerator. */
+    CodegenRuntime *runtime;
 } McCtx;
 /* ---------------- 替换结束 ---------------- */
 
@@ -4763,6 +5005,35 @@ static int mc_emit_call_target(McCtx *ctx, const char *target) {
     return mc_ctx_add_call_fixup(ctx, target, off, rel_width);
 }
 
+/* Emit a call to an unresolved host symbol and record it for the weaver.
+ *
+ * Unlike `mc_emit_call_target`, this does not go through `mc_resolve_calls`:
+ * the ABI runtime (print/exit) knows the symbol is external by construction.
+ * The instruction's displacement is left zero; the target-format weaver patches
+ * it once the stub/GOT addresses are known. */
+static int mc_emit_external_call(McCtx *ctx, const char *symbol, const char *dylib) {
+    size_t off;
+    if (!ctx || !ctx->runtime || !symbol) return -1;
+    if (mc_is_aarch64(ctx)) {
+        off = ctx->code.size;
+        if (mc_emit_a64_insn(&ctx->code, a64_insn_bl(0)) != 0) return -1;
+        return codegen_runtime_add_call(ctx->runtime, (uint32_t)off, 26, symbol, dylib);
+    }
+    if (ctx->machine_bits != 64) return -1; /* hosted x86-64 only for now */
+    if (mc_emit_u8(&ctx->code, 0xE8) != 0) return -1;
+    off = ctx->code.size;
+    if (mc_emit_u32(&ctx->code, 0) != 0) return -1;
+    return codegen_runtime_add_call(ctx->runtime, (uint32_t)off, 4, symbol, dylib);
+}
+
+/* Runtime service names are profile data, never compiler constants. */
+static const char *mc_runtime_write_symbol(const McCtx *ctx) {
+    return (ctx && ctx->runtime && ctx->runtime->abi) ? ctx->runtime->abi->write.symbol : NULL;
+}
+static const char *mc_runtime_write_dylib(const McCtx *ctx) {
+    return (ctx && ctx->runtime && ctx->runtime->abi) ? ctx->runtime->abi->write.dylib : NULL;
+}
+
 static int mc_emit_vmovdqu_ymm_from_rax(McCtx *ctx, int vec_reg_id) {
     uint8_t modrm;
     if (!ctx || !mc_is_x64(ctx) || vec_reg_id < 0 || vec_reg_id > 7) return -1;
@@ -5000,7 +5271,8 @@ typedef enum {
     MC_PRINT_MODE_RAW = 1,
     MC_PRINT_MODE_UEFI = 2,
     MC_PRINT_MODE_EXE_PORTAL = 3,
-    MC_PRINT_MODE_WSYS_DBGPRINT = 4
+    MC_PRINT_MODE_WSYS_DBGPRINT = 4,
+    MC_PRINT_MODE_DARWIN = 5
 } McPrintMode;
 
 typedef struct {
@@ -5367,6 +5639,7 @@ static McPrintMode mc_select_print_mode(const McCtx *ctx) {
     /* UEFI/PE targets must never emit syscall-based print stubs. */
     if (ctx->target_format == FORMAT_EXE) return MC_PRINT_MODE_EXE_PORTAL;
     if (ctx->target_format == FORMAT_WSYS) return MC_PRINT_MODE_WSYS_DBGPRINT;
+    if (ctx->target_format == MC_TF_MACOS) return MC_PRINT_MODE_DARWIN;
     if (ctx->target_format == 4 || ctx->target_format == 7) return MC_PRINT_MODE_UEFI;
     if (ctx->current_func_is_efi) return MC_PRINT_MODE_UEFI;
     /* ROM firmware uses raw hardware output (VGA/COM) */
@@ -5504,7 +5777,7 @@ static int mc_emit_syscall_print_call(McCtx *ctx) {
      *   48 B8 <imm64>      mov rax, "Sys/AudW"
      *   0F 05              syscall
      *
-     * 架构师现实由装载期织造把这个调用点覆写成一条裸 CALL（T3.5），调用语义不变。
+     * 这是普通 EightCC 调用点；ICCFSH 由源码显式选择，不由装载器覆写。
      * ======================================================================== */
     if (ctx->machine_bits == 16 || ctx->machine_bits == 32) {
         /* 非 AethelOS 目标（16/32 位平面二进制）保留旧的整型号路径：ICC 矩阵是
@@ -6423,6 +6696,27 @@ static int mc_emit_print_buffer(McCtx *ctx, McPrintMode mode, const uint8_t *buf
             /* 4. 清理栈帧 */
             if (mc_emit_a64_insn(&ctx->code, a64_insn_add_imm(31, 31, 16)) != 0) return -1;
             return 0;
+        }
+        if (mode == MC_PRINT_MODE_DARWIN) {
+            const char *ws = mc_runtime_write_symbol(ctx);
+            const char *wd = mc_runtime_write_dylib(ctx);
+            if (!ws || !wd) {
+                mc_error(ctx, NULL, "no ABI write service in the active [ABI] profile");
+                return -1;
+            }
+            /* Darwin `write(int fd, const void *buf, size_t n)`: x0=fd, x1=buf,
+             * x2=n.  The integer-formatting helpers pass their buffer in x0
+             * with buf==NULL; that path is not wired to Darwin yet. */
+            if (!buf) {
+                mc_error(ctx, NULL, "runtime integer print is not implemented for the Darwin ABI");
+                return -1;
+            }
+            if (len == 0) return 0; /* an empty literal is a no-op; the newline is separate */
+            if (mc_emit_embed_blob_and_lea_reg(ctx, buf, len, 1) != 0) return -1; /* x1 */
+            if (len > 0xFFFFFFFFu) return -1;
+            if (mc_emit_mov_esi_imm32(ctx, (uint32_t)len) != 0) return -1; /* x2 */
+            if (mc_emit_mov_acc_imm(ctx, (int64_t)ctx->runtime->abi->write.fd) != 0) return -1; /* x0 */
+            return mc_emit_external_call(ctx, ws, wd);
         }
         if (mode != MC_PRINT_MODE_SYSCALL) return -1;
         if (mc_emit_embed_blob_and_lea_reg(ctx, buf, len, 1) != 0) return -1; /* x1 */
@@ -7590,6 +7884,34 @@ static int mc_emit_hw_isa_param_call(McCtx *ctx,
      * 调用约定：目标线性地址先由 mc_emit_expr 计算装载至 RAX，
      * EDX:EAX 由调用方预先装载请求功能掩码（xsave 系列）
      * ================================================================= */
+    /* XSAVE64/XRSTOR64 [RBX]：调用方把目标地址表达式交给本内联序列。
+     * 与上面的 [RAX] 版本不同，这里在计算完指针后把它搬到 RBX，再把
+     * EDX:EAX 装成全功能掩码，最后发射 [RBX]。XSAVE 的掩码占用 EDX:EAX，
+     * 因此指针不能留在 RAX —— 这是 AVX/AVX-512 上下文落盘的硬约束。 */
+    if (strcmp(op, "xsave64/any") == 0 || strcmp(op, "xrstor64/any") == 0 ||
+        strcmp(op, "xsave64/all") == 0 || strcmp(op, "xrstor64/all") == 0) {
+        if (operand_count != 1 || !operands || !operands[0]) return -1;
+        if (mc_emit_expr(ctx, operands[0]) != 0) return -1;
+        /* mov rbx, rax */
+        if (mc_emit_u8(&ctx->code, 0x48) != 0) return -1;
+        if (mc_emit_u8(&ctx->code, 0x89) != 0) return -1;
+        if (mc_emit_u8(&ctx->code, 0xC3) != 0) return -1;
+        /* EDX:EAX = XCR0 子集：/any 只覆盖 x87/SSE/AVX (0x7)；
+         * /all 覆盖 AVX-512 位 (0xE7)。绝不能使用 ~0（保留位 #GP）。 */
+        if (mc_emit_u8(&ctx->code, 0xB8) != 0) return -1;
+        uint32_t mask = (strstr(op, "/all") != NULL) ? 0xE7u : 0x7u;
+        if (mc_emit_u32(&ctx->code, mask) != 0) return -1;
+        if (mc_emit_u8(&ctx->code, 0xBA) != 0) return -1;
+        if (mc_emit_u32(&ctx->code, 0u) != 0) return -1;
+        if (mc_emit_u8(&ctx->code, 0x48) != 0) return -1;
+        if (mc_emit_u8(&ctx->code, 0x0F) != 0) return -1;
+        if (mc_emit_u8(&ctx->code, 0xAE) != 0) return -1;
+        if (strcmp(op, "xsave64/any") == 0 || strcmp(op, "xsave64/all") == 0) {
+            return mc_emit_u8(&ctx->code, 0x23); /* /4, rm=011 [rbx] */
+        }
+        return mc_emit_u8(&ctx->code, 0x2B);     /* /5, rm=011 [rbx] */
+    }
+
     if (strcmp(op, "xsave64") == 0 || strcmp(op, "xsave") == 0 ||
         strcmp(op, "xrstor64") == 0 || strcmp(op, "xrstor") == 0 ||
         strcmp(op, "fxsave64") == 0 || strcmp(op, "fxsave") == 0 ||
@@ -8087,6 +8409,19 @@ static int mc_emit_expr_a64(McCtx *ctx, ASTNode *expr) {
             }
             sym = mc_find_symbol(ctx->const_symbols, ctx->const_symbol_count, name);
             if (sym && sym->kind == MC_SYM_CONST) return mc_emit_mov_acc_imm(ctx, (int64_t)sym->const_value);
+
+            /* AArch64 global read: truth-backed and PulseMemory-backed scalars are
+             * addresses too.  This path used to fall through to `mov x0,#0`, so a
+             * global read compiled to zero on every AArch64 target (SD-5 only
+             * covered the x86-64 path). */
+            sym = mc_find_symbol(ctx->global_symbols, ctx->global_symbol_count, name);
+            if (sym && (sym->kind == MC_SYM_GLOBAL || sym->kind == MC_SYM_PULSE_MEM)) {
+                uint32_t width = mc_type_size_from_name(ctx, sym->type_name);
+                if (width == 0 || width > 8) width = 8;
+                if (mc_emit_global_addr(ctx, sym, 0) != 0) return -1;
+                return mc_emit_load_acc_from_rax_disp(ctx, 0, width);
+            }
+
             reg_id = mc_a64_reg_id_from_name(name);
             if (reg_id >= 0) return mc_emit_mov_acc_from_reg_id(ctx, reg_id);
             if (mc_parse_reg_pseudo_any(name, reg_name, sizeof(reg_name)) == 0) {
@@ -8251,18 +8586,21 @@ static int mc_emit_expr_a64(McCtx *ctx, ASTNode *expr) {
         case AST_CALL: {
             int i;
             int max_reg_args;
-            /* E-0.1: the ICC slot is an x86-64 gate (0F 05, load-time rewritten to
-             * `FF 15 disp32`).  There is no AArch64 equivalent in the frozen ABI, so
+            /* E-0.1: the ICC slot is an x86-64 SYSCALL door (0F 05 plus NOP padding).
+             * There is no AArch64 equivalent in the frozen ABI, so
              * a named EightCC intent call on AArch64 is refused rather than silently
              * lowered to something that is not an ICC call. */
             if (expr->data.call.func && expr->data.call.func->type == AST_IDENT &&
-                expr->data.call.func->data.ident.name &&
-                abi_eightcc_lookup(expr->data.call.func->data.ident.name) != NULL) {
-                mc_error(ctx, expr,
-                         "ICC call '%s' is only defined for x86-64 (the 6-byte ICC slot is an "
-                         "x86-64 gate); this target is AArch64",
-                         expr->data.call.func->data.ident.name);
-                return -1;
+                expr->data.call.func->data.ident.name) {
+                const char *icc_name = expr->data.call.func->data.ident.name;
+                if (strncmp(icc_name, "Fsh/", 4) == 0) icc_name += 4;
+                if (abi_eightcc_lookup(icc_name) != NULL) {
+                    mc_error(ctx, expr,
+                             "ICC call '%s' is only defined for x86-64 (the 6-byte ICC slot is an "
+                             "x86-64 gate); this target is AArch64",
+                             expr->data.call.func->data.ident.name);
+                    return -1;
+                }
             }
             if (expr->data.call.func && expr->data.call.func->type == AST_IDENT &&
                 expr->data.call.func->data.ident.name) {
@@ -8526,6 +8864,21 @@ static int mc_emit_stmt_a64(McCtx *ctx, ASTNode *stmt) {
                     if (sym->kind == MC_SYM_STACK) return mc_emit_store_acc_to_stack(ctx, sym->stack_offset);
                     if (sym->kind == MC_SYM_REG_ALIAS) return mc_emit_mov_reg_id_from_acc(ctx, sym->reg_id);
                 }
+                /* AArch64 global store: the value is already in x0.  Move it to
+                 * the second argument register, materialise the truth/pulse
+                 * address in x0, then store at the declared width.  This branch
+                 * used to be absent, so `g/... = value` only evaluated the RHS
+                 * and silently discarded it. */
+                sym = mc_find_symbol(ctx->global_symbols, ctx->global_symbol_count, left_name);
+                if (sym && (sym->kind == MC_SYM_GLOBAL || sym->kind == MC_SYM_PULSE_MEM)) {
+                    uint32_t width = mc_type_size_from_name(ctx, sym->type_name);
+                    int access_width;
+                    if (width == 0 || width > 8) width = 8;
+                    access_width = (width <= 4) ? 4 : 8;
+                    if (mc_emit_a64_move_reg(ctx, 1, 0) != 0) return -1;
+                    if (mc_emit_global_addr(ctx, sym, 0) != 0) return -1;
+                    return mc_emit_a64_memop_disp(ctx, 0, 1, 0, 0, (uint32_t)access_width);
+                }
                 reg_id = mc_a64_reg_id_from_name(left_name);
                 if (reg_id >= 0) return mc_emit_mov_reg_id_from_acc(ctx, reg_id);
                 if (mc_parse_reg_pseudo_any(left_name, reg_name, sizeof(reg_name)) == 0) {
@@ -8752,15 +9105,20 @@ static int mc_emit_stmt_a64(McCtx *ctx, ASTNode *stmt) {
  * choice.  `tests/corpus/negative/e0_icc_ambiguous*.ae` locks this in.
  * ============================================================================ */
 
-/* The 6-byte ICC slot: `0F 05` followed by four NOPs (D-32), so a loader can
- * overwrite it in place with `FF 15 disp32` (`call [rip+disp32]`) without moving
- * a single byte of the surrounding code. */
-static int mc_emit_icc_slot(McCtx *ctx) {
+/* The fixed 6-byte ICC slot retains SYSCALL. ICCFSH uses a distinct four-byte NOP
+ * marker after the instruction so an ordinary EightCC call with a coincidentally
+ * matching R9 payload cannot enter the fast path. */
+static int mc_emit_icc_slot(McCtx *ctx, int is_fsh) {
     if (!ctx) return -1;
     if (mc_emit_u8(&ctx->code, 0x0F) != 0) return -1;
     if (mc_emit_u8(&ctx->code, 0x05) != 0) return -1;
-    for (int i = 0; i < 4; i++) {
-        if (mc_emit_u8(&ctx->code, 0x90) != 0) return -1;
+    if (is_fsh) {
+        if (mc_emit_u8(&ctx->code, 0x0F) != 0 || mc_emit_u8(&ctx->code, 0x1F) != 0 ||
+            mc_emit_u8(&ctx->code, 0x40) != 0 || mc_emit_u8(&ctx->code, 0x00) != 0) return -1;
+    } else {
+        for (int i = 0; i < 4; i++) {
+            if (mc_emit_u8(&ctx->code, 0x90) != 0) return -1;
+        }
     }
     return 0;
 }
@@ -8782,9 +9140,11 @@ static int mc_emit_icc_zero_argreg(McCtx *ctx, int arg_idx) {
 static int mc_try_emit_icc_call(McCtx *ctx, ASTNode *call_expr) {
     const AbiEightCC *intent;
     const char *name;
+    const char *intent_name;
     uint64_t func_off = 0;
     int i;
     int nargs;
+    int is_fsh;
 
     if (!ctx || !call_expr || call_expr->type != AST_CALL) return 0;
     if (!mc_is_x64(ctx)) return 0;   /* handled (and rejected) on the AArch64 path */
@@ -8792,15 +9152,23 @@ static int mc_try_emit_icc_call(McCtx *ctx, ASTNode *call_expr) {
     name = call_expr->data.call.func->data.ident.name;
     if (!name) return 0;
 
-    intent = abi_eightcc_lookup(name);
-    if (!intent) return 0;
+    is_fsh = strncmp(name, "Fsh/", 4) == 0;
+    intent_name = is_fsh ? name + 4 : name;
+    intent = abi_eightcc_lookup(intent_name);
+    if (!intent) {
+        if (is_fsh) {
+            mc_error(ctx, call_expr, "Unknown ICCFSH EightCC intent '%s'", intent_name);
+            return -1;
+        }
+        return 0;
+    }
 
-    if (mc_ctx_find_func(ctx, name, &func_off) == 0) {
+    if (mc_ctx_find_func(ctx, intent_name, &func_off) == 0) {
         mc_error(ctx, call_expr,
                  "Ambiguous call to '%s': it names both a user-defined function and ICC "
                  "intent #%u (immediate 0x%016llX). Rename the function or call the ICC "
                  "intent through a distinct spelling; the compiler will not guess.",
-                 name, intent->index, (unsigned long long)intent->immediate);
+                 intent_name, intent->index, (unsigned long long)intent->immediate);
         return -1;
     }
 
@@ -8836,7 +9204,15 @@ static int mc_try_emit_icc_call(McCtx *ctx, ASTNode *call_expr) {
     if (mc_emit_u8(&ctx->code, 0xB8) != 0) return -1;
     if (mc_emit_u64(&ctx->code, intent->immediate) != 0) return -1;
 
-    if (mc_emit_icc_slot(ctx) != 0) return -1;
+    if (is_fsh) {
+        /* Preserve the caller's elastic R9 value while using it as the FSH cookie. */
+        if (mc_emit_u8(&ctx->code, 0x41) != 0 || mc_emit_u8(&ctx->code, 0x51) != 0) return -1;
+        if (mc_emit_u8(&ctx->code, 0x49) != 0 || mc_emit_u8(&ctx->code, 0xB9) != 0) return -1;
+        if (mc_emit_u64(&ctx->code, UINT64_C(0x0031485346434349)) != 0) return -1;
+    }
+    if (mc_emit_icc_slot(ctx, is_fsh) != 0) return -1;
+    if (is_fsh && (mc_emit_u8(&ctx->code, 0x41) != 0 ||
+                   mc_emit_u8(&ctx->code, 0x59) != 0)) return -1;
     return 1;
 }
 
@@ -12369,7 +12745,22 @@ static int mc_resolve_calls(McCtx *ctx) {
              * 保留例外：EXE/WSYS 这类宿主目标确实存在由链接器/加载器解析的
              * 外部符号，故仍然登记外部重定位。
              */
-            if (ctx->target_format == FORMAT_EXE || ctx->target_format == FORMAT_WSYS) {
+            if (ctx->target_format == MC_TF_MACOS) {
+                McExternDecl *ext = codegen_runtime_find_extern(ctx->runtime, target_name);
+                if (!ext) {
+                    mc_error(ctx, NULL,
+                             "Undefined host symbol '%s' called; declare it with "
+                             "`@link(dylib: \\System, symbol: \\%s) extern func ...`",
+                             target_name, target_name);
+                    return -1;
+                }
+                if (codegen_runtime_add_call(ctx->runtime, (uint32_t)rel_off,
+                                             (uint32_t)rel_width,
+                                             ext->symbol, ext->dylib) != 0) {
+                    mc_error(ctx, NULL, "out of memory recording host call to '%s'", target_name);
+                    return -1;
+                }
+            } else if (ctx->target_format == FORMAT_EXE || ctx->target_format == FORMAT_WSYS) {
                 uint32_t sym_idx = mc_find_or_add_extern_symbol(ctx->aetb, target_name);
                 if (mc_is_aarch64(ctx)) {
                     /* 动态向 AETB 编织器中追加 AArch64 R_AARCH64_CALL26 类型的绝对外部重定位条目，彻底消除 MVP 限制 */
@@ -12445,7 +12836,12 @@ static int mc_eval_const_expr(McCtx *ctx, ASTNode *expr, uint64_t *out) {
     if (!ctx || !expr || !out) return -1;
     switch (expr->type) {
         case AST_LITERAL:
-            if (expr->data.literal.is_float) return -1;
+            if (expr->data.literal.is_float) {
+                union { double d; uint64_t u; } cast;
+                cast.d = expr->data.literal.value.float_value;
+                *out = cast.u;
+                return 0;
+            }
             *out = (uint64_t)expr->data.literal.value.int_value;
             return 0;
         case AST_IDENT: {
@@ -12526,10 +12922,22 @@ CodeGenerator* codegen_create(FILE *output) {
     gen->in_hardware_block = 0;
     gen->emit_assembly = 0;
     gen->entry_point_name = NULL;
+    gen->abi_profile = NULL;
+    gen->runtime = codegen_runtime_create();
+    if (!gen->runtime) {
+        free(gen);
+        return NULL;
+    }
     strcpy(gen->error, "");
     gen->error_count = 0;
     memset(gen->errors, 0, sizeof(gen->errors));  /* 初始化错误历史 */
     return gen;
+}
+
+void codegen_set_abi_profile(CodeGenerator *gen, const AetheliumAbiProfile *abi) {
+    if (!gen) return;
+    gen->abi_profile = abi;
+    if (gen->runtime) gen->runtime->abi = abi;
 }
 
 int codegen_set_target(CodeGenerator *gen, const char *isa, int machine_bits) {
@@ -12544,6 +12952,9 @@ int codegen_set_target(CodeGenerator *gen, const char *isa, int machine_bits) {
 }
 
 void codegen_destroy(CodeGenerator *gen) {
+    if (!gen) return;
+    codegen_runtime_free(gen->runtime);
+    gen->runtime = NULL;
     free(gen);
 }
 
@@ -12812,6 +13223,7 @@ int codegen_generate(CodeGenerator *gen, ASTNode *ast) {
     mc.machine_bits = gen->machine_bits;
     mc.target_isa = gen->target_isa;
     mc.target_format = gen->target_format;
+    mc.runtime = gen->runtime;
     mc.current_func_is_efi = 0;
     
     /* === 新增：初始化无循环环境 === */
@@ -12828,6 +13240,11 @@ int codegen_generate(CodeGenerator *gen, ASTNode *ast) {
         return 0;
     }
     
+    if (codegen_collect_externs(gen, ast) != 0) {
+        mc_ctx_free(&mc);
+        aetb_gen_destroy(aetb);
+        return 1;
+    }
     for (i = 0; i < ast->data.program.decl_count; i++) {
         ASTNode *decl = ast->data.program.declarations[i];
         if (!decl) continue;
@@ -13072,8 +13489,8 @@ int codegen_generate(CodeGenerator *gen, ASTNode *ast) {
         return 1;
     }
 
-    if (gen->target_format == FORMAT_EXE) {
-        /* EXE 格式：启用严格的死代码消除 (DCE) 以精简应用体积 */
+    if (gen->target_format == FORMAT_EXE || gen->target_format == MC_TF_MACOS) {
+        /* EXE / macOS：启用严格的死代码消除 (DCE) 以精简应用体积 */
         if (found_entry && entry_idx >= 0) {
             reachable_flags[entry_idx] = 1;
             trace_calls(ast, ast->data.program.declarations[entry_idx]->data.func_decl.body, reachable_flags);
@@ -13216,6 +13633,80 @@ int codegen_generate(CodeGenerator *gen, ASTNode *ast) {
         }
     }
 
+    if (gen->target_format == MC_TF_MACOS) {
+        const AetheliumAbiProfile *abi = gen->abi_profile;
+        CodegenRuntime *rt = gen->runtime;
+        size_t stub_off;
+        if (!rt || !abi) {
+            strcpy(gen->error, "macOS target requires an [ABI] profile");
+            mc_ctx_free(&mc);
+            aetb_gen_destroy(aetb);
+            free(reachable_flags);
+            return 1;
+        }
+        if (!found_entry) {
+            strcpy(gen->error, "macOS target requires an explicit @entry function or --entry");
+            mc_ctx_free(&mc);
+            aetb_gen_destroy(aetb);
+            free(reachable_flags);
+            return 1;
+        }
+        if (!mc_is_aarch64(&mc)) {
+            strcpy(gen->error, "macOS target currently supports AArch64 only");
+            mc_ctx_free(&mc);
+            aetb_gen_destroy(aetb);
+            free(reachable_flags);
+            return 1;
+        }
+        if (abi->entry_kind != AETHEL_ABI_RUNTIME_CALL) {
+            strcpy(gen->error, "macOS ABI profile must declare Runtime/Entry as call");
+            mc_ctx_free(&mc);
+            aetb_gen_destroy(aetb);
+            free(reachable_flags);
+            return 1;
+        }
+        rt->user_entry_offset = mc.entry_point;
+        stub_off = mc.code.size;
+        /* bl <user @entry> -- x0 carries the entry return value into exit(). */
+        if (mc_emit_a64_insn(&mc.code, a64_insn_bl(0)) != 0 ||
+            mc_patch_a64_b26(&mc.code, stub_off, (int64_t)mc.entry_point) != 0) {
+            strcpy(gen->error, "Failed to emit macOS runtime entry stub (entry out of BL range)");
+            mc_ctx_free(&mc);
+            aetb_gen_destroy(aetb);
+            free(reachable_flags);
+            return 1;
+        }
+        if (abi->exit.kind == AETHEL_ABI_RUNTIME_CALL) {
+            if (!abi->exit.symbol[0] ||
+                mc_emit_external_call(&mc, abi->exit.symbol, abi->exit.dylib) != 0) {
+                strcpy(gen->error, "Failed to emit macOS runtime exit call");
+                mc_ctx_free(&mc);
+                aetb_gen_destroy(aetb);
+                free(reachable_flags);
+                return 1;
+            }
+        } else if (abi->exit.kind == AETHEL_ABI_RUNTIME_SYSCALL) {
+            if (mc_emit_a64_load_imm_reg(&mc, 16, abi->exit.number) != 0 ||
+                mc_emit_a64_insn(&mc.code, A64_INSN_SVC_0) != 0) {
+                strcpy(gen->error, "Failed to emit macOS runtime exit syscall");
+                mc_ctx_free(&mc);
+                aetb_gen_destroy(aetb);
+                free(reachable_flags);
+                return 1;
+            }
+        } else {
+            if (mc_emit_a64_insn(&mc.code, A64_INSN_RET) != 0) {
+                strcpy(gen->error, "Failed to emit macOS runtime entry return");
+                mc_ctx_free(&mc);
+                aetb_gen_destroy(aetb);
+                free(reachable_flags);
+                return 1;
+            }
+        }
+        rt->runtime_entry_offset = stub_off;
+        rt->has_runtime_entry = 1;
+    }
+
     if (mc_resolve_calls(&mc) != 0) {
         snprintf(gen->error, sizeof(gen->error), "%s%s",
                  "Failed to resolve/relocate call sites",
@@ -13246,6 +13737,31 @@ int codegen_generate(CodeGenerator *gen, ASTNode *ast) {
     }
 
     uint32_t mirror_state_size = aetb->mirror_state_size;
+
+    if (gen->target_format == MC_TF_MACOS && gen->runtime) {
+        CodegenRuntime *rt = gen->runtime;
+        size_t zi;
+        rt->code_size = mc.code.size;
+        rt->mirror_size = mirror_state_size;
+        rt->truth_size = mc.truth.size;
+        rt->pulse_size = mc.pulse_memory_size;
+        if (!rt->has_runtime_entry) rt->runtime_entry_offset = 0;
+        if (rt->user_entry_offset == 0) rt->user_entry_offset = mc.entry_point;
+        for (zi = 0; zi < mc.truth_fixup_count; zi++) {
+            uint64_t target = mc.truth_fixups[zi].truth_off;
+            int is_pulse = (target >> 63) & 1u;
+            target &= ~(1ULL << 63);
+            if (codegen_runtime_add_zone_fixup(rt, mc.truth_fixups[zi].code_off,
+                                               target, is_pulse) != 0) {
+                strcpy(gen->error, "Out of memory recording zone relocation");
+                mc_ctx_free(&mc);
+                aetb_gen_destroy(aetb);
+                free(reachable_flags);
+                return 1;
+            }
+        }
+    }
+
     uint64_t cr2_pulse_base_file = 0;   /* CR-2b: computed below, before the fixups */
 
     /* =====================================================================
@@ -13274,6 +13790,29 @@ int codegen_generate(CodeGenerator *gen, ASTNode *ast) {
      * The function symbols must be counted here, which is why their emission moved
      * above this block: they are what sizes the symtab and the strtab.
      * ===================================================================== */
+    /* Debug-only sidecar map (AETHEL_EMIT_MAP=<path>): function symbol ->
+     * code offset/size for the emitted image. The AKI container has no
+     * strtab, so without this a crash RIP can only be matched by guessing
+     * function prologues; this is a tooling aid, never part of the artifact. */
+    {
+        const char *map_path = getenv("AETHEL_EMIT_MAP");
+        if (map_path && map_path[0]) {
+            FILE *mf = fopen(map_path, "w");
+            if (mf) {
+                int mi;
+                fprintf(mf, "# funcs=%d entry_candidate=%llu\n",
+                        (int)mc.func_count,
+                        (unsigned long long)mc.entry_point);
+                for (mi = 0; mi < (int)mc.func_count; mi++) {
+                    fprintf(mf, "%016llx %llu %s\n",
+                            (unsigned long long)mc.funcs[mi].offset,
+                            (unsigned long long)mc.funcs[mi].size,
+                            mc.funcs[mi].name ? mc.funcs[mi].name : "?");
+                }
+                fclose(mf);
+            }
+        }
+    }
     for (i = 0; i < (int)mc.func_count; i++) {
         aetb_gen_add_symbol(aetb,
                             mc.funcs[i].name,
@@ -13501,4 +14040,88 @@ int codegen_generate(CodeGenerator *gen, ASTNode *ast) {
 
 const char* codegen_get_error(CodeGenerator *gen) {
     return gen->error;
+}
+
+/* =========================================================================
+ * Hosted weaver contract
+ *
+ * These are deliberately the only entry points a target-format weaver needs
+ * from codegen.  They expose byte offsets and final-address relocation, not
+ * codegen internals.
+ * ========================================================================= */
+
+int codegen_relocate_zones(CodeGenerator *gen, uint8_t *code, size_t code_size,
+                           uint64_t code_va, uint64_t truth_va,
+                           uint64_t pulse_va) {
+    CodegenRuntime *rt;
+    size_t i;
+    int a64;
+    McBuf view;
+    if (!gen || !gen->runtime || !code) {
+        if (gen) snprintf(gen->error, sizeof(gen->error), "zone relocation: null generator/buffer");
+        return -1;
+    }
+    rt = gen->runtime;
+    a64 = (gen->machine_bits == 64 && gen->target_isa &&
+           strcmp(gen->target_isa, "aarch64") == 0);
+    view.data = code;
+    view.size = code_size;
+    view.cap = code_size;
+    for (i = 0; i < rt->zone_fixup_count; i++) {
+        const McZoneFixup *f = &rt->zone_fixups[i];
+        uint64_t base_va = f->is_pulse ? pulse_va : truth_va;
+        uint64_t target_va;
+        if (base_va == 0) {
+            snprintf(gen->error, sizeof(gen->error),
+                     "zone relocation: %s zone address is absent",
+                     f->is_pulse ? "pulse/memory" : "constant/truth");
+            return -1;
+        }
+        if (f->code_off + 4 > code_size) {
+            snprintf(gen->error, sizeof(gen->error),
+                     "zone relocation: fixup at 0x%llx is outside ActFlow (0x%zx bytes)",
+                     (unsigned long long)f->code_off, code_size);
+            return -1;
+        }
+        target_va = base_va + f->target_off;
+        if (a64) {
+            uint64_t insn_va = code_va + f->code_off;
+            int64_t disp = (int64_t)target_va - (int64_t)insn_va;
+            if (disp < -(1LL << 20) || disp >= (1LL << 20) ||
+                mc_patch_a64_adr(&view, (size_t)f->code_off, (int32_t)disp) != 0) {
+                snprintf(gen->error, sizeof(gen->error),
+                         "zone relocation: ADR range error (code=0x%llx target=0x%llx)",
+                         (unsigned long long)insn_va, (unsigned long long)target_va);
+                return -1;
+            }
+        } else {
+            uint64_t insn_va = code_va + f->code_off;
+            int64_t disp = (int64_t)target_va - (int64_t)(insn_va + 4);
+            if (disp < INT32_MIN || disp > INT32_MAX ||
+                mc_patch_rel32(&view, (size_t)f->code_off, (int32_t)disp) != 0) {
+                snprintf(gen->error, sizeof(gen->error),
+                         "zone relocation: RIP-relative range error (code=0x%llx target=0x%llx)",
+                         (unsigned long long)insn_va, (unsigned long long)target_va);
+                return -1;
+            }
+        }
+    }
+    return 0;
+}
+
+uint64_t codegen_runtime_entry_offset(CodeGenerator *gen) {
+    return (gen && gen->runtime && gen->runtime->has_runtime_entry)
+               ? gen->runtime->runtime_entry_offset : 0;
+}
+
+uint64_t codegen_user_entry_offset(CodeGenerator *gen) {
+    return (gen && gen->runtime) ? gen->runtime->user_entry_offset : 0;
+}
+
+const CodegenExternalCall *codegen_external_calls(CodeGenerator *gen,
+                                                  size_t *count) {
+    if (count) *count = 0;
+    if (!gen || !gen->runtime) return NULL;
+    if (count) *count = gen->runtime->call_count;
+    return gen->runtime->calls;
 }

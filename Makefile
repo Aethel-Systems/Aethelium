@@ -35,6 +35,7 @@ export OUTPUT_DIR := $(BUILD_DIR)/output
 # Core layout (refactored)
 export CORE_DIR := $(ROOT)/core
 export TOOLS_C_DIR := $(CORE_DIR)/toolsC
+export WEAVER_DIR := $(ROOT)/core/weaver
 export TOOLS_C_INCLUDE := $(TOOLS_C_DIR)/include
 export TOOLS_ASM_DIR := $(CORE_DIR)/toolsASM
 export TOOLS_ASM_INCLUDE := $(TOOLS_ASM_DIR)/include
@@ -224,6 +225,7 @@ COMPILER_C_FORMAT_MACHO := $(COMPILER_C_FORMATS_DIR)/macho/macho_weaver.c
 COMPILER_C_FORMAT_DER := $(COMPILER_C_FORMATS_DIR)/im4p/der_encoder.c
 COMPILER_C_FORMAT_IM4P := $(COMPILER_C_FORMATS_DIR)/im4p/im4p_generator.c
 
+COMPILER_C_WEAVER_SRCS := $(WEAVER_DIR)/src/abi_profile.c $(WEAVER_DIR)/src/sha256.c $(WEAVER_DIR)/src/macho_signature.c $(WEAVER_DIR)/src/macho_exec.c
 COMPILER_C_SRCS := $(COMPILER_C_MAIN) $(COMPILER_C_AETHELC) \
 	$(COMPILER_C_LEXER) $(COMPILER_C_UNIX_STRIKE) $(COMPILER_C_STRING_TABLE) $(COMPILER_C_STRING_TABLE_INTEGRATION) \
 	$(COMPILER_C_PREPROCESS) $(COMPILER_C_SEMANTIC) $(COMPILER_C_PARSER) $(COMPILER_C_SILICON_SEM) $(COMPILER_C_IMPORT_RESOLVER) $(COMPILER_C_AECF_PARSER) \
@@ -236,7 +238,8 @@ COMPILER_C_SRCS := $(COMPILER_C_MAIN) $(COMPILER_C_AETHELC) \
 	$(COMPILER_C_FORMAT_SRV) $(COMPILER_C_FORMAT_AX) \
 	$(COMPILER_C_FORMAT_PE) $(COMPILER_C_FORMAT_PE_INDUSTRIAL) $(COMPILER_C_FORMAT_LET) $(COMPILER_C_FORMAT_LET_WEAVER) \
 	$(COMPILER_C_FORMAT_EXE_WEAVER) $(COMPILER_C_FORMAT_EXE_CODEGEN) $(COMPILER_C_FORMAT_EXE_PORTAL) $(COMPILER_C_FORMAT_EXE_GUI) \
-	$(COMPILER_C_FORMAT_ROM) $(COMPILER_C_FORMAT_WSYS) $(COMPILER_C_FORMAT_MACHO) $(COMPILER_C_FORMAT_DER) $(COMPILER_C_FORMAT_IM4P)
+	$(COMPILER_C_FORMAT_ROM) $(COMPILER_C_FORMAT_WSYS) $(COMPILER_C_FORMAT_MACHO) $(COMPILER_C_FORMAT_DER) $(COMPILER_C_FORMAT_IM4P) \
+	$(COMPILER_C_WEAVER_SRCS)
 
 COMPILER_C_OBJS := $(patsubst $(ROOT)/%.c,$(OUTPUT_DIR)/%$(OBJ_EXT),$(COMPILER_C_SRCS))
 
@@ -309,6 +312,7 @@ $(OUTPUT_DIR)/core/toolsC/compiler/%$(OBJ_EXT): $(ROOT)/core/toolsC/compiler/%.c
 		-I$(COMPILER_C_FORMATS_DIR)/rom \
 		-I$(COMPILER_C_FORMATS_DIR)/macho \
 		-I$(COMPILER_C_FORMATS_DIR)/im4p \
+		-I$(WEAVER_DIR)/include \
 		-I$(TOOLS_C_DIR)/aetb/src \
 		$< -o $@
 
@@ -318,6 +322,20 @@ $(OUTPUT_DIR)/core/toolsC/aetb/%$(OBJ_EXT): $(ROOT)/core/toolsC/aetb/%.c
 	$(NATIVE_CC) -c $(NATIVE_CFLAGS) $(DEPFLAGS) \
 		-I$(TOOLS_C_INCLUDE) \
 		-I$(TOOLS_C_DIR)/aetb/src \
+		-I$(COMPILER_C_FORMATS_DIR) \
+		$< -o $@
+
+$(OUTPUT_DIR)/core/weaver/%$(OBJ_EXT): $(ROOT)/core/weaver/%.c
+	@mkdir -p $(dir $@)
+	@echo "  [CC] Compiling weaver: $(notdir $<)"
+	$(NATIVE_CC) -c $(NATIVE_CFLAGS) $(DEPFLAGS) \
+		-I$(WEAVER_DIR)/include \
+		-I$(TOOLS_C_INCLUDE) \
+		-I$(COMPILER_C_FRONTEND_DIR) \
+		-I$(COMPILER_C_LEXER_DIR) \
+		-I$(COMPILER_C_PARSER_DIR) \
+		-I$(COMPILER_C_MIDDLEEND_DIR) \
+		-I$(COMPILER_C_CODEGEN_DIR) \
 		-I$(COMPILER_C_FORMATS_DIR) \
 		$< -o $@
 
@@ -458,7 +476,7 @@ aefstool-test: $(AEFSTOOL_OUT)
 # =============================================================================
 PYTHON ?= python3
 
-test: test-compiler
+test: test-compiler test-macos
 
 test-compiler: $(COMPILER_CORE)
 	@chmod +x tests/run_compiler_tests.sh tests/gen_isa_corpus.py tests/isa_golden.py \
@@ -473,6 +491,13 @@ test-compiler: $(COMPILER_CORE)
 	@$(PYTHON) tests/check_aetb_layout.py --root $(ROOT) --aethelc $(COMPILER_CORE)
 	@$(PYTHON) tests/check_layout_comment_lengths.py --root $(ROOT)
 	@$(PYTHON) tests/scan_silent_defects.py --root $(ROOT) --no-consumer --gate
+
+# Native macOS arm64 end-to-end test: compile a real dynamic Mach-O, run it on
+# this host, and verify imports/signature/LC_MAIN.  The script exits 77 on a
+# non-Darwin/non-arm64 host and this recipe treats that as a skip.
+test-macos: $(COMPILER_CORE)
+	@chmod +x tests/macos/run_macos_tests.sh
+	@tests/macos/run_macos_tests.sh $(COMPILER_CORE) || { rc=$$?; if [ $$rc -eq 77 ]; then exit 0; fi; exit $$rc; }
 
 # ISA byte-level golden only (fast; same independent NASM reference).
 test-isa: $(COMPILER_CORE)

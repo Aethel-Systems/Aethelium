@@ -1,0 +1,47 @@
+// MacOSRuntime.ae
+//
+// macOS arm64 end-to-end demo for the native Mach-O emitter:
+//   - @entry becomes LC_MAIN after a runtime exit stub
+//   - print()/Runtime/... are libSystem imports bound by dyld
+//   - malloc/free, open/read/write/close, and a mutable global are exercised
+//
+// Build:
+//   aethelc examples/MacOSRuntime.ae --format macos -o /tmp/macos-runtime
+//   /tmp/macos-runtime
+
+var g/demo/reads: UInt64
+var g/demo/initialised: UInt64 = 42
+
+@entry
+func app/start() : Int32 {
+    let buffer: ptr<UInt8> = Runtime/Alloc(64)
+    if buffer == nil {
+        print("alloc failed")
+        return 1
+    }
+
+    let fd: Int32 = Runtime/Open(cast<ptr<UInt8>>("/etc/hosts"),
+                                 Runtime/Open/ReadOnly, 0)
+    if fd < 0 {
+        Runtime/Free(buffer)
+        print("open failed")
+        return 2
+    }
+
+    let count: Int64 = Runtime/Read(fd, buffer, 5)
+    Runtime/Close(fd)
+    g/demo/reads = 1
+    g/demo/initialised = 43
+
+    if count > 0 && g/demo/reads == 1 && g/demo/initialised == 43 {
+        Runtime/Write(1, buffer, 5)
+        print("")
+        print("macos runtime ok")
+        Runtime/Free(buffer)
+        return 0
+    }
+
+    Runtime/Free(buffer)
+    print("read failed")
+    return 3
+}
