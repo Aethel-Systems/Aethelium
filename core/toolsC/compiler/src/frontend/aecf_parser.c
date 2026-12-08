@@ -167,7 +167,6 @@ void aecf_config_destroy(AecfConfig *config) {
 
 static void process_key_value(SectionType current_section, const char *k, const char *v, AecfConfig *config, int line) {
     char keybuf[256];
-    if (getenv("AECF_DEBUG")) fprintf(stderr, "[AECF-DEBUG] sec=%d key=%s val=%s\n", (int)current_section, k, v);
     if (!k || !v) return;
     /* AECF keys are written `[Key]`; the root-level scanner preserves the
      * brackets, so normalize here.  Without this, every bracketed key was

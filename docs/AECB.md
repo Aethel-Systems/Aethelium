@@ -82,7 +82,13 @@ ActFlow / MirrorState / ConstantTruth / PulseMemory buffers.
   Linux AArch64 uses `x8` for the syscall number (`x16` is the Darwin
   convention).
 - `[Field]: [offset, type, expression]`; type is `u8/u16/u32/u64` (also
-  `i8..i64`, optional `be`/`le` suffix).
+  `i8..i64`, optional `be`/`le` suffix).  Inside a `[Row]` block the offset is
+  relative to the row base.
+- `[Table/<name>]`: `At`, `Stride`, `Align`, `Count`; contains `[Row]: [name]`
+  blocks with `When`, `Size` and `[Field]` directives.  A fixed-stride row is
+  placed at `At + index * Stride`; without `Stride` rows are laid out
+  sequentially with `Align`.  `table/<name>\count|at|stride|align` and
+  `row\index|offset|size` are available to expressions.
 - `[Bytes]: [offset, 0x7F, "ELF", 2, ...]` (strings become UTF-8 bytes).
 - `[Seal]`: currently `crc32` over `[From, To)`, written at `At`.
 - `[Assert]`: a non-zero expression must hold or the weave fails.
@@ -118,8 +124,10 @@ ELF64/AArch64 ET_EXEC acceptance case.  `tests/aecb/run_aecb_tests.sh`
 compiles that blueprint, verifies the ELF headers, and runs the image in an
 Apple `container` Ubuntu arm64 guest (`hello elf`, exit 0).
 
-Next slices (documented, not yet in this commit): `[Table]` with
-fixed/variable/conditional records, `[Include]`, `[Blob]`, symbol/string/
-relocation table generation, and AECB-driven dynamic import tables.  None of
-those are required for the current ELF case; all format numbers for that case
-are already data, not C.
+Implemented in the table slice: fixed-stride and sequential `[Table]` rows,
+conditional `When`, explicit `Size`, and row/table expression names.
+
+Next slices (documented, not yet in this commit): nested tables, `[Include]`,
+`[Blob]`, symbol/string/relocation table generation, and AECB-driven dynamic
+import tables.  None of those are required for the current ELF case; all format
+numbers for that case are already data, not C.

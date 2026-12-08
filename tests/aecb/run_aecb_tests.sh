@@ -63,6 +63,58 @@ else
     bad "aecb: output is not an ELF64/AArch64 executable"
 fi
 
+# 2. Table/Row: fixed stride, row index, table count and assertion.
+cat > "$OUT/table.aecb" <<'AECB'
+> [Blueprint] : \test/table
+[Runtime]: [linux]
+[Isa]: [arm64]
+[Bits]: [64]
+[Output]: [>:test-table]
+> [Image] {
+  [Base]: [0x400000]
+  [File/Align]: [0x1000]
+}
+> [Segment/text] {
+  [File]: [0x1000]
+  [Vaddr]: [0x401000]
+  [Zone/act/flow]: [align=0x10]
+}
+> [Segment/data] {
+  [Vaddr]: [0x600000]
+  [Zone/constant/truth]: [align=0x10]
+}
+> [Table/headers] {
+  [At]: [0x40]
+  [Stride]: [8]
+  [Row]: [first] {
+    [Field]: [0x00, u32, 0x11]
+  }
+  [Row]: [second] {
+    [Field]: [0x00, u32, row\index]
+  }
+}
+> [Assert] {
+  [Expr]: [table/headers\count == 2]
+  [Message]: ["table count"]
+}
+AECB
+if "$AETHELC" "$OUT/hello.ae" --aecb "$OUT/table.aecb" -o "$OUT/table.bin" \
+        >"$OUT/table.log" 2>&1; then
+    if python3 - "$OUT/table.bin" <<'PY'
+import struct, sys
+b = open(sys.argv[1], 'rb').read()
+assert struct.unpack_from('<I', b, 0x40)[0] == 0x11
+assert struct.unpack_from('<I', b, 0x48)[0] == 1
+PY
+    then
+        ok "aecb: Table/Row fixed stride + row index + table count"
+    else
+        bad "aecb: table bytes are wrong"
+    fi
+else
+    bad "aecb: table blueprint failed: $(tail -3 "$OUT/table.log" | tr '\n' ' ')"
+fi
+
 # Execution: Apple container Linux guest (arm64).  Needs `container system start`.
 if [ -x "$OUT/hello" ] && command -v container >/dev/null 2>&1; then
     IMAGE="${AECB_TEST_IMAGE:-ubuntu:latest}"
