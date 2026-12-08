@@ -31,6 +31,7 @@ typedef enum {
     SEC_BASIC,
     SEC_PROJECT,
     SEC_EXPAND,
+    SEC_WEAVE,
     SEC_LIBRARY
 } SectionType;
 
@@ -161,10 +162,24 @@ void aecf_config_destroy(AecfConfig *config) {
     free(config->lib_model);
     free(config->srv_domain);
     free(config->srv_function);
+    free(config->weave_blueprint);
 }
 
 static void process_key_value(SectionType current_section, const char *k, const char *v, AecfConfig *config, int line) {
+    char keybuf[256];
+    if (getenv("AECF_DEBUG")) fprintf(stderr, "[AECF-DEBUG] sec=%d key=%s val=%s\n", (int)current_section, k, v);
     if (!k || !v) return;
+    /* AECF keys are written `[Key]`; the root-level scanner preserves the
+     * brackets, so normalize here.  Without this, every bracketed key was
+     * silently ignored (including Output/Version and the new Blueprint). */
+    if (k[0] == '[') {
+        const char *close = strchr(k, ']');
+        size_t n = close ? (size_t)(close - k - 1) : strlen(k + 1);
+        if (n >= sizeof(keybuf)) n = sizeof(keybuf) - 1;
+        memcpy(keybuf, k + 1, n);
+        keybuf[n] = '\0';
+        k = keybuf;
+    }
 
     /* 检查键和值中是否包含下划线，彻底清洗不合规命名 */
     if (strchr(k, '_') != NULL) {
@@ -192,6 +207,11 @@ static void process_key_value(SectionType current_section, const char *k, const 
             }
         } else if (strcasecmp(k, "model") == 0) {
             config->lib_model = strdup(v);
+        }
+    } else if (current_section == SEC_WEAVE) {
+        if (strcasecmp(k, "Blueprint") == 0) {
+            char *trans = aecf_translate_path(v);
+            config->weave_blueprint = trans ? trans : strdup(v);
         }
     } else if (current_section == SEC_EXPAND) {
         if (strcasecmp(k, "isa") == 0) config->isa = strdup(v);
@@ -285,6 +305,7 @@ int aecf_parse_file(const char *filename, AecfConfig *config) {
             if (strcasecmp(sec_name, "Basic") == 0) current_section = SEC_BASIC;
             else if (strcasecmp(sec_name, "Project") == 0) current_section = SEC_PROJECT;
             else if (strcasecmp(sec_name, "Expand") == 0) current_section = SEC_EXPAND;
+            else if (strcasecmp(sec_name, "Weave") == 0) current_section = SEC_WEAVE;
             else if (strcasecmp(sec_name, "Library") == 0) current_section = SEC_LIBRARY;
             else {
                 fprintf(stderr, "[AECF] Warning: Unknown section '%s' at line %d\n", sec_name, line_num);

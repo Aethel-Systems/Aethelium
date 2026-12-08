@@ -67,6 +67,7 @@
 #include "../formats/efi/pe.h"
 #include "../formats/macho/macho_weaver.h"
 #include "macho_exec.h"
+#include "aecb.h"
 #include "../formats/im4p/im4p_generator.h"
 #include "../middleend/builtin_print.h"
 #include <stdio.h>
@@ -110,6 +111,7 @@
  * reported, and asserted. */
 #define FORMAT_AEB  13
 #define FORMAT_MACOS 14      /* macOS arm64 dynamic MH_EXECUTE (libSystem/dyld) */
+#define FORMAT_AECB  15      /* generic .aecb blueprint image */
 
 #define EXE_PORTAL_IAT_MARK_NTWRITEFILE               0x11F1E1A1U
 #define EXE_PORTAL_IAT_MARK_NTTERMINATEPROCESS        0x22F2E2A2U
@@ -782,6 +784,7 @@ typedef struct {
     const char *output_format;  /* "aetb", "let", "aki", "hda", "srv", "efi", "bin", "rom" */
     const char *target_mode;    /* "application" or "kernel" */
     const char *emit_format;    /* --emit override */
+    const char *aecb_file;      /* --aecb <blueprint> */
     int machine_bits;           /* 16/32/64 */
     const char *isa;            /* x86|x86_64|aarch64 */
     int isa_explicit;           /* user/AECF selected an ISA, not the default */
@@ -1178,6 +1181,7 @@ static int parse_args(int argc, char **argv, CompilerOptions *opts) {
     opts->output_format = "aetb";
     opts->target_mode = "application";
     opts->emit_format = NULL;
+    opts->aecb_file = NULL;
     opts->machine_bits = 64;
     opts->isa = "x86";
     opts->bin_flat = 0;
@@ -1421,6 +1425,13 @@ static int parse_args(int argc, char **argv, CompilerOptions *opts) {
             if (i + 1 < argc) opts->entry_point = argv[++i];
         } else if (strcmp(argv[i], "--mode") == 0) {
             if (i + 1 < argc) opts->mode = argv[++i];
+        } else if (strcmp(argv[i], "--aecb") == 0) {
+            if (i + 1 < argc) {
+                opts->aecb_file = argv[++i];
+            } else {
+                fprintf(stderr, "Error: --aecb requires a blueprint path\n");
+                return 1;
+            }
         } else if (strcmp(argv[i], "--emit") == 0 || strcmp(argv[i], "--format") == 0) {
             if (i + 1 < argc) {
                 const char *fmt = argv[++i];
@@ -2063,7 +2074,10 @@ static int run_compiler(CompilerOptions *opts) {
     /* 检测目标格式 */
     const char *output_file = opts->output_file;
     int target_format = FORMAT_AETB;  /* 默认 */
-    if (opts->emit_format) {
+    AecbDocument *aecb_doc = NULL;
+    if (opts->aecb_file) {
+        target_format = FORMAT_AECB;
+    } else if (opts->emit_format) {
         if (strcmp(opts->emit_format, "aki") == 0) target_format = FORMAT_AKI;
         else if (strcmp(opts->emit_format, "let") == 0) target_format = FORMAT_LET;
         else if (strcmp(opts->emit_format, "srv") == 0) target_format = FORMAT_SRV;
@@ -2112,7 +2126,70 @@ static int run_compiler(CompilerOptions *opts) {
     AetheliumAbiProfile abi_profile;
     int have_abi_profile = 0;
     memset(&abi_profile, 0, sizeof(abi_profile));
-    if (target_format == FORMAT_MACOS) {
+    if (target_format == FORMAT_AECB) {
+        char aecb_err[512];
+        char abi_path[1024];
+        const char *abi_name = NULL;
+        char *abi_resolved = NULL;
+        aecb_doc = aecb_parse_file(opts->aecb_file, aecb_err, sizeof(aecb_err));
+        if (!aecb_doc) {
+            fprintf(stderr, "Error: AECB parse failed: %s\n", aecb_err);
+            return 1;
+        }
+        if (aecb_bits(aecb_doc) != 64) {
+            fprintf(stderr, "Error: AECB: only 64-bit targets are supported currently\n");
+            aecb_destroy(aecb_doc);
+            return 1;
+        }
+        opts->isa = (char *)aecb_isa(aecb_doc);
+        opts->machine_bits = aecb_bits(aecb_doc);
+        if (strcmp(opts->isa, "arm64") == 0 || strcmp(opts->isa, "aarch64") == 0) {
+            opts->isa = "aarch64";
+        } else if (strcmp(opts->isa, "x86_64") != 0 && strcmp(opts->isa, "x86") != 0) {
+            fprintf(stderr, "Error: AECB: unsupported ISA '%s'\n", aecb_isa(aecb_doc));
+            aecb_destroy(aecb_doc);
+            return 1;
+        }
+        if (aecb_abi_path(aecb_doc) && aecb_abi_path(aecb_doc)[0]) {
+            abi_resolved = strdup(aecb_abi_path(aecb_doc));
+            if (!abi_resolved) {
+                fprintf(stderr, "Error: AECB: cannot resolve [ABI] path\n");
+                aecb_destroy(aecb_doc);
+                return 1;
+            }
+            if (aethel_abi_profile_load(abi_resolved, &abi_profile,
+                                        aecb_err, sizeof(aecb_err)) != 0) {
+                fprintf(stderr, "Error: AECB ABI profile: %s\n", aecb_err);
+                free(abi_resolved); aecb_destroy(aecb_doc);
+                return 1;
+            }
+            free(abi_resolved);
+            have_abi_profile = 1;
+        } else {
+            if (aecb_runtime(aecb_doc) && strcmp(aecb_runtime(aecb_doc), "darwin") == 0)
+                abi_name = "darwin-arm64.aecb";
+            else
+                abi_name = "linux-arm64.aecb";
+            if (aethel_abi_profile_resolve_path(abi_name, g_argv0,
+                                                abi_path, sizeof(abi_path)) != 0) {
+                fprintf(stderr, "Error: AECB: cannot locate ABI profile '%s'\n", abi_name);
+                aecb_destroy(aecb_doc);
+                return 1;
+            }
+            if (aethel_abi_profile_load(abi_path, &abi_profile,
+                                        aecb_err, sizeof(aecb_err)) != 0) {
+                fprintf(stderr, "Error: AECB ABI profile: %s\n", aecb_err);
+                aecb_destroy(aecb_doc);
+                return 1;
+            }
+            have_abi_profile = 1;
+        }
+        if (opts->verbose) {
+            printf("[INFO] AECB: %s (%s), ISA=%s, ABI=%s\n",
+                   aecb_doc ? aecb_name(aecb_doc) : "?", opts->aecb_file,
+                   opts->isa, abi_profile.name);
+        }
+    } else if (target_format == FORMAT_MACOS) {
         char abi_path[1024];
         char abi_err[512];
         if (opts->isa_explicit && strcmp(opts->isa, "aarch64") != 0) {
@@ -2185,6 +2262,7 @@ static int run_compiler(CompilerOptions *opts) {
             case FORMAT_ROM: fmt_name = "ROM (Flash Image)"; break;
             case FORMAT_MACHO: fmt_name = "Mach-O (Bare-metal Apple Silicon)"; break;
             case FORMAT_MACOS: fmt_name = "Mach-O (macOS arm64 dynamic executable)"; break;
+            case FORMAT_AECB: fmt_name = "AECB (generic blueprint)"; break;
             case FORMAT_IM4P: fmt_name = "IM4P (Image4 Payload for iBoot)"; break;
             case FORMAT_WSYS: fmt_name = "WSYS (Windows Kernel Driver)"; break;
             case FORMAT_AEB: fmt_name = "AEB (standalone loadable AETB core; D-45)"; break;
@@ -2203,6 +2281,7 @@ static int run_compiler(CompilerOptions *opts) {
          target_format == FORMAT_ROM ||
          target_format == FORMAT_MACHO ||
          target_format == FORMAT_MACOS ||
+         target_format == FORMAT_AECB ||
          target_format == FORMAT_IM4P) &&
         strcmp(opts->mode, "architect") != 0) {
         effective_mode = "architect";
@@ -2327,7 +2406,7 @@ static int run_compiler(CompilerOptions *opts) {
                         target_format == FORMAT_AKI || 
                         target_format == FORMAT_SRV || target_format == FORMAT_HDA ||
                         target_format == FORMAT_ROM);
-    if (target_format == FORMAT_MACOS) {
+    if (target_format == FORMAT_MACOS || target_format == FORMAT_AECB) {
         gen->use_syscall = 0;
         gen->use_uefi = 0;
     }
@@ -2619,7 +2698,7 @@ static int run_compiler(CompilerOptions *opts) {
     /* Hosted weavers (macOS now, aecb later) still need the codegen record
      * (external calls + zone fixups) after ActFlow is extracted.  Keep the
      * generator alive until the format emitter has run. */
-    if (target_format != FORMAT_MACOS) {
+    if (target_format != FORMAT_MACOS && target_format != FORMAT_AECB) {
         codegen_destroy(gen);
         gen = NULL;
     }
@@ -3056,6 +3135,39 @@ static int run_compiler(CompilerOptions *opts) {
                     macho_err[0] ? macho_err : "<unknown>");
         }
     }
+    else if (target_format == FORMAT_AECB) {
+        char aecb_err[512];
+        const char *out = NULL;
+        if (opts->verbose) {
+            printf("[INFO] AECB weave: %s\n", opts->aecb_file);
+        }
+        aecb_err[0] = '\0';
+        out = (opts->output_file && strcmp(opts->output_file, "a.out") != 0)
+                  ? opts->output_file : NULL;
+        format_result = aecb_emit(aecb_doc, gen,
+                                  code, code_size,
+                                  mirror_data, mirror_size,
+                                  constant_data, constant_size,
+                                  pulse_mem_sz,
+                                  out, opts->verbose,
+                                  aecb_err, sizeof(aecb_err));
+        {
+            static char aecb_out[1024];
+            const char *actual = out ? out : aecb_output(aecb_doc);
+            if (actual) {
+                snprintf(aecb_out, sizeof(aecb_out), "%s", actual);
+                opts->output_file = aecb_out;
+            }
+        }
+        codegen_destroy(gen);
+        gen = NULL;
+        aecb_destroy(aecb_doc);
+        aecb_doc = NULL;
+        if (format_result != 0) {
+            fprintf(stderr, "Error: AECB weave failed: %s\n",
+                    aecb_err[0] ? aecb_err : "<unknown>");
+        }
+    }
     else if (target_format == FORMAT_IM4P) {
         if (opts->verbose) {
             printf("[INFO] 生成 IM4P Image4 容器（iBoot）: %s\n", output_file);
@@ -3254,6 +3366,14 @@ int main(int argc, char **argv) {
             }
             if (aecf.srv_mode_behavior >= 0 && opts.srv_mode_behavior == 2) {
                 opts.srv_mode_behavior = aecf.srv_mode_behavior;
+            }
+            /* [Weave]/[Blueprint]: the project manifest selects the generic
+             * aecb blueprint; an explicit --aecb on the command line wins. */
+            if (aecf.weave_blueprint && !opts.aecb_file) {
+                opts.aecb_file = aecf.weave_blueprint;
+            }
+            if (opts.verbose && opts.aecb_file) {
+                printf("[INFO] AECF weave blueprint: %s\n", opts.aecb_file);
             }
             
             /* AELibrary 自动化装配装甲 */

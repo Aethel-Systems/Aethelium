@@ -1,0 +1,85 @@
+// ELF64 AArch64 static executable blueprint.
+//
+// This document is the first user-facing proof that an image format can be
+// emitted without adding format code to the compiler.  The engine knows only
+// segments/zones/fields/bytes/seals; every ELF number below is data.
+//
+//   aethelc examples/hello.ae --aecb core/blueprints/elf-arm64.aecb -o /tmp/hello-elf
+//
+// Layout:
+//   0x0000  ELF64 header
+//   0x0040  two PT_LOAD program headers
+//   0x1000  ActFlow (R-X, vaddr 0x401000)
+//   page    ConstantTruth + MirrorState + PulseMemory (RW, vaddr 0x600000)
+
+> [Blueprint] : \linux/elf64
+[Runtime]: [linux]
+[Output]: [>:build-elf-hello]
+[Isa]: [arm64]
+[Bits]: [64]
+[Endian]: [little]
+
+> [Image] {
+    [Base]: [0x400000]
+    [File/Align]: [0x1000]
+    [Memory/Align]: [0x1000]
+    [Fill]: [0x00]
+}
+
+> [Segment/text] {
+    [File]: [0x1000]
+    [Vaddr]: [0x401000]
+    [Align]: [0x1000]
+    [Perm]: [r-x]
+    [Zone/act/flow]: [align=0x10]
+}
+
+> [Segment/data] {
+    [Vaddr]: [0x600000]
+    [Align]: [0x1000]
+    [Perm]: [rw-]
+    [Zone/constant/truth]: [align=0x10]
+    [Zone/mirror/state]: [align=0x10]
+    [Zone/pulse/memory]: [bss, align=0x10]
+}
+
+// --- ELF64 header ---------------------------------------------------------
+[Bytes]: [0x00, 0x7F, "ELF", 2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+[Field]: [0x10, u16, 2]                    // e_type = ET_EXEC
+[Field]: [0x12, u16, 183]                  // e_machine = EM_AARCH64
+[Field]: [0x14, u32, 1]                    // e_version
+[Field]: [0x18, u64, genesis\address]      // e_entry (runtime stub)
+[Field]: [0x20, u64, 0x40]                 // e_phoff
+[Field]: [0x28, u64, 0]                    // e_shoff (none)
+[Field]: [0x30, u32, 0]                    // e_flags
+[Field]: [0x34, u16, 64]                   // e_ehsize
+[Field]: [0x36, u16, 56]                   // e_phentsize
+[Field]: [0x38, u16, 2]                    // e_phnum
+[Field]: [0x3A, u16, 0]                    // e_shentsize
+[Field]: [0x3C, u16, 0]                    // e_shnum
+[Field]: [0x3E, u16, 0]                    // e_shstrndx
+
+// --- Program header 0: text (PT_LOAD, R-X) --------------------------------
+[Field]: [0x40, u32, 1]
+[Field]: [0x44, u32, 5]
+[Field]: [0x48, u64, 0x1000]
+[Field]: [0x50, u64, 0x401000]
+[Field]: [0x58, u64, 0x401000]
+[Field]: [0x60, u64, segment/text\size]
+[Field]: [0x68, u64, segment/text\memory/size]
+[Field]: [0x70, u64, 0x1000]
+
+// --- Program header 1: data (PT_LOAD, RW) ---------------------------------
+[Field]: [0x78, u32, 1]
+[Field]: [0x7C, u32, 6]
+[Field]: [0x80, u64, segment/data\file]
+[Field]: [0x88, u64, 0x600000]
+[Field]: [0x90, u64, 0x600000]
+[Field]: [0x98, u64, segment/data\size]
+[Field]: [0xA0, u64, segment/data\memory/size]
+[Field]: [0xA8, u64, 0x1000]
+
+> [Assert] {
+    [Expr]: [segment/text\size > 0]
+    [Message]: ["text segment is empty"]
+}

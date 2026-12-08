@@ -1,0 +1,121 @@
+# AECB — Aethelium Binary Blueprint
+
+`.aecb` is the **weaver's source document**, just as `.ae` is the filler's
+source.  It describes a complete image: segments, zones, numeric fields, byte
+strings, seals and assertions.  It is not a linker script: it never resolves
+external symbols, merges objects, or performs library search.  The compiler
+still emits a final binary directly from source.
+
+```sh
+aethelc app.ae --aecb core/blueprints/elf-arm64.aecb -o build/app
+```
+
+The driver parses the blueprint **before** codegen so it can learn the ISA,
+runtime and ABI profile; `aecb_emit()` runs after codegen with the filler's
+ActFlow / MirrorState / ConstantTruth / PulseMemory buffers.
+
+## Document shape
+
+```text
+// AECF surface: bracketed values, // comments, -to-/ path routing
+> [Blueprint] : \linux/elf64
+[Runtime]: [linux]
+[Isa]:     [arm64]
+[Bits]:    [64]
+[Endian]:  [little]
+[Output]:  [>:build-elf-hello]
+
+> [Image] {
+    [Base]:         [0x400000]
+    [File/Align]:   [0x1000]
+    [Memory/Align]: [0x1000]
+    [Fill]:         [0x00]
+}
+
+> [Segment/text] {
+    [File]:  [0x1000]
+    [Vaddr]: [0x401000]
+    [Align]: [0x1000]
+    [Perm]:  [r-x]
+    [Zone/act/flow]: [align=0x10]
+}
+
+> [Segment/data] {
+    [Vaddr]: [0x600000]
+    [Align]: [0x1000]
+    [Perm]:  [rw-]
+    [Zone/constant/truth]: [align=0x10]
+    [Zone/mirror/state]:   [align=0x10]
+    [Zone/pulse/memory]:   [bss, align=0x10]
+}
+
+[Bytes]: [0x00, 0x7F, "ELF", 2, 1, 1, 0, 0]
+[Field]: [0x10, u16, 2]                 // e_type
+[Field]: [0x12, u16, 183]               // e_machine
+[Field]: [0x18, u64, genesis\address]   // e_entry
+
+> [Seal] {
+    [Kind]: [crc32]
+    [At]:   [0x1C]
+    [From]: [0x00]
+    [To]:   [image\size]
+}
+
+> [Assert] {
+    [Expr]:    [segment/text\size > 0]
+    [Message]: ["text segment is empty"]
+}
+```
+
+## Keys and values
+
+- `[Output]`, `[Runtime]`, `[ABI]`, `[Isa]`, `[Bits]`, `[Endian]` are
+  document-level.  `[ABI]` may name a profile; otherwise `Runtime` selects
+  `linux-arm64.aecb` or `darwin-arm64.aecb`.
+- `[Image]`: `Base`, `File/Align`, `Memory/Align`, `Fill`, `Size`.
+- `[Segment/<name>]`: `File`, `Vaddr`, `Align`, `Perm`, plus `[Zone/<zone>]`.
+  Absent `File` auto-aligns after the previous segment; absent `Vaddr`
+  defaults to `image\base + file`.
+- Zones map to filler buffers: `act/flow`, `constant/truth`,
+  `mirror/state`, `pulse/memory` (BSS).  Attributes: `align=`, `file=`,
+  `vaddr=`, `fill=`, `bss`.
+- `[Field]: [offset, type, expression]`; type is `u8/u16/u32/u64` (also
+  `i8..i64`, optional `be`/`le` suffix).
+- `[Bytes]: [offset, 0x7F, "ELF", 2, ...]` (strings become UTF-8 bytes).
+- `[Seal]`: currently `crc32` over `[From, To)`, written at `At`.
+- `[Assert]`: a non-zero expression must hold or the weave fails.
+
+## Expressions
+
+Aethelium lexical rules apply: `/` is part of identifiers, `\` accesses a
+member, division is `÷` (UTF-8 `C3 B7`).  Supported names:
+
+```text
+image\base  image\size  image\end  image\file/align  image\memory/align
+segment/<name>\file|vaddr|size|memory/size|end|align
+zone/<name>\file|vaddr|size|end|align
+genesis\offset  genesis\address  build\epoch  build\version
+true false
+```
+
+Functions: `align(x,n)`, `divup(x,n)`, `min`, `max`, `abs`, `len`.
+Operators: `+ - * ÷ % & | ^ << >> == != < <= > >= && || ! ~`.  Integer
+arithmetic is checked for division/modulo by zero; align boundaries must be
+powers of two.
+
+AArch64 references to ConstantTruth/PulseMemory use **ADRP+ADD**, so a
+blueprint may place data anywhere in ±4 GiB of the code.  (The macOS emitter,
+which previously used ADR, shares the same ADRP+ADD fixups.)
+
+## Current slice
+
+Implemented and tested: Blueprint/Image/Segment/Zone/Field/Bytes/Seal/Assert,
+absolute and auto placement, BSS, CRC32, boundary checks, atomic output,
+AECF `[Weave]/[Blueprint]`, and the `core/blueprints/elf-arm64.aecb`
+ELF64/AArch64 ET_EXEC acceptance case.
+
+Next slices (documented, not yet in this commit): `[Table]` with
+fixed/variable/conditional records, `[Include]`, `[Blob]`, symbol/string/
+relocation table generation, and AECB-driven dynamic import tables.  None of
+those are required for the current ELF case; all format numbers for that case
+are already data, not C.

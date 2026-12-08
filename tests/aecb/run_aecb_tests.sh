@@ -1,0 +1,92 @@
+#!/usr/bin/env bash
+# =============================================================================
+# tests/aecb/run_aecb_tests.sh -- generic .aecb weaver gate.
+#
+# Compiles a real ELF64/AArch64 static executable from a .ae source plus
+# core/blueprints/elf-arm64.aecb (no per-format C in the pipeline), verifies
+# the ELF headers, and runs it in an Apple `container` Linux guest when the
+# container service is available.  Header verification always runs; the
+# execution half is skipped (not failed) when `container` is not running.
+#
+# Usage: tests/aecb/run_aecb_tests.sh [path-to-aethelc]
+# Exit:  0 PASS/SKIP-run, 1 FAIL.
+# =============================================================================
+set -u
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+AETHELC="${1:-$ROOT/build/output/aethelc}"
+OUT="$(mktemp -d "${TMPDIR:-/tmp}/aethelium-aecb-tests.XXXXXX")"
+trap 'rm -rf "$OUT"' EXIT
+
+PASS=0
+FAIL=0
+ok()  { PASS=$((PASS + 1)); printf 'ok   %s\n' "$1"; }
+bad() { FAIL=$((FAIL + 1)); printf 'FAIL %s\n' "$1"; }
+
+[ -x "$AETHELC" ] || { echo "FAIL: no compiler at $AETHELC" >&2; exit 1; }
+echo "compiler fingerprint: sha256=$(shasum -a 256 "$AETHELC" | awk '{print $1}')"
+
+cat > "$OUT/hello.ae" <<'AE'
+@entry
+func app/start() : Int32 {
+    print("hello elf")
+    return 0
+}
+AE
+
+if "$AETHELC" "$OUT/hello.ae" --aecb "$ROOT/core/blueprints/elf-arm64.aecb" \
+        -o "$OUT/hello" >"$OUT/compile.log" 2>&1; then
+    ok "aecb: ELF blueprint compiled without a format emitter"
+else
+    bad "aecb: compile failed: $(tail -3 "$OUT/compile.log" | tr '\n' ' ')"
+fi
+
+READELF="$(command -v llvm-readelf || true)"
+[ -n "$READELF" ] || READELF="$(command -v greadelf || true)"
+if [ -x "$OUT/hello" ] && file "$OUT/hello" | grep -q 'ELF 64-bit.*ARM aarch64'; then
+    if [ -n "$READELF" ]; then
+        H="$("$READELF" -h "$OUT/hello" 2>/dev/null)"
+        L="$("$READELF" -l "$OUT/hello" 2>/dev/null)"
+        if printf '%s' "$H" | grep -q 'Type:.*EXEC' &&
+           printf '%s' "$H" | grep -q 'Machine:.*AArch64' &&
+           printf '%s' "$H" | grep -q 'Entry point address:.*0x401' &&
+           printf '%s' "$L" | grep -q 'LOAD.*R E' &&
+           printf '%s' "$L" | grep -q 'LOAD.*RW'; then
+            ok "aecb: ELF header/program headers are ET_EXEC/AArch64 with RX+RW PT_LOAD"
+        else
+            bad "aecb: unexpected ELF headers"
+        fi
+    else
+        ok "aecb: ELF file recognised (no readelf available for field checks)"
+    fi
+else
+    bad "aecb: output is not an ELF64/AArch64 executable"
+fi
+
+# Execution: Apple container Linux guest (arm64).  Needs `container system start`.
+if [ -x "$OUT/hello" ] && command -v container >/dev/null 2>&1; then
+    if container system status >/dev/null 2>&1; then
+        IMAGE="${AECB_TEST_IMAGE:-ubuntu:24.04}"
+        if ! container image inspect "$IMAGE" >/dev/null 2>&1; then
+            container image pull "$IMAGE" >"$OUT/pull.log" 2>&1 || true
+        fi
+        if container image inspect "$IMAGE" >/dev/null 2>&1; then
+            RUN_OUT="$(container run --rm -v "$OUT:/work" "$IMAGE" /work/hello 2>"$OUT/run.err")"
+            RC=$?
+            if [ "$RC" -eq 0 ] && printf '%s' "$RUN_OUT" | grep -q 'hello elf'; then
+                ok "aecb: ELF runs in Apple container ($IMAGE), stdout='hello elf'"
+            else
+                bad "aecb: container run rc=$RC stdout='$RUN_OUT' err=$(tail -2 "$OUT/run.err" | tr '\n' ' ')"
+            fi
+        else
+            echo "SKIP: container image '$IMAGE' unavailable (set AECB_TEST_IMAGE or pull it)"
+        fi
+    else
+        echo "SKIP: container service not running; run 'container system start' to execute the ELF"
+    fi
+else
+    echo "SKIP: no Apple container CLI on this host"
+fi
+
+echo "RESULT: PASS=$PASS FAIL=$FAIL"
+[ "$FAIL" -eq 0 ]

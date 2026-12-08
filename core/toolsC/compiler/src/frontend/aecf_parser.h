@@ -58,6 +58,9 @@ typedef struct {
     uint64_t srv_sip_policy;
     int  srv_privilege_level; /* -1 = 未给出 */
     int  srv_mode_behavior;   /* -1 = 未给出（0/1/2） */
+
+    /* [Weave]/[Blueprint]: generic aecb blueprint path (AECF project key). */
+    char *weave_blueprint;
 } AecfConfig;
 
 void aecf_config_init(AecfConfig *config);

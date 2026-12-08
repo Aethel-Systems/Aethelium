@@ -57,6 +57,7 @@
 #define MC_TF_HDA  3
 #define MC_TF_AEB  13
 #define MC_TF_MACOS 14
+#define MC_TF_AECB 15
 
 #define EXE_PORTAL_STACK_FRAME_SIZE 0x80
 #define EXE_PORTAL_SLOT_NTWRITEFILE 0x00
@@ -1804,6 +1805,7 @@ typedef struct {
 typedef struct {
     size_t code_off;
     size_t truth_off;
+    uint8_t form;   /* 0 = ADR, 1 = ADRP+ADD (AArch64 far address) */
 } McTruthFixup;
 
 /* 函数地址前向引用修正（&func / func 作为立即地址） */
@@ -1831,6 +1833,7 @@ typedef struct {
     uint64_t code_off;
     uint64_t target_off;  /* truth/pulse buffer offset */
     int is_pulse;
+    uint8_t form;         /* 0 = ADR, 1 = ADRP+ADD */
 } McZoneFixup;
 
 struct CodegenRuntime {
@@ -1957,6 +1960,7 @@ static int codegen_runtime_add_zone_fixup(CodegenRuntime *rt, uint64_t code_off,
     rt->zone_fixups[rt->zone_fixup_count].code_off = code_off;
     rt->zone_fixups[rt->zone_fixup_count].target_off = target_off;
     rt->zone_fixups[rt->zone_fixup_count].is_pulse = is_pulse;
+    rt->zone_fixups[rt->zone_fixup_count].form = 0;
     rt->zone_fixup_count++;
     return 0;
 }
@@ -5272,7 +5276,8 @@ typedef enum {
     MC_PRINT_MODE_UEFI = 2,
     MC_PRINT_MODE_EXE_PORTAL = 3,
     MC_PRINT_MODE_WSYS_DBGPRINT = 4,
-    MC_PRINT_MODE_DARWIN = 5
+    MC_PRINT_MODE_DARWIN = 5,
+    MC_PRINT_MODE_ABI_SYSCALL = 6
 } McPrintMode;
 
 typedef struct {
@@ -5640,6 +5645,12 @@ static McPrintMode mc_select_print_mode(const McCtx *ctx) {
     if (ctx->target_format == FORMAT_EXE) return MC_PRINT_MODE_EXE_PORTAL;
     if (ctx->target_format == FORMAT_WSYS) return MC_PRINT_MODE_WSYS_DBGPRINT;
     if (ctx->target_format == MC_TF_MACOS) return MC_PRINT_MODE_DARWIN;
+    if (ctx->target_format == MC_TF_AECB && ctx->runtime && ctx->runtime->abi) {
+        if (ctx->runtime->abi->write.kind == AETHEL_ABI_RUNTIME_SYSCALL)
+            return MC_PRINT_MODE_ABI_SYSCALL;
+        if (ctx->runtime->abi->write.kind == AETHEL_ABI_RUNTIME_CALL)
+            return MC_PRINT_MODE_DARWIN;
+    }
     if (ctx->target_format == 4 || ctx->target_format == 7) return MC_PRINT_MODE_UEFI;
     if (ctx->current_func_is_efi) return MC_PRINT_MODE_UEFI;
     /* ROM firmware uses raw hardware output (VGA/COM) */
@@ -6590,6 +6601,39 @@ static int mc_emit_vga_font_write8x16(McCtx *ctx, uint8_t code,
     return 0;
 }
 
+static int mc_emit_a64_adrp_add(McBuf *b, int rd, int rn, uint32_t add_imm) {
+    if (!b || rd < 0 || rd > 31 || rn < 0 || rn > 31) return -1;
+    if (mc_emit_u32(b, 0x90000000u | (uint32_t)rd) != 0) return -1;
+    return mc_emit_u32(b, 0x91000000u | ((add_imm & 0xFFFu) << 10) |
+                          ((uint32_t)rn << 5) | (uint32_t)rd);
+}
+
+/* Patch one ADRP (page delta in bytes) and one ADD-immediate at off/off+4.
+ * The immediate is patched by the caller with the low 12 bits of the target. */
+static int mc_patch_a64_adrp_add(McBuf *b, size_t off, int64_t page_disp,
+                                 uint32_t add_imm) {
+    uint32_t insn;
+    uint32_t rd;
+    if (!b || off + 8 > b->size) return -1;
+    if (page_disp < -(1LL << 32) || page_disp >= (1LL << 32)) return -1;
+    insn = mc_read_u32(b, off);
+    rd = insn & 31u;
+    {
+        uint32_t immlo = (uint32_t)(page_disp >> 12) & 3u;
+        uint32_t immhi = (uint32_t)(page_disp >> 14) & 0x7FFFFu;
+        uint32_t adrp = 0x90000000u | (immlo << 29) | (immhi << 5) | rd;
+        if (mc_patch_u32(b, off, adrp) != 0) return -1;
+    }
+    {
+        uint32_t insn2 = mc_read_u32(b, off + 4);
+        uint32_t rn = (insn2 >> 5) & 31u;
+        uint32_t add = 0x91000000u | ((add_imm & 0xFFFu) << 10) |
+                       (rn << 5) | (insn2 & 31u);
+        if (mc_patch_u32(b, off + 4, add) != 0) return -1;
+    }
+    return 0;
+}
+
 static int mc_emit_embed_blob_and_lea_reg(McCtx *ctx, const uint8_t *blob, size_t blob_len, int dst_reg_low3) {
     size_t truth_pos;
     uint8_t modrm;
@@ -6604,7 +6648,8 @@ static int mc_emit_embed_blob_and_lea_reg(McCtx *ctx, const uint8_t *blob, size_
     
     /* 2. 发射取址指令到 ActFlow */
     if (mc_is_aarch64(ctx)) {
-        if (mc_emit_a64_insn(&ctx->code, a64_insn_adr(dst_reg_low3, 0)) != 0) return -1;
+        /* Far-capable ADRP+ADD against the eventual ConstantTruth address. */
+        if (mc_emit_a64_adrp_add(&ctx->code, dst_reg_low3, dst_reg_low3, 0) != 0) return -1;
     } else {
         modrm = (uint8_t)(0x05 | ((dst_reg_low3 & 0x7) << 3));
         if (mc_emit_u8(&ctx->code, 0x48) != 0 || mc_emit_u8(&ctx->code, 0x8D) != 0 || mc_emit_u8(&ctx->code, modrm) != 0) return -1;
@@ -6617,8 +6662,9 @@ static int mc_emit_embed_blob_and_lea_reg(McCtx *ctx, const uint8_t *blob, size_
         if (!grown) return -1;
         ctx->truth_fixups = grown;
     }
-    ctx->truth_fixups[ctx->truth_fixup_count].code_off = mc_is_aarch64(ctx) ? (ctx->code.size - 4) : ctx->code.size;
+    ctx->truth_fixups[ctx->truth_fixup_count].code_off = mc_is_aarch64(ctx) ? (ctx->code.size - 8) : ctx->code.size;
     ctx->truth_fixups[ctx->truth_fixup_count].truth_off = truth_pos;
+    ctx->truth_fixups[ctx->truth_fixup_count].form = mc_is_aarch64(ctx) ? 1u : 0u;
     ctx->truth_fixup_count++;
     
     /* 4. 发射占位符等待最终化时覆写 */
@@ -6633,7 +6679,8 @@ static int mc_record_truth_addr_fixup(McCtx *ctx, size_t truth_off, int dst_reg_
     uint8_t modrm;
     if (!ctx || dst_reg_low3 < 0 || dst_reg_low3 > 7) return -1;
     if (mc_is_aarch64(ctx)) {
-        if (mc_emit_a64_insn(&ctx->code, a64_insn_adr(dst_reg_low3, 0)) != 0) return -1;
+        /* Far-capable ADRP+ADD against the eventual ConstantTruth address. */
+        if (mc_emit_a64_adrp_add(&ctx->code, dst_reg_low3, dst_reg_low3, 0) != 0) return -1;
     } else {
         modrm = (uint8_t)(0x05 | ((dst_reg_low3 & 0x7) << 3));
         if (mc_emit_u8(&ctx->code, 0x48) != 0 || mc_emit_u8(&ctx->code, 0x8D) != 0 || mc_emit_u8(&ctx->code, modrm) != 0) return -1;
@@ -6644,8 +6691,9 @@ static int mc_record_truth_addr_fixup(McCtx *ctx, size_t truth_off, int dst_reg_
         if (!grown) return -1;
         ctx->truth_fixups = grown;
     }
-    ctx->truth_fixups[ctx->truth_fixup_count].code_off = mc_is_aarch64(ctx) ? (ctx->code.size - 4) : ctx->code.size;
+    ctx->truth_fixups[ctx->truth_fixup_count].code_off = mc_is_aarch64(ctx) ? (ctx->code.size - 8) : ctx->code.size;
     ctx->truth_fixups[ctx->truth_fixup_count].truth_off = truth_off;
+    ctx->truth_fixups[ctx->truth_fixup_count].form = mc_is_aarch64(ctx) ? 1u : 0u;
     ctx->truth_fixup_count++;
     if (mc_is_aarch64(ctx)) return 0;
     return mc_emit_u32(&ctx->code, 0);
@@ -6655,7 +6703,8 @@ static int mc_record_pulse_mem_addr_fixup(McCtx *ctx, size_t pulse_off, int dst_
     uint8_t modrm;
     if (!ctx || dst_reg_low3 < 0 || dst_reg_low3 > 7) return -1;
     if (mc_is_aarch64(ctx)) {
-        if (mc_emit_a64_insn(&ctx->code, a64_insn_adr(dst_reg_low3, 0)) != 0) return -1;
+        /* Far-capable ADRP+ADD against the eventual ConstantTruth address. */
+        if (mc_emit_a64_adrp_add(&ctx->code, dst_reg_low3, dst_reg_low3, 0) != 0) return -1;
     } else {
         modrm = (uint8_t)(0x05 | ((dst_reg_low3 & 0x7) << 3));
         if (mc_emit_u8(&ctx->code, 0x48) != 0 || mc_emit_u8(&ctx->code, 0x8D) != 0 || mc_emit_u8(&ctx->code, modrm) != 0) return -1;
@@ -6666,7 +6715,8 @@ static int mc_record_pulse_mem_addr_fixup(McCtx *ctx, size_t pulse_off, int dst_
         if (!grown) return -1;
         ctx->truth_fixups = grown;
     }
-    ctx->truth_fixups[ctx->truth_fixup_count].code_off = mc_is_aarch64(ctx) ? (ctx->code.size - 4) : ctx->code.size;
+    ctx->truth_fixups[ctx->truth_fixup_count].code_off = mc_is_aarch64(ctx) ? (ctx->code.size - 8) : ctx->code.size;
+    ctx->truth_fixups[ctx->truth_fixup_count].form = mc_is_aarch64(ctx) ? 1u : 0u;
     /* 用最高位 1ULL << 63 标记这是对 PulseMemory 的相对引用 */
     ctx->truth_fixups[ctx->truth_fixup_count].truth_off = pulse_off | (1ULL << 63);
     ctx->truth_fixup_count++;
@@ -6696,6 +6746,24 @@ static int mc_emit_print_buffer(McCtx *ctx, McPrintMode mode, const uint8_t *buf
             /* 4. 清理栈帧 */
             if (mc_emit_a64_insn(&ctx->code, a64_insn_add_imm(31, 31, 16)) != 0) return -1;
             return 0;
+        }
+        if (mode == MC_PRINT_MODE_ABI_SYSCALL && ctx->runtime && ctx->runtime->abi) {
+            const AetheliumAbiProfile *abi = ctx->runtime->abi;
+            if (abi->syscall_insn != AETHEL_ABI_SYSCALL_INSN_SVC || !abi->write.number) {
+                mc_error(ctx, NULL, "ABI syscall write is not an SVC profile");
+                return -1;
+            }
+            if (!buf) {
+                mc_error(ctx, NULL, "runtime integer print is not implemented for syscall ABIs");
+                return -1;
+            }
+            if (len == 0) return 0;
+            if (mc_emit_embed_blob_and_lea_reg(ctx, buf, len, 1) != 0) return -1; /* x1 */
+            if (len > 0xFFFFFFFFu) return -1;
+            if (mc_emit_mov_esi_imm32(ctx, (uint32_t)len) != 0) return -1; /* x2 */
+            if (mc_emit_mov_acc_imm(ctx, (int64_t)abi->write.fd) != 0) return -1; /* x0 */
+            if (mc_emit_a64_load_imm_reg(ctx, 16, abi->write.number) != 0) return -1;
+            return mc_emit_a64_insn(&ctx->code, A64_INSN_SVC_0);
         }
         if (mode == MC_PRINT_MODE_DARWIN) {
             const char *ws = mc_runtime_write_symbol(ctx);
@@ -12745,6 +12813,13 @@ static int mc_resolve_calls(McCtx *ctx) {
              * 保留例外：EXE/WSYS 这类宿主目标确实存在由链接器/加载器解析的
              * 外部符号，故仍然登记外部重定位。
              */
+            if (ctx->target_format == MC_TF_AECB) {
+                mc_error(ctx, NULL,
+                         "AECB image calls undefined symbol '%s'; external host imports "
+                         "are not implemented for aecb yet (use a syscall ABI)",
+                         target_name);
+                return -1;
+            }
             if (ctx->target_format == MC_TF_MACOS) {
                 McExternDecl *ext = codegen_runtime_find_extern(ctx->runtime, target_name);
                 if (!ext) {
@@ -13633,33 +13708,33 @@ int codegen_generate(CodeGenerator *gen, ASTNode *ast) {
         }
     }
 
-    if (gen->target_format == MC_TF_MACOS) {
+    if (gen->target_format == MC_TF_MACOS || gen->target_format == MC_TF_AECB) {
         const AetheliumAbiProfile *abi = gen->abi_profile;
         CodegenRuntime *rt = gen->runtime;
         size_t stub_off;
         if (!rt || !abi) {
-            strcpy(gen->error, "macOS target requires an [ABI] profile");
+            strcpy(gen->error, "hosted target requires an [ABI] profile");
             mc_ctx_free(&mc);
             aetb_gen_destroy(aetb);
             free(reachable_flags);
             return 1;
         }
         if (!found_entry) {
-            strcpy(gen->error, "macOS target requires an explicit @entry function or --entry");
+            strcpy(gen->error, "hosted target requires an explicit @entry function or --entry");
             mc_ctx_free(&mc);
             aetb_gen_destroy(aetb);
             free(reachable_flags);
             return 1;
         }
         if (!mc_is_aarch64(&mc)) {
-            strcpy(gen->error, "macOS target currently supports AArch64 only");
+            strcpy(gen->error, "hosted target currently supports AArch64 only");
             mc_ctx_free(&mc);
             aetb_gen_destroy(aetb);
             free(reachable_flags);
             return 1;
         }
         if (abi->entry_kind != AETHEL_ABI_RUNTIME_CALL) {
-            strcpy(gen->error, "macOS ABI profile must declare Runtime/Entry as call");
+            strcpy(gen->error, "hosted ABI profile must declare Runtime/Entry as call");
             mc_ctx_free(&mc);
             aetb_gen_destroy(aetb);
             free(reachable_flags);
@@ -13670,16 +13745,24 @@ int codegen_generate(CodeGenerator *gen, ASTNode *ast) {
         /* bl <user @entry> -- x0 carries the entry return value into exit(). */
         if (mc_emit_a64_insn(&mc.code, a64_insn_bl(0)) != 0 ||
             mc_patch_a64_b26(&mc.code, stub_off, (int64_t)mc.entry_point) != 0) {
-            strcpy(gen->error, "Failed to emit macOS runtime entry stub (entry out of BL range)");
+            strcpy(gen->error, "Failed to emit runtime entry stub (entry out of BL range)");
             mc_ctx_free(&mc);
             aetb_gen_destroy(aetb);
             free(reachable_flags);
             return 1;
         }
         if (abi->exit.kind == AETHEL_ABI_RUNTIME_CALL) {
+            if (gen->target_format == MC_TF_AECB) {
+                strcpy(gen->error, "aecb: external-call exit ABI needs import tables "
+                                   "(not implemented); use a syscall ABI for ELF");
+                mc_ctx_free(&mc);
+                aetb_gen_destroy(aetb);
+                free(reachable_flags);
+                return 1;
+            }
             if (!abi->exit.symbol[0] ||
                 mc_emit_external_call(&mc, abi->exit.symbol, abi->exit.dylib) != 0) {
-                strcpy(gen->error, "Failed to emit macOS runtime exit call");
+                strcpy(gen->error, "Failed to emit runtime exit call");
                 mc_ctx_free(&mc);
                 aetb_gen_destroy(aetb);
                 free(reachable_flags);
@@ -13688,7 +13771,7 @@ int codegen_generate(CodeGenerator *gen, ASTNode *ast) {
         } else if (abi->exit.kind == AETHEL_ABI_RUNTIME_SYSCALL) {
             if (mc_emit_a64_load_imm_reg(&mc, 16, abi->exit.number) != 0 ||
                 mc_emit_a64_insn(&mc.code, A64_INSN_SVC_0) != 0) {
-                strcpy(gen->error, "Failed to emit macOS runtime exit syscall");
+                strcpy(gen->error, "Failed to emit runtime exit syscall");
                 mc_ctx_free(&mc);
                 aetb_gen_destroy(aetb);
                 free(reachable_flags);
@@ -13696,7 +13779,7 @@ int codegen_generate(CodeGenerator *gen, ASTNode *ast) {
             }
         } else {
             if (mc_emit_a64_insn(&mc.code, A64_INSN_RET) != 0) {
-                strcpy(gen->error, "Failed to emit macOS runtime entry return");
+                strcpy(gen->error, "Failed to emit runtime entry return");
                 mc_ctx_free(&mc);
                 aetb_gen_destroy(aetb);
                 free(reachable_flags);
@@ -13738,7 +13821,7 @@ int codegen_generate(CodeGenerator *gen, ASTNode *ast) {
 
     uint32_t mirror_state_size = aetb->mirror_state_size;
 
-    if (gen->target_format == MC_TF_MACOS && gen->runtime) {
+    if ((gen->target_format == MC_TF_MACOS || gen->target_format == MC_TF_AECB) && gen->runtime) {
         CodegenRuntime *rt = gen->runtime;
         size_t zi;
         rt->code_size = mc.code.size;
@@ -13759,6 +13842,8 @@ int codegen_generate(CodeGenerator *gen, ASTNode *ast) {
                 free(reachable_flags);
                 return 1;
             }
+            rt->zone_fixups[rt->zone_fixup_count - 1].form =
+                mc.truth_fixups[zi].form;
         }
     }
 
@@ -13928,13 +14013,27 @@ int codegen_generate(CodeGenerator *gen, ASTNode *ast) {
         }
 
         if (mc_is_aarch64(&mc)) {
-            int32_t adr_disp = (int32_t)(target_off - (int64_t)code_off);
-            if (mc_patch_a64_adr(&mc.code, code_off, adr_disp) != 0) {
-                strcpy(gen->error, "ADR-relative offset to ConstantTruth out of range");
-                mc_ctx_free(&mc);
-                aetb_gen_destroy(aetb);
-                free(reachable_flags);
-                return 1;
+            int64_t target = target_off;
+            int64_t pc = (int64_t)code_off;
+            if (mc.truth_fixups[i].form == 1u) {
+                int64_t page_disp = (target & ~0xFFFLL) - (pc & ~0xFFFLL);
+                if (mc_patch_a64_adrp_add(&mc.code, code_off, page_disp,
+                                          (uint32_t)(target & 0xFFFu)) != 0) {
+                    strcpy(gen->error, "ADRP+ADD offset to ConstantTruth out of range");
+                    mc_ctx_free(&mc);
+                    aetb_gen_destroy(aetb);
+                    free(reachable_flags);
+                    return 1;
+                }
+            } else {
+                int32_t adr_disp = (int32_t)(target - pc);
+                if (mc_patch_a64_adr(&mc.code, code_off, adr_disp) != 0) {
+                    strcpy(gen->error, "ADR-relative offset to ConstantTruth out of range");
+                    mc_ctx_free(&mc);
+                    aetb_gen_destroy(aetb);
+                    free(reachable_flags);
+                    return 1;
+                }
             }
         } else {
             int64_t disp64 = target_off - ((int64_t)code_off + 4);
@@ -14077,7 +14176,13 @@ int codegen_relocate_zones(CodeGenerator *gen, uint8_t *code, size_t code_size,
                      f->is_pulse ? "pulse/memory" : "constant/truth");
             return -1;
         }
-        if (f->code_off + 4 > code_size) {
+        if (f->code_off + 8 > code_size && a64) {
+            snprintf(gen->error, sizeof(gen->error),
+                     "zone relocation: fixup at 0x%llx is outside ActFlow (0x%zx bytes)",
+                     (unsigned long long)f->code_off, code_size);
+            return -1;
+        }
+        if (!a64 && f->code_off + 4 > code_size) {
             snprintf(gen->error, sizeof(gen->error),
                      "zone relocation: fixup at 0x%llx is outside ActFlow (0x%zx bytes)",
                      (unsigned long long)f->code_off, code_size);
@@ -14086,13 +14191,25 @@ int codegen_relocate_zones(CodeGenerator *gen, uint8_t *code, size_t code_size,
         target_va = base_va + f->target_off;
         if (a64) {
             uint64_t insn_va = code_va + f->code_off;
-            int64_t disp = (int64_t)target_va - (int64_t)insn_va;
-            if (disp < -(1LL << 20) || disp >= (1LL << 20) ||
-                mc_patch_a64_adr(&view, (size_t)f->code_off, (int32_t)disp) != 0) {
-                snprintf(gen->error, sizeof(gen->error),
-                         "zone relocation: ADR range error (code=0x%llx target=0x%llx)",
-                         (unsigned long long)insn_va, (unsigned long long)target_va);
-                return -1;
+            if (f->form == 1u) {
+                int64_t page_disp = (int64_t)(target_va & ~0xFFFULL) -
+                                    (int64_t)(insn_va & ~0xFFFULL);
+                if (mc_patch_a64_adrp_add(&view, (size_t)f->code_off, page_disp,
+                                          (uint32_t)(target_va & 0xFFFu)) != 0) {
+                    snprintf(gen->error, sizeof(gen->error),
+                             "zone relocation: ADRP+ADD range error (code=0x%llx target=0x%llx)",
+                             (unsigned long long)insn_va, (unsigned long long)target_va);
+                    return -1;
+                }
+            } else {
+                int64_t disp = (int64_t)target_va - (int64_t)insn_va;
+                if (disp < -(1LL << 20) || disp >= (1LL << 20) ||
+                    mc_patch_a64_adr(&view, (size_t)f->code_off, (int32_t)disp) != 0) {
+                    snprintf(gen->error, sizeof(gen->error),
+                             "zone relocation: ADR range error (code=0x%llx target=0x%llx)",
+                             (unsigned long long)insn_va, (unsigned long long)target_va);
+                    return -1;
+                }
             }
         } else {
             uint64_t insn_va = code_va + f->code_off;

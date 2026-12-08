@@ -225,7 +225,7 @@ COMPILER_C_FORMAT_MACHO := $(COMPILER_C_FORMATS_DIR)/macho/macho_weaver.c
 COMPILER_C_FORMAT_DER := $(COMPILER_C_FORMATS_DIR)/im4p/der_encoder.c
 COMPILER_C_FORMAT_IM4P := $(COMPILER_C_FORMATS_DIR)/im4p/im4p_generator.c
 
-COMPILER_C_WEAVER_SRCS := $(WEAVER_DIR)/src/abi_profile.c $(WEAVER_DIR)/src/sha256.c $(WEAVER_DIR)/src/macho_signature.c $(WEAVER_DIR)/src/macho_exec.c
+COMPILER_C_WEAVER_SRCS := $(WEAVER_DIR)/src/abi_profile.c $(WEAVER_DIR)/src/sha256.c $(WEAVER_DIR)/src/macho_signature.c $(WEAVER_DIR)/src/macho_exec.c $(WEAVER_DIR)/src/aecb.c
 COMPILER_C_SRCS := $(COMPILER_C_MAIN) $(COMPILER_C_AETHELC) \
 	$(COMPILER_C_LEXER) $(COMPILER_C_UNIX_STRIKE) $(COMPILER_C_STRING_TABLE) $(COMPILER_C_STRING_TABLE_INTEGRATION) \
 	$(COMPILER_C_PREPROCESS) $(COMPILER_C_SEMANTIC) $(COMPILER_C_PARSER) $(COMPILER_C_SILICON_SEM) $(COMPILER_C_IMPORT_RESOLVER) $(COMPILER_C_AECF_PARSER) \
@@ -476,7 +476,7 @@ aefstool-test: $(AEFSTOOL_OUT)
 # =============================================================================
 PYTHON ?= python3
 
-test: test-compiler test-macos
+test: test-compiler test-macos test-aecb
 
 test-compiler: $(COMPILER_CORE)
 	@chmod +x tests/run_compiler_tests.sh tests/gen_isa_corpus.py tests/isa_golden.py \
@@ -498,6 +498,12 @@ test-compiler: $(COMPILER_CORE)
 test-macos: $(COMPILER_CORE)
 	@chmod +x tests/macos/run_macos_tests.sh
 	@tests/macos/run_macos_tests.sh $(COMPILER_CORE) || { rc=$$?; if [ $$rc -eq 77 ]; then exit 0; fi; exit $$rc; }
+
+# Generic aecb weaver: compile a real ELF64/AArch64 from a blueprint and run it
+# in an Apple container Linux guest when the service is available.
+test-aecb: $(COMPILER_CORE)
+	@chmod +x tests/aecb/run_aecb_tests.sh
+	@tests/aecb/run_aecb_tests.sh $(COMPILER_CORE)
 
 # ISA byte-level golden only (fast; same independent NASM reference).
 test-isa: $(COMPILER_CORE)
