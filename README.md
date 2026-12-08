@@ -35,6 +35,32 @@ Aethelium/
 
 ---
 
+## 🧵 Hosted Targets and the Generic Weaver
+
+*   **Native macOS arm64 executable (`--format macos`)** emits an `MH_EXECUTE`
+    image, binds libSystem through dyld (chained fixups, GOT, stubs, `LC_MAIN`,
+    in-process ad-hoc signature) and links the Darwin runtime wrappers by
+    default.  No external linker or `codesign` is invoked.
+*   **Generic `.aecb` weaver (`--aecb <blueprint>`)** describes segments,
+    zones, fields, tables, seals and assertions in AECF/Aethelium syntax; the
+    compiler emits any self-contained image directly.  `core/blueprints/
+    elf-arm64.aecb` produces an ELF64/AArch64 executable that runs in an Apple
+    container Ubuntu arm64 guest.
+*   **ABI profiles (`core/abi/*.aecb`)** make the syscall instruction/register,
+    number, dylib calls and entry/exit contract data: Darwin uses `x16` +
+    libSystem, Linux uses `x8` + `svc`.
+
+```sh
+# macOS arm64
+./build/output/aethelc examples/MacOSRuntime.ae --format macos -o /tmp/macos-runtime
+/tmp/macos-runtime
+
+# ELF64/AArch64 from a blueprint
+./build/output/aethelc examples/hello.ae --aecb core/blueprints/elf-arm64.aecb -o /tmp/hello-elf
+```
+
+---
+
 ## 🛠 Build Workflow and Dependencies
 
 ## Windows users are recommended to download the compiler's .exe file directly via Release to avoid using a Posix simulation layer to build the source code.
