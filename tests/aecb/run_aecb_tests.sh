@@ -65,24 +65,20 @@ fi
 
 # Execution: Apple container Linux guest (arm64).  Needs `container system start`.
 if [ -x "$OUT/hello" ] && command -v container >/dev/null 2>&1; then
-    if container system status >/dev/null 2>&1; then
-        IMAGE="${AECB_TEST_IMAGE:-ubuntu:24.04}"
-        if ! container image inspect "$IMAGE" >/dev/null 2>&1; then
-            container image pull "$IMAGE" >"$OUT/pull.log" 2>&1 || true
-        fi
-        if container image inspect "$IMAGE" >/dev/null 2>&1; then
-            RUN_OUT="$(container run --rm -v "$OUT:/work" "$IMAGE" /work/hello 2>"$OUT/run.err")"
-            RC=$?
-            if [ "$RC" -eq 0 ] && printf '%s' "$RUN_OUT" | grep -q 'hello elf'; then
-                ok "aecb: ELF runs in Apple container ($IMAGE), stdout='hello elf'"
-            else
-                bad "aecb: container run rc=$RC stdout='$RUN_OUT' err=$(tail -2 "$OUT/run.err" | tr '\n' ' ')"
-            fi
+    IMAGE="${AECB_TEST_IMAGE:-ubuntu:latest}"
+    if ! container image inspect "$IMAGE" >/dev/null 2>&1; then
+        container image pull "$IMAGE" >"$OUT/pull.log" 2>&1 || true
+    fi
+    if container image inspect "$IMAGE" >/dev/null 2>&1; then
+        RUN_OUT="$(container run --rm -v "$OUT:/work" "$IMAGE" /work/hello 2>"$OUT/run.err")"
+        RC=$?
+        if [ "$RC" -eq 0 ] && printf '%s' "$RUN_OUT" | grep -q 'hello elf'; then
+            ok "aecb: ELF runs in Apple container ($IMAGE), stdout='hello elf'"
         else
-            echo "SKIP: container image '$IMAGE' unavailable (set AECB_TEST_IMAGE or pull it)"
+            bad "aecb: container run rc=$RC stdout='$RUN_OUT' err=$(tail -2 "$OUT/run.err" | tr '\n' ' ')"
         fi
     else
-        echo "SKIP: container service not running; run 'container system start' to execute the ELF"
+        echo "SKIP: container image '$IMAGE' unavailable (set AECB_TEST_IMAGE or pull it)"
     fi
 else
     echo "SKIP: no Apple container CLI on this host"

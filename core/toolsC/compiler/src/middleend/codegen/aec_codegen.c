@@ -5639,6 +5639,8 @@ static const ExeHostCallSpec *mc_find_wsys_host_call(const McCtx *ctx, const cha
     return NULL;
 }
 
+static int mc_a64_reg_id_from_name(const char *name);
+
 static McPrintMode mc_select_print_mode(const McCtx *ctx) {
     if (!ctx) return MC_PRINT_MODE_SYSCALL;
     /* UEFI/PE targets must never emit syscall-based print stubs. */
@@ -6762,7 +6764,11 @@ static int mc_emit_print_buffer(McCtx *ctx, McPrintMode mode, const uint8_t *buf
             if (len > 0xFFFFFFFFu) return -1;
             if (mc_emit_mov_esi_imm32(ctx, (uint32_t)len) != 0) return -1; /* x2 */
             if (mc_emit_mov_acc_imm(ctx, (int64_t)abi->write.fd) != 0) return -1; /* x0 */
-            if (mc_emit_a64_load_imm_reg(ctx, 16, abi->write.number) != 0) return -1;
+            {
+                int nreg = mc_a64_reg_id_from_name(abi->syscall_number_reg);
+                if (nreg < 0) nreg = 8; /* Linux AArch64 default */
+                if (mc_emit_a64_load_imm_reg(ctx, nreg, abi->write.number) != 0) return -1;
+            }
             return mc_emit_a64_insn(&ctx->code, A64_INSN_SVC_0);
         }
         if (mode == MC_PRINT_MODE_DARWIN) {
@@ -13769,7 +13775,9 @@ int codegen_generate(CodeGenerator *gen, ASTNode *ast) {
                 return 1;
             }
         } else if (abi->exit.kind == AETHEL_ABI_RUNTIME_SYSCALL) {
-            if (mc_emit_a64_load_imm_reg(&mc, 16, abi->exit.number) != 0 ||
+            int nreg = mc_a64_reg_id_from_name(abi->syscall_number_reg);
+            if (nreg < 0) nreg = 8;
+            if (mc_emit_a64_load_imm_reg(&mc, nreg, abi->exit.number) != 0 ||
                 mc_emit_a64_insn(&mc.code, A64_INSN_SVC_0) != 0) {
                 strcpy(gen->error, "Failed to emit runtime exit syscall");
                 mc_ctx_free(&mc);

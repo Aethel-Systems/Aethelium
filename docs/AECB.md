@@ -78,7 +78,9 @@ ActFlow / MirrorState / ConstantTruth / PulseMemory buffers.
   defaults to `image\base + file`.
 - Zones map to filler buffers: `act/flow`, `constant/truth`,
   `mirror/state`, `pulse/memory` (BSS).  Attributes: `align=`, `file=`,
-  `vaddr=`, `fill=`, `bss`.
+  `vaddr=`, `fill=`, `bss`.  Hosted runtime profiles own the syscall register:
+  Linux AArch64 uses `x8` for the syscall number (`x16` is the Darwin
+  convention).
 - `[Field]: [offset, type, expression]`; type is `u8/u16/u32/u64` (also
   `i8..i64`, optional `be`/`le` suffix).
 - `[Bytes]: [offset, 0x7F, "ELF", 2, ...]` (strings become UTF-8 bytes).
@@ -112,7 +114,9 @@ which previously used ADR, shares the same ADRP+ADD fixups.)
 Implemented and tested: Blueprint/Image/Segment/Zone/Field/Bytes/Seal/Assert,
 absolute and auto placement, BSS, CRC32, boundary checks, atomic output,
 AECF `[Weave]/[Blueprint]`, and the `core/blueprints/elf-arm64.aecb`
-ELF64/AArch64 ET_EXEC acceptance case.
+ELF64/AArch64 ET_EXEC acceptance case.  `tests/aecb/run_aecb_tests.sh`
+compiles that blueprint, verifies the ELF headers, and runs the image in an
+Apple `container` Ubuntu arm64 guest (`hello elf`, exit 0).
 
 Next slices (documented, not yet in this commit): `[Table]` with
 fixed/variable/conditional records, `[Include]`, `[Blob]`, symbol/string/
