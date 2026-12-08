@@ -90,6 +90,10 @@ ActFlow / MirrorState / ConstantTruth / PulseMemory buffers.
   sequentially with `Align`.  `table/<name>\count|at|stride|align` and
   `row\index|offset|size` are available to expressions.
 - `[Bytes]: [offset, 0x7F, "ELF", 2, ...]` (strings become UTF-8 bytes).
+- `[Blob]: [offset, path]` embeds an external file verbatim (path resolved
+  relative to the document; `>` routing applies).
+- `[Include]: [path]` splices another document at the root (nesting limit 8;
+  paths relative to the including file).
 - `[Seal]`: currently `crc32` over `[From, To)`, written at `At`.
 - `[Assert]`: a non-zero expression must hold or the weave fails.
 
@@ -127,7 +131,10 @@ Apple `container` Ubuntu arm64 guest (`hello elf`, exit 0).
 Implemented in the table slice: fixed-stride and sequential `[Table]` rows,
 conditional `When`, explicit `Size`, and row/table expression names.
 
-Next slices (documented, not yet in this commit): nested tables, `[Include]`,
-`[Blob]`, symbol/string/relocation table generation, and AECB-driven dynamic
-import tables.  None of those are required for the current ELF case; all format
-numbers for that case are already data, not C.
+Implemented in the composition slice: `[Include]` and `[Blob]`; the AECB
+gate now composes a blueprint from an include and verifies an embedded binary.
+
+Next slices (documented, not yet in this commit): nested tables, symbol/string/
+relocation table generation, and AECB-driven dynamic import tables.  None of
+those are required for the current ELF case; all format numbers for that case
+are already data, not C.

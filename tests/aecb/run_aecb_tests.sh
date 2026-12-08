@@ -115,6 +115,50 @@ else
     bad "aecb: table blueprint failed: $(tail -3 "$OUT/table.log" | tr '\n' ' ')"
 fi
 
+# 3. Include + Blob: compose the image skeleton, embed a binary payload.
+printf '\xDE\xAD\xBE\xEF' > "$OUT/blob.bin"
+cat > "$OUT/inc-common.aecb" <<'AECB'
+> [Image] {
+  [Base]: [0x400000]
+  [File/Align]: [0x1000]
+}
+> [Segment/text] {
+  [File]: [0x1000]
+  [Vaddr]: [0x401000]
+  [Zone/act/flow]: [align=0x10]
+}
+> [Segment/data] {
+  [Vaddr]: [0x600000]
+  [Zone/constant/truth]: [align=0x10]
+}
+AECB
+cat > "$OUT/inc-main.aecb" <<AECB
+> [Blueprint] : \\test/include
+[Runtime]: [linux]
+[Isa]: [arm64]
+[Bits]: [64]
+[Output]: [>:test-include]
+[Include]: [$OUT/inc-common.aecb]
+[Blob]: [0x80, $OUT/blob.bin]
+[Field]: [0x90, u32, 0xCAFEBABE]
+AECB
+if "$AETHELC" "$OUT/hello.ae" --aecb "$OUT/inc-main.aecb" -o "$OUT/inc.bin" \
+        >"$OUT/inc.log" 2>&1; then
+    if python3 - "$OUT/inc.bin" <<'PY'
+import struct, sys
+b = open(sys.argv[1], 'rb').read()
+assert b[0x80:0x84] == b'\xDE\xAD\xBE\xEF'
+assert struct.unpack_from('<I', b, 0x90)[0] == 0xCAFEBABE
+PY
+    then
+        ok "aecb: Include composition + Blob embedding"
+    else
+        bad "aecb: Include/Blob bytes are wrong"
+    fi
+else
+    bad "aecb: Include/Blob blueprint failed: $(tail -3 "$OUT/inc.log" | tr '\n' ' ')"
+fi
+
 # Execution: Apple container Linux guest (arm64).  Needs `container system start`.
 if [ -x "$OUT/hello" ] && command -v container >/dev/null 2>&1; then
     IMAGE="${AECB_TEST_IMAGE:-ubuntu:latest}"

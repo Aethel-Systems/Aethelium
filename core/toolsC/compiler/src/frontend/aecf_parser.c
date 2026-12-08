@@ -81,10 +81,11 @@ static char *extract_bracketed_value(char *str) {
 }
 
 static void strip_comments(char *line) {
+    char *p;
     if (!line) return;
-    char *comment = strstr(line, "//");
-    if (comment) {
-        *comment = '\0';
+    /* Only a comment at line start or after whitespace; paths may contain //. */
+    for (p = line; (p = strstr(p, "//")) != NULL; p += 2) {
+        if (p == line || isspace((unsigned char)p[-1])) { *p = '\0'; return; }
     }
 }
 

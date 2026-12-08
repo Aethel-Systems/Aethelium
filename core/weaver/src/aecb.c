@@ -46,6 +46,7 @@
 #define MAX_TABLE 16
 #define MAX_ROW 64
 #define MAX_ROW_FIELD 64
+#define MAX_BLOB 32
 
 typedef struct {
     char *name;
@@ -74,6 +75,12 @@ typedef struct {
     uint8_t *data;
     size_t size;
 } Bytes;
+
+typedef struct {
+    uint64_t offset;
+    uint8_t *data;
+    size_t size;
+} Blob;
 
 typedef struct {
     char *kind, *at, *from, *to;
@@ -115,6 +122,9 @@ struct AecbDocument {
     int field_count;
     Bytes bytes[MAX_BYTES];
     int bytes_count;
+    Blob blobs[MAX_BLOB];
+    int blob_count;
+    char *source_dir;
     Seal seals[MAX_SEAL];
     int seal_count;
     Assertion asserts[MAX_ASSERT];
@@ -151,8 +161,11 @@ static char *trim(char *s) {
 static void strip_comment(char *s) {
     char *p;
     if (!s) return;
-    p = strstr(s, "//");
-    if (p) *p = 0;
+    /* `//` starts a comment only at line start or after whitespace.  A path
+     * such as TMPDIR ending in `//` must not be truncated. */
+    for (p = s; (p = strstr(p, "//")) != NULL; p += 2) {
+        if (p == s || isspace((unsigned char)p[-1])) { *p = 0; return; }
+    }
 }
 
 static uint64_t align_up(uint64_t v, uint64_t a) {
@@ -200,6 +213,16 @@ static char *translate_path(const char *raw) {
     n = strlen(out);
     for (i = 0; rest[i] && n + 1 < 4096; i++) out[n++] = rest[i] == '-' ? '/' : rest[i];
     out[n] = 0;
+    return out;
+}
+
+static char *join_dir(const char *dir, const char *path) {
+    char *out;
+    if (!path) return NULL;
+    if (path[0] == '/' || !dir || !dir[0]) return dupstr(path);
+    out = (char *)malloc(strlen(dir) + strlen(path) + 2);
+    if (!out) return NULL;
+    sprintf(out, "%s/%s", dir, path);
     return out;
 }
 
@@ -669,6 +692,7 @@ typedef struct {
     int line;
     int ctx; /* 0 none, 1 image, 2 segment, 3 seal, 4 assert, 5 table, 6 row */
     int seg, seal, assertion, table, row;
+    const char *current_file;
 } AecbParserCtx;
 
 static void perr(AecbParserCtx *p, const char *fmt, ...) {
@@ -679,7 +703,9 @@ static void perr(AecbParserCtx *p, const char *fmt, ...) {
     vsnprintf(msg, sizeof(msg), fmt, ap);
     va_end(ap);
     if (p->err && p->err_size)
-        snprintf(p->err, p->err_size, "%s:%d: %s", p->doc->name ? p->doc->name : "<aecb>", p->line, msg);
+        snprintf(p->err, p->err_size, "%s:%d: %s",
+                 p->current_file ? p->current_file :
+                 (p->doc->name ? p->doc->name : "<aecb>"), p->line, msg);
 }
 
 static int add_field(AecbDocument *doc, const char *value, AecbParserCtx *p) {
@@ -777,6 +803,58 @@ static int parse_bytes(AecbDocument *doc, const char *value, AecbParserCtx *p) {
     return 0;
 }
 
+static int parse_blob(AecbDocument *doc, const char *value, AecbParserCtx *p) {
+    char *tmp = dupstr(value), *parts[4];
+    int n;
+    uint64_t off;
+    char *path = NULL, *resolved = NULL;
+    FILE *f;
+    long sz;
+    uint8_t *data;
+    if (!tmp) return -1;
+    n = split_commas(tmp, parts, 4);
+    if (n < 2 || parse_u64(parts[0], &off)) {
+        perr(p, "Blob needs [offset, path]");
+        free(tmp);
+        return -1;
+    }
+    path = translate_path(parts[1]);
+    if (!path) { free(tmp); return -1; }
+    resolved = join_dir(doc->source_dir, path);
+    free(path);
+    if (!resolved) { free(tmp); return -1; }
+    f = fopen(resolved, "rb");
+    if (!f) {
+        perr(p, "cannot open Blob '%s': %s", resolved, strerror(errno));
+        free(resolved); free(tmp);
+        return -1;
+    }
+    fseek(f, 0, SEEK_END);
+    sz = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    if (sz < 0) { perr(p, "cannot size Blob '%s'", resolved); fclose(f); free(resolved); free(tmp); return -1; }
+    data = (uint8_t *)malloc(sz ? (size_t)sz : 1);
+    if (!data) { fclose(f); free(resolved); free(tmp); return -1; }
+    if (sz && fread(data, 1, (size_t)sz, f) != (size_t)sz) {
+        perr(p, "short read Blob '%s'", resolved);
+        fclose(f); free(data); free(resolved); free(tmp);
+        return -1;
+    }
+    fclose(f);
+    if (doc->blob_count >= MAX_BLOB) {
+        perr(p, "too many Blob directives");
+        free(data); free(resolved); free(tmp);
+        return -1;
+    }
+    doc->blobs[doc->blob_count].offset = off;
+    doc->blobs[doc->blob_count].data = data;
+    doc->blobs[doc->blob_count].size = (size_t)sz;
+    doc->blob_count++;
+    free(resolved);
+    free(tmp);
+    return 0;
+}
+
 static int parse_zone(AecbDocument *doc, Segment *s, const char *name,
                       const char *value, AecbParserCtx *p) {
     Zone *z;
@@ -836,6 +914,11 @@ static int process_key(AecbParserCtx *p, const char *key, const char *value) {
     if (!strcasecmp(key, "Bytes")) {
         if (p->ctx == 0 || p->ctx == 1) return parse_bytes(doc, value, p);
         perr(p, "Bytes inside this block is not supported");
+        return -1;
+    }
+    if (!strcasecmp(key, "Blob")) {
+        if (p->ctx == 0 || p->ctx == 1) return parse_blob(doc, value, p);
+        perr(p, "Blob inside this block is not supported");
         return -1;
     }
     if (p->ctx == 5) {
@@ -962,77 +1045,146 @@ static int section(AecbParserCtx *p, char *line) {
     return -1;
 }
 
-AecbDocument *aecb_parse_file(const char *path, char *err, size_t err_size) {
-    FILE *f;
+static char *path_dir(const char *path) {
+    const char *slash = path ? strrchr(path, '/') : NULL;
+    char *dir;
+    size_t n;
+    if (!slash) return dupstr(".");
+    n = (size_t)(slash - path);
+    dir = (char *)malloc(n + 1);
+    if (!dir) return NULL;
+    memcpy(dir, path, n);
+    dir[n] = 0;
+    return dir;
+}
+
+static int parse_into(const char *path, AecbParserCtx *p, int depth);
+
+static int parse_include(AecbParserCtx *p, const char *value, const char *parent,
+                         int depth) {
+    char *translated;
+    char *dir;
+    char *full;
+    char *saved_dir;
+    const char *saved_file = p->current_file;
+    int rc;
+    if (depth >= 8) {
+        perr(p, "Include nesting too deep");
+        return -1;
+    }
+    if (p->ctx != 0) {
+        perr(p, "Include is only allowed at the document root");
+        return -1;
+    }
+    translated = translate_path(value);
+    if (!translated) return -1;
+    dir = path_dir(parent);
+    full = (translated[0] == '/') ? dupstr(translated) : join_dir(dir, translated);
+    free(dir);
+    free(translated);
+    if (!full) return -1;
+    saved_dir = p->doc->source_dir;
+    p->doc->source_dir = path_dir(full);
+    p->current_file = full;
+    rc = parse_into(full, p, depth + 1);
+    free(p->doc->source_dir);
+    p->doc->source_dir = saved_dir;
+    p->current_file = saved_file;
+    free(full);
+    return rc;
+}
+
+static int parse_into(const char *path, AecbParserCtx *p, int depth) {
+    FILE *f = fopen(path, "r");
     char line[4096];
-    AecbParserCtx p;
-    AecbDocument *doc;
-    int depth = 0;
-    if (err && err_size) err[0] = 0;
-    doc = (AecbDocument *)calloc(1, sizeof(*doc));
-    if (!doc) return NULL;
-    doc->bits = 64;
-    doc->file_align = 0x1000;
-    doc->mem_align = 0x1000;
-    memset(&p, 0, sizeof(p));
-    p.doc = doc; p.err = err; p.err_size = err_size;
-    p.seg = p.seal = p.assertion = p.table = p.row = -1;
-    f = fopen(path, "r");
     if (!f) {
-        if (err && err_size) snprintf(err, err_size, "cannot open '%s': %s", path, strerror(errno));
-        aecb_destroy(doc);
-        return NULL;
+        perr(p, "cannot open '%s': %s", path, strerror(errno));
+        return -1;
     }
     while (fgets(line, sizeof(line), f)) {
         char *t;
-        p.line++;
+        p->line++;
         strip_comment(line);
         t = trim(line);
         if (!*t) continue;
         if (*t == '}') {
-            if (depth) depth--;
-            if (p.ctx == 6) { p.ctx = 5; p.row = -1; continue; }
-            p.ctx = 0; p.seg = p.seal = p.assertion = p.table = p.row = -1;
+            if (p->ctx == 6) { p->ctx = 5; p->row = -1; continue; }
+            p->ctx = 0;
+            p->seg = p->seal = p->assertion = p->table = p->row = -1;
+            continue;
+        }
+        if (!strncasecmp(t, "[Include]", 9) && p->ctx == 0) {
+            char key[256], value[4096];
+            if (parse_kv(t, key, sizeof(key), value, sizeof(value)) ||
+                strcasecmp(key, "Include")) {
+                perr(p, "malformed Include");
+                fclose(f);
+                return -1;
+            }
+            if (parse_include(p, value, path, depth) != 0) {
+                fclose(f);
+                return -1;
+            }
             continue;
         }
         if (*t == '>') {
-            int r = section(&p, t);
-            if (r < 0) { fclose(f); aecb_destroy(doc); return NULL; }
-            if (r == 1) depth++;
+            int r = section(p, t);
+            if (r < 0) { fclose(f); return -1; }
             continue;
         }
-        if (p.ctx == 5 && !strncasecmp(t, "[Row]", 5) && strchr(t, '{')) {
+        if (p->ctx == 5 && !strncasecmp(t, "[Row]", 5) && strchr(t, '{')) {
             char key[256], value[4096];
-            Table *tb = &p.doc->tables[p.table];
+            Table *tb = &p->doc->tables[p->table];
             if (parse_kv(t, key, sizeof(key), value, sizeof(value)) || tb->row_count >= MAX_ROW) {
-                perr(&p, "malformed Row block");
-                fclose(f); aecb_destroy(doc); return NULL;
+                perr(p, "malformed Row block");
+                fclose(f);
+                return -1;
             }
             if (!strcasecmp(key, "Row")) {
                 Row *r = &tb->rows[tb->row_count++];
                 memset(r, 0, sizeof(*r));
                 r->name = dupstr(value);
-                p.row = tb->row_count - 1;
-                p.ctx = 6;
-                depth++;
+                p->row = tb->row_count - 1;
+                p->ctx = 6;
                 continue;
             }
         }
         {
             char key[256], value[4096];
             if (parse_kv(t, key, sizeof(key), value, sizeof(value))) {
-                perr(&p, "expected '[Key]: [Value]'");
-                fclose(f); aecb_destroy(doc); return NULL;
+                perr(p, "expected '[Key]: [Value]'");
+                fclose(f);
+                return -1;
             }
-            if (process_key(&p, key, value)) {
-                fclose(f); aecb_destroy(doc); return NULL;
+            if (process_key(p, key, value)) {
+                fclose(f);
+                return -1;
             }
         }
     }
     fclose(f);
-    if (depth) {
-        if (err && err_size) snprintf(err, err_size, "%s: unclosed block", path);
-        aecb_destroy(doc); return NULL;
+    return 0;
+}
+
+AecbDocument *aecb_parse_file(const char *path, char *err, size_t err_size) {
+    AecbDocument *doc;
+    AecbParserCtx p;
+    if (err && err_size) err[0] = 0;
+    doc = (AecbDocument *)calloc(1, sizeof(*doc));
+    if (!doc) return NULL;
+    doc->bits = 64;
+    doc->file_align = 0x1000;
+    doc->mem_align = 0x1000;
+    doc->source_dir = path_dir(path);
+    memset(&p, 0, sizeof(p));
+    p.doc = doc;
+    p.err = err;
+    p.err_size = err_size;
+    p.seg = p.seal = p.assertion = p.table = p.row = -1;
+    p.current_file = path;
+    if (parse_into(path, &p, 0) != 0) {
+        aecb_destroy(doc);
+        return NULL;
     }
     if (!doc->name) doc->name = dupstr("custom");
     if (!doc->runtime) doc->runtime = dupstr("none");
@@ -1175,6 +1327,10 @@ int aecb_emit(AecbDocument *doc, CodeGenerator *gen,
     }
     for (i = 0; i < doc->bytes_count; i++) {
         uint64_t end = doc->bytes[i].offset + doc->bytes[i].size;
+        if (end > image_size) image_size = end;
+    }
+    for (i = 0; i < doc->blob_count; i++) {
+        uint64_t end = doc->blobs[i].offset + doc->blobs[i].size;
         if (end > image_size) image_size = end;
     }
     /* Table extent pre-pass.  Row fields and explicit row sizes are enough to
@@ -1325,6 +1481,16 @@ int aecb_emit(AecbDocument *doc, CodeGenerator *gen,
         memcpy(image + b->offset, b->data, b->size);
     }
 
+    for (i = 0; i < doc->blob_count; i++) {
+        Blob *b = &doc->blobs[i];
+        if (b->offset + b->size > image_size) {
+            snprintf(err, err_size, "aecb: Blob at 0x%llx exceeds image",
+                     (unsigned long long)b->offset);
+            goto cleanup;
+        }
+        memcpy(image + b->offset, b->data, b->size);
+    }
+
     for (i = 0; i < doc->field_count; i++) {
         Field *f = &doc->fields[i];
         uint64_t v;
@@ -1414,6 +1580,8 @@ void aecb_destroy(AecbDocument *d) {
     }
     for (i = 0; i < d->field_count; i++) free(d->fields[i].expr);
     for (i = 0; i < d->bytes_count; i++) free(d->bytes[i].data);
+    for (i = 0; i < d->blob_count; i++) free(d->blobs[i].data);
+    free(d->source_dir);
     for (i = 0; i < d->seal_count; i++) {
         free(d->seals[i].kind); free(d->seals[i].at);
         free(d->seals[i].from); free(d->seals[i].to);
