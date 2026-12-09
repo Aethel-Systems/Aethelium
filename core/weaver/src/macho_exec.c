@@ -30,6 +30,13 @@
 #include <sys/types.h>
 #include <unistd.h>
 
+#if defined(_WIN32)
+#  include <io.h>
+#  define AETHEL_FSYNC(fd) _commit(fd)
+#else
+#  define AETHEL_FSYNC(fd) fsync(fd)
+#endif
+
 #define MACHO_PAGE              0x4000u          /* arm64 VM/page size */
 #define MACHO_BASE              0x100000000ULL   /* __PAGEZERO size / image base */
 #define MACHO_CODE_OFF          0x1000u          /* header + load commands fit here */
@@ -320,7 +327,7 @@ static int write_atomic(const char *path, const uint8_t *data, size_t size,
         unlink(tmp);
         return -1;
     }
-    if (fflush(f) != 0 || fsync(fd) != 0) {
+    if (fflush(f) != 0 || AETHEL_FSYNC(fd) != 0) {
         set_err(err, err_size, "cannot flush '%s': %s", tmp, strerror(errno));
         fclose(f);
         unlink(tmp);

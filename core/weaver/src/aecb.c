@@ -37,6 +37,16 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#if defined(_WIN32)
+#  include <io.h>
+#  include <direct.h>
+#  define AECB_FSYNC(fd)     _commit(fd)
+#  define AECB_Mkdir(p, m)   _mkdir(p)
+#else
+#  define AECB_FSYNC(fd)     fsync(fd)
+#  define AECB_Mkdir(p, m)   mkdir(p, m)
+#endif
+
 #define MAX_SEG   32
 #define MAX_ZONE  16
 #define MAX_FIELD 1024
@@ -1218,11 +1228,11 @@ static int mkdir_parents(const char *path) {
     for (p = tmp + 1; *p; p++) {
         if (*p == '/') {
             *p = 0;
-            if (mkdir(tmp, 0755) != 0 && errno != EEXIST) return -1;
+            if (AECB_Mkdir(tmp, 0755) != 0 && errno != EEXIST) return -1;
             *p = '/';
         }
     }
-    if (mkdir(tmp, 0755) != 0 && errno != EEXIST) return -1;
+    if (AECB_Mkdir(tmp, 0755) != 0 && errno != EEXIST) return -1;
     return 0;
 }
 
@@ -1244,7 +1254,7 @@ static int write_atomic(const char *path, const uint8_t *data, size_t size,
         snprintf(err, err_size, "short write '%s': %s", tmp, strerror(errno));
         fclose(f); unlink(tmp); return -1;
     }
-    if (fflush(f) || fsync(fd) || fclose(f)) {
+    if (fflush(f) || AECB_FSYNC(fd) || fclose(f)) {
         snprintf(err, err_size, "flush/close '%s': %s", tmp, strerror(errno));
         unlink(tmp); return -1;
     }
