@@ -547,6 +547,30 @@ int hw_generate_isa_opcode(const char *operation, uint8_t *opcode_bytes) {
         opcode_bytes[1] = 0xA2;
         return 2;
     }
+    if (strcmp(operation, "sysretrestore") == 0) {
+        /* 用户态 SYSRET 返回：R10 重新装入 [rbp-8] 的 PerCpu 指针，
+         * 直接从 per-CPU 槽恢复 RCX/R11/RAX/RBP/RSP，再 swapgs+sysretq。
+         * 全程不用 push/pop，因此不会踩用户栈 red zone，也不依赖编译器
+         * 对 reg<> 赋值的保护序列。偏移与 PerCpu 结构体（packed）一致：
+         * user/rsp=0x18, rcx=0x3c, r11=0x44, status=0x84, rbp=0x94。 */
+        static const unsigned char seq[] = {
+            0x4C,0x8B,0x55,0xF8,                         /* mov r10,[rbp-8] */
+            0x49,0x8B,0x8E,0x3C,0x00,0x00,0x00,          /* mov rcx,[r10+0x3c] */
+            0x4D,0x8B,0x9E,0x44,0x00,0x00,0x00,          /* mov r11,[r10+0x44] */
+            0x49,0x8B,0x86,0x84,0x00,0x00,0x00,          /* mov rax,[r10+0x84] */
+            0x49,0x8B,0xAE,0x94,0x00,0x00,0x00,          /* mov rbp,[r10+0x94] */
+            0x49,0x8B,0xA6,0x18,0x00,0x00,0x00,          /* mov rsp,[r10+0x18] */
+            0x0F,0x01,0xF8,                               /* swapgs */
+            0x48,0x0F,0x07                                /* sysretq */
+        };
+        memcpy(opcode_bytes, seq, sizeof(seq));
+        return (int)sizeof(seq);
+    }
+    if (strcmp(operation, "leave") == 0) {
+        /* LEAVE: C9 —— mov rsp, rbp; pop rbp */
+        opcode_bytes[0] = 0xC9;
+        return 1;
+    }
     if (strcmp(operation, "sysret") == 0 || strcmp(operation, "sysretq") == 0) {
         /* SYSRETQ: 48 0F 07 (REX.W + 0F 07) */
         opcode_bytes[0] = 0x48;

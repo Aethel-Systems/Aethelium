@@ -7747,6 +7747,24 @@ static int mc_emit_hw_isa_param_call(McCtx *ctx,
     uint64_t imm2 = 0;
     if (!ctx || !op) return -1;
 
+    if (strcmp(op, "sysretrestore") == 0) {
+        static const unsigned char seq[] = {
+            0x65,0x4C,0x8B,0x14,0x25,0x00,0x00,0x00,0x00, /* mov r10, gs:[0] */
+            0x49,0x8B,0x8A,0x3C,0x00,0x00,0x00,
+            0x4D,0x8B,0x9A,0x44,0x00,0x00,0x00,
+            0x49,0x8B,0x82,0x84,0x00,0x00,0x00,
+            0x49,0x8B,0xAA,0x94,0x00,0x00,0x00,
+            0x49,0x8B,0xA2,0x18,0x00,0x00,0x00,
+            0x0F,0x01,0xF8,
+            0x48,0x0F,0x07
+        };
+        size_t i;
+        for (i = 0; i < sizeof(seq); i++) {
+            if (mc_emit_u8(&ctx->code, seq[i]) != 0) return -1;
+        }
+        return 0;
+    }
+
     /* =================================================================
      * LOCK CMPXCHG [rdx], rbx: F0 48 0F B1 1A
      * 工业级 3-Operand / 2-Operand 动态自适应原子比较交换：
@@ -9260,6 +9278,69 @@ static int mc_try_emit_icc_call(McCtx *ctx, ASTNode *call_expr) {
         return -1;
     }
 
+    /* =====================================================================
+     * **调用者现场保护（本轮修复：ICC 内联调用的寄存器闭包）**
+     *
+     * ICC 调用是**内联**的 `syscall`（`0F 05`），不是一次 C 调用。寄存器
+     * 分配器并不知道这里有一个调用点，因此完全可能在 R9/R10/RCX/R11/RDI/RSI
+     * 里保留跨调用活跃的局部量/返回值。而这条路径实际会改写它们：
+     *   · `syscall` 指令本身：RCX <- 返回 RIP、R11 <- RFLAGS（架构规定）；
+     *   · LSTAR stub：R10 <- 本核 PerCpu 块地址（已单独保护过）；
+     *   · 内核 `syscall/entry` 是普通函数：按 SysV 可以自由使用
+     *     R9/RDI/RSI/RCX/R11 作临时寄存器（RAX/RDX/R8 是 ICC 的产物，
+     *     所以那三个按约定就是"输出"，调用方不得跨调用依赖）。
+     *
+     * 只保护 R10 时，实测会出现"局部量/返回值被折叠成栈地址"：
+     *   `Vfs/AttP` 的返回值 0x100a203f88（Broker 栈）、Broker 的
+     *   `g/brk/alias` 解析到 Context 页、VFS/Aura 在随机函数里用野生指针
+     *   #PF。这些都不是逻辑错，而是内联 syscall 把活跃寄存器踩了。
+     *
+     * 保护必须在**参数求值之前**压栈：求值本身就可能改写 RDI/RSI（它们
+     * 是调用者现场的一部分）；而参数随后压栈、再按 RDI/RSI/RDX 弹出，
+     * 保存区在参数区之下，顺序天然是 LIFO。
+     * ===================================================================== */
+    /* Callee-saved set the kernel entry may use: `syscall/entry` is a normal
+     * function whose prologue pushes RBX/RBP/R12-R15 and whose epilogue is
+     * NEVER EXECUTED (it leaves through `sysretq` from the middle of the body).
+     * Those registers are therefore *not* restored on the ICC return path: any
+     * local the entry (or its callees' caller-saved usage) put in them leaks
+     * into the user's RBX/RBP/R12..R15.  Since the allocator keeps live user
+     * values in callee-saved registers across the inline ICC call, this is a
+     * direct corruption path (observed: Aura's window index / iface pointer
+     * turning into wild values, Broker writing to its read-only Context page).
+     *
+     * Save the COMPLETE non-output set here:
+     *   outputs (frozen ICC ABI): RAX = status, RDX = entity, R8 = aux
+     *     -> never saved, they are the call's products;
+     *   preserved: RBX, RBP, RCX, R11, R9, R10, RDI, RSI, R12, R13, R14, R15.
+     * The save happens BEFORE argument evaluation (evaluation itself may use
+     * RDI/RSI/etc.); arguments are then pushed on top and popped into
+     * RDI/RSI/RDX, so the restore below is plain LIFO. */
+    /* push rbx */
+    if (mc_emit_u8(&ctx->code, 0x53) != 0) return -1;
+    /* push rbp */
+    if (mc_emit_u8(&ctx->code, 0x55) != 0) return -1;
+    /* push rcx */
+    if (mc_emit_u8(&ctx->code, 0x51) != 0) return -1;
+    /* push r11 */
+    if (mc_emit_u8(&ctx->code, 0x41) != 0 || mc_emit_u8(&ctx->code, 0x53) != 0) return -1;
+    /* push r9 */
+    if (mc_emit_u8(&ctx->code, 0x41) != 0 || mc_emit_u8(&ctx->code, 0x51) != 0) return -1;
+    /* push r10 */
+    if (mc_emit_u8(&ctx->code, 0x41) != 0 || mc_emit_u8(&ctx->code, 0x52) != 0) return -1;
+    /* push rdi */
+    if (mc_emit_u8(&ctx->code, 0x57) != 0) return -1;
+    /* push rsi */
+    if (mc_emit_u8(&ctx->code, 0x56) != 0) return -1;
+    /* push r12 */
+    if (mc_emit_u8(&ctx->code, 0x41) != 0 || mc_emit_u8(&ctx->code, 0x54) != 0) return -1;
+    /* push r13 */
+    if (mc_emit_u8(&ctx->code, 0x41) != 0 || mc_emit_u8(&ctx->code, 0x55) != 0) return -1;
+    /* push r14 */
+    if (mc_emit_u8(&ctx->code, 0x41) != 0 || mc_emit_u8(&ctx->code, 0x56) != 0) return -1;
+    /* push r15 */
+    if (mc_emit_u8(&ctx->code, 0x41) != 0 || mc_emit_u8(&ctx->code, 0x57) != 0) return -1;
+
     for (i = nargs - 1; i >= 0; i--) {
         if (!call_expr->data.call.args || !call_expr->data.call.args[i]) return -1;
         if (mc_emit_expr(ctx, call_expr->data.call.args[i]) != 0) return -1;
@@ -9279,14 +9360,26 @@ static int mc_try_emit_icc_call(McCtx *ctx, ASTNode *call_expr) {
     if (mc_emit_u64(&ctx->code, intent->immediate) != 0) return -1;
 
     if (is_fsh) {
-        /* Preserve the caller's elastic R9 value while using it as the FSH cookie. */
-        if (mc_emit_u8(&ctx->code, 0x41) != 0 || mc_emit_u8(&ctx->code, 0x51) != 0) return -1;
+        /* The FSH cookie rides in R9; the caller's R9 is already saved above. */
         if (mc_emit_u8(&ctx->code, 0x49) != 0 || mc_emit_u8(&ctx->code, 0xB9) != 0) return -1;
         if (mc_emit_u64(&ctx->code, UINT64_C(0x0031485346434349)) != 0) return -1;
     }
     if (mc_emit_icc_slot(ctx, is_fsh) != 0) return -1;
-    if (is_fsh && (mc_emit_u8(&ctx->code, 0x41) != 0 ||
-                   mc_emit_u8(&ctx->code, 0x59) != 0)) return -1;
+    /* LIFO restore of the saved set. RAX/RDX/R8 intentionally keep the ICC
+     * products (status / entity / auxiliary); every other register returns to
+     * the exact pre-call value. */
+    if (mc_emit_u8(&ctx->code, 0x41) != 0 || mc_emit_u8(&ctx->code, 0x5F) != 0) return -1; /* pop r15 */
+    if (mc_emit_u8(&ctx->code, 0x41) != 0 || mc_emit_u8(&ctx->code, 0x5E) != 0) return -1; /* pop r14 */
+    if (mc_emit_u8(&ctx->code, 0x41) != 0 || mc_emit_u8(&ctx->code, 0x5D) != 0) return -1; /* pop r13 */
+    if (mc_emit_u8(&ctx->code, 0x41) != 0 || mc_emit_u8(&ctx->code, 0x5C) != 0) return -1; /* pop r12 */
+    if (mc_emit_u8(&ctx->code, 0x5E) != 0) return -1;                     /* pop rsi */
+    if (mc_emit_u8(&ctx->code, 0x5F) != 0) return -1;                     /* pop rdi */
+    if (mc_emit_u8(&ctx->code, 0x41) != 0 || mc_emit_u8(&ctx->code, 0x5A) != 0) return -1; /* pop r10 */
+    if (mc_emit_u8(&ctx->code, 0x41) != 0 || mc_emit_u8(&ctx->code, 0x59) != 0) return -1; /* pop r9 */
+    if (mc_emit_u8(&ctx->code, 0x41) != 0 || mc_emit_u8(&ctx->code, 0x5B) != 0) return -1; /* pop r11 */
+    if (mc_emit_u8(&ctx->code, 0x59) != 0) return -1;                     /* pop rcx */
+    if (mc_emit_u8(&ctx->code, 0x5D) != 0) return -1;                     /* pop rbp */
+    if (mc_emit_u8(&ctx->code, 0x5B) != 0) return -1;                     /* pop rbx */
     return 1;
 }
 

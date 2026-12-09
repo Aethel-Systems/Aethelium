@@ -27,7 +27,7 @@
  *      RDX = 日志文本虚址       R8  = 事件纪元 Epoch（此处 0）
  *      依据：docs/design/AethelOS内核直接调用规范设计-EightCC.md 第 175 行；
  *      与产品侧 `Complete/src/DMKkernel/core/Ring3.ae` 的 ICC/EMIT/OUTPUT 定义一致。
- *      （架构师特殊物理模式会在装载期把这个调用点折叠成 1 条裸 CALL，见 T3.5。）
+ *      （这里发射普通 EightCC 调用；ICCFSH 由源码显式选择，不由装载器改写。）
  *      AKI 仍走原路径：内核自己的日志走内核直接输出，不经用户态调用总线。
  * 3. BIN/铁层 → VT100/显存直接输出
  */
@@ -498,9 +498,8 @@ int codegen_print_call(PrintCompileContext *ctx, ASTNode *call, CodeGenerator *g
     case FORMAT_AETB:
     case FORMAT_SRV:
     case FORMAT_HDA:
-        /* 应用/服务/驱动统一走 ICC（EightCC + 四寄存器矩阵，见 docs/ICC.md）：
-         * 它们在物理上不携带绝对运行特权，隔离等级是液态的 —— Ring 3 时就是这条
-         * 调用总线，Ring 0/1 或架构师现实由装载期织造把调用点折叠成裸 CALL。 */
+        /* 应用/服务/驱动统一走 ICC（EightCC + 四寄存器矩阵，见 docs/ICC.md）；
+         * 此内建 print 路径发射普通 EightCC，快速通道必须由源码显式选择 ICCFSH。 */
         return codegen_print_icc_audw(ctx, arg, gen);
 
     case FORMAT_AKI:

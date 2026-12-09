@@ -14,6 +14,8 @@ Checks
   icc-slot       E-0.1/E-0.2: every ICC call is a 6-byte `0F 05 90 90 90 90` slot
                  preceded by `mov rax, <EightCC>`; raw `hardware\\isa\\syscall()`
                  is NOT a slot (2 bytes, unchanged)
+  icc-fsh        ICCFSH: explicit R9 cookie + distinct 6-byte slot marker; ordinary
+                 EightCC keeps the original slot, while the FSH caller restores R9
   abi-constants  E-0.3: the compiled immediates equal the values read out of
                  eightcc/eightcc.tsv + eightcc/icc_status.tsv, with and without
                  the implicit prelude (proves the built-in table and the prelude
@@ -333,6 +335,59 @@ def check_icc_raw_gate(root: str, aethelc: str, tmp: str) -> None:
         fail(f"icc-raw-gate: expected exactly 1 bare 0F 05 gate, found {len(bare)}")
         return
     ok("icc-raw-gate: literal hardware\\isa\\syscall() still emits the 2-byte gate")
+
+
+def check_icc_fsh(root: str, aethelc: str, tmp: str) -> None:
+    src = os.path.join(CORPUS_POS, "e0_icc_fsh_calls.ae")
+    out = os.path.join(tmp, "iccfsh.hda")
+    r = compile_to(aethelc, src, out, "hda")
+    if r.returncode != 0:
+        fail(f"icc-fsh: compile failed rc={r.returncode}\n{r.stderr.decode()[-400:]}")
+        return
+
+    code = hda_actflow(out)
+    normal_slot = bytes.fromhex("0f0590909090")
+    fsh_slot = bytes.fromhex("0f050f1f4000")
+    cookie = bytes.fromhex("4943434653483100")
+    # The register closure (R-54 follow-up) moved R9's save/restore into the
+    # call-site full-set bracket: the closure pushes 12 registers before the
+    # call (push r9 = 41 51 among them) and pops the exact inverse after the
+    # slot (pop r9 = 41 59 among them).  The FSH-specific emission is now just
+    # the cookie, so the sequence assertion starts at the cookie and ends with
+    # the closure's restore bracket; the save side is asserted by the presence
+    # of the closure's push sequence.
+    closure_save = bytes.fromhex("53555141534151415257564154415541564157")
+    closure_restore = bytes.fromhex("415f415e415d415c5e5f415a4159415b595d5b")
+    fsh_sequence = bytes.fromhex("49b9") + cookie + fsh_slot + closure_restore
+    if code.count(normal_slot) != 1:
+        fail("icc-fsh: ordinary EightCC did not retain exactly one original 6-byte slot")
+        return
+    if code.count(fsh_slot) != 1:
+        fail("icc-fsh: explicit Fsh/ call did not emit exactly one distinctive 6-byte slot")
+        return
+    if closure_save not in code:
+        fail("icc-fsh: fast call lacks the R9 save -- the call-site register closure is gone")
+        return
+    if fsh_sequence not in code:
+        fail("icc-fsh: fast call lacks the cookie/slot/restore sequence")
+        return
+    if normal_slot in fsh_sequence or fsh_slot in code.replace(fsh_slot, b"", 1):
+        fail("icc-fsh: ordinary and fast call markers are not unambiguous")
+        return
+
+    # The marker is part of the fixed-size slot; the EightCC intent remains in RAX.
+    fsh_offset = code.find(fsh_slot)
+    imm = None
+    for offset in range(max(0, fsh_offset - 32), fsh_offset):
+        if code[offset:offset + 2] == b"\x48\xb8":
+            candidate = struct.unpack_from("<Q", code, offset + 2)[0]
+            if candidate == load_dict(root)["Vfs/AttP"]:
+                imm = candidate
+    if imm is None:
+        fail("icc-fsh: the fast slot was not paired with the original Vfs/AttP EightCC")
+        return
+    ok("icc-fsh: ordinary EightCC slot is unchanged; FSH cookie and slot fingerprint are emitted, "
+       "and R9 is restored")
 
 
 def check_abi_constants(root: str, aethelc: str, tmp: str) -> None:
@@ -2180,6 +2235,7 @@ CHECKS = {
     "gen-fresh": check_gen_fresh,
     "abi-identity": check_abi_identity,
     "icc-slot": check_icc_slot,
+    "icc-fsh": check_icc_fsh,
     "icc-raw-gate": check_icc_raw_gate,
     "abi-constants": check_abi_constants,
     "srv-header": check_srv_header,

@@ -1,5 +1,5 @@
-// E-0.1 negative: the 6-byte ICC slot is an x86-64 gate (0F 05, rewritten in
-// place to FF 15 disp32). There is no AArch64 form in the frozen ABI, so a named
+// E-0.1 negative: the 6-byte ICC slot contains the x86-64 SYSCALL instruction.
+// There is no AArch64 form in the frozen ABI, so a named
 // EightCC intent call on AArch64 is refused rather than silently lowered.
 //
 // Expected diagnostic: only defined for x86-64

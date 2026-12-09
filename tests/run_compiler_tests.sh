@@ -467,8 +467,11 @@ fi
 #   * the comparison is the scratch-free `cmp [rsp],rax` (48 39 04 24) and the R10
 #     form (`41 5A .. 49 39 C2`) is gone;
 #   * the window between the LAST channel load (`mov r11,rax` = 49 89 C3) and the
-#     ICC immediate contains no write to R8-R15 -- neither `mov r8-r15,rax`
-#     (49 89 C0-C7) nor `push/pop r8-r15` (41 50-41 5F);
+#     ICC immediate contains no WRITE to R8-R15 -- neither `mov r8-r15,rax`
+#     (49 89 C0-C7) nor `pop r8-r15` (41 58-41 5F).  The call-site register
+#     closure's `push r8-r15` (41 50-41 57) is allowed: a push is a READ -- it
+#     saves the elastic group before argument evaluation and the exact inverse
+#     pops restore it after the slot, so the channel bits reach the gate;
 #   * the post-call capture reads R8, R9, R10, R11 back in that order and stores
 #     them through the RCX scratch (59 48 89 48 00), i.e. the capture does not
 #     borrow an extended register either.
@@ -488,7 +491,7 @@ if [ -f "$OUT/icc_extended_regs.bin" ] && command -v od >/dev/null 2>&1; then
     elif printf '%s' "$hex" | grep -q "415a4939c2"; then
       FAIL=$((FAIL + 1))
       FAILURES+=("icc_extended_regs: 'pop r10; cmp r10,rax' survived -- that destroys the R10 operand channel (R-54 regression)")
-    elif printf '%s' "$window" | grep -qE "4989c[0-7]|415[0-9a-f]"; then
+    elif printf '%s' "$window" | grep -qE "4989c[0-7]|415[89a-f]"; then
       FAIL=$((FAIL + 1))
       FAILURES+=("icc_extended_regs: the codegen wrote an extended register (RBX/RBP/R8-R15) between the channel load and the ICC slot (R-54: the elastic operand channel never reaches the gate)")
     elif ! printf '%s' "$after" | grep -qE "498bc0.*498bc1.*498bc2.*498bc3"; then

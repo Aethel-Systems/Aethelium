@@ -1,0 +1,8 @@
+// ICCFSH is explicit: ordinary EightCC keeps its original slot and extension
+// register input; FSH carries a cookie, a distinct slot fingerprint and restores R9.
+@entry
+func app/start() : UInt64 {
+    var normal: UInt64 = Vfs/AttP(0, 0, 0)
+    var fast: UInt64 = Fsh/Vfs/AttP(0, 0, 0)
+    return normal + fast
+}
