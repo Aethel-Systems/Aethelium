@@ -1162,6 +1162,22 @@ assert src.count(old) == 1, "anchor missing (%d)" % src.count(old)
 open(p, "w", encoding="utf-8").write(src.replace(old, new, 1))
 '
 
+# --- R-58: the aarch64 `%` msub operands go back to the swapped order ---------
+# `a64_insn_msub_reg(0, 1, 9, 0)` (X0 = X1 - X9*X0 = a - (a÷b)*b) becomes
+# `a64_insn_msub_reg(0, 9, 0, 1)` (`msub x0, x0, x1, x9` = (a÷b) - b*a), the exact
+# pre-fix defect: `123 % 10` evaluates to -1218 instead of 3.  Detected by
+# `e0_assert.py --only modulo-aarch64`.
+run_mutation "modulo-aarch64-msub-swapped" "modulo-aarch64" \
+  "core/toolsC/compiler/src/middleend/codegen/aec_codegen.c" '
+import os
+p = os.path.join(os.environ["MUT_ROOT"], "core/toolsC/compiler/src/middleend/codegen/aec_codegen.c")
+src = open(p, encoding="utf-8").read()
+old = "return mc_emit_a64_insn(&ctx->code, a64_insn_msub_reg(0, 1, 9, 0));"
+new = "return mc_emit_a64_insn(&ctx->code, a64_insn_msub_reg(0, 9, 0, 1));   /* MUTATION: swapped operands */"
+assert src.count(old) == 1, "anchor missing (%d)" % src.count(old)
+open(p, "w", encoding="utf-8").write(src.replace(old, new, 1))
+'
+
 echo "mutation_check: mutations_detected=$MUTATIONS_PASS mutations_missed=$MUTATIONS_FAIL"
 for n in "${FAILED_NAMES[@]:-}"; do
   [ -n "$n" ] && echo "mutation_check: FAIL: $n" >&2

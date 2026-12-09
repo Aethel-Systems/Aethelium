@@ -346,6 +346,27 @@ if [ -f "$OUT/unsigned_division.bin" ] && command -v od >/dev/null 2>&1; then
   fi
 fi
 
+# R-58: aarch64 `%` must compute a - (a÷b)*b. The pre-fix codegen called
+# a64_insn_msub_reg(0, 9, 0, 1), which assembles to `msub x0, x0, x1, x9`
+# = (a÷b) - b*a -- `123 % 10` returned -1218 instead of 3. The operand order
+# must be (rd=0, ra=1, rn=9, rm=0): `udiv x9, x1, x0` (29 08 C0 9A)
+# immediately followed by `msub x0, x9, x0, x1` (20 85 00 9B), and the old
+# swapped-operand encoding (00 A4 01 9B) must not survive. Same unsigned
+# semantics as the x86-64 path (R-25 family); the x86-64 lock above is
+# unchanged and independent.
+if [ -f "$OUT/modulo_aarch64.bin" ] && command -v od >/dev/null 2>&1; then
+  hex=$(od -An -tx1 -v "$OUT/modulo_aarch64.bin" | tr -d ' \n')
+  if ! printf '%s' "$hex" | grep -q "2908c09a2085009b"; then
+    FAIL=$((FAIL + 1))
+    FAILURES+=("modulo_aarch64: no 'udiv x9,x1,x0 ; msub x0,x9,x0,x1' pair (R-58: % is not a - (a÷b)*b)")
+  elif printf '%s' "$hex" | grep -q "00a4019b"; then
+    FAIL=$((FAIL + 1))
+    FAILURES+=("modulo_aarch64: swapped-operand msub survived (R-58 regression: (a÷b) - b*a)")
+  else
+    echo "PASS      positive/modulo_aarch64 emits udiv + correctly-ordered msub (R-58)"
+  fi
+fi
+
 # R-53: relational comparison must use the UNSIGNED condition codes.
 #
 # The pre-fix codegen emitted setl/setle/setg/setge (0F 9C/9E/9F/9D), which is a

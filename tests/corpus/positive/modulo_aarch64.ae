@@ -1,0 +1,23 @@
+// R-58 regression lock: aarch64 `%` codegen.
+//
+// The pre-fix codegen called `a64_insn_msub_reg(0, 9, 0, 1)`, which assembles
+// to `msub x0, x0, x1, x9` = X9 - X0*X1 = (a÷b) - b*a instead of
+// a - (a÷b)*b: `123 % 10` returned -1218. The x86-64 path, `÷`, and the
+// constant-folding path were already correct; only the runtime (non-folded)
+// aarch64 emission was wrong.
+//
+// run_compiler_tests.sh asserts the emitted bytes contain `udiv x9, x1, x0`
+// (29 08 C0 9A) immediately followed by `msub x0, x9, x0, x1` (20 85 00 9B),
+// and that the old swapped-operand encoding (00 A4 01 9B) does not survive.
+// tests/macos/run_macos_tests.sh additionally runs the image: 123 % 10 == 3
+// and 0xFFFFFFFFFFFFF000 % 0x1000 == 0 (unsigned, R-25 family).
+@entry
+func kernel/entry() {
+    hardware {
+        var a: UInt64 = 123
+        var b: UInt64 = 10
+        var r: UInt64 = a % b
+        var s: UInt64 = 0xFFFFFFFFFFFFF000 % 0x1000
+        hardware\isa\hlt()
+    }
+}

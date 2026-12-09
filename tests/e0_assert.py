@@ -2231,6 +2231,39 @@ def check_entry_explicit(root: str, aethelc: str, tmp: str) -> None:
        "act/flow+genesis lands on the entry body, not on the first function)")
 
 
+def check_modulo_aarch64(root: str, aethelc: str, tmp: str) -> None:
+    """R-58: aarch64 `%` must emit `udiv x9,x1,x0 ; msub x0,x9,x0,x1`.
+
+    The pre-fix codegen called `a64_insn_msub_reg(0, 9, 0, 1)`, which assembles to
+    `msub x0, x0, x1, x9` = (a÷b) - b*a instead of a - (a÷b)*b: `123 % 10` returned
+    -1218.  The x86-64 path, `÷` and the constant-folding path were already correct;
+    only the runtime (non-folded) aarch64 emission was wrong.  Locked: the byte pair
+    (udiv immediately followed by the correctly-ordered msub, little-endian) must be
+    present, and the old swapped-operand encoding must not survive.
+    """
+    src = os.path.join(CORPUS_POS, "modulo_aarch64.ae")
+    out = os.path.join(tmp, "modulo_aarch64.bin")
+    r = compile_to(aethelc, src, out, "bin", ["--bin-flat", "--isa", "aarch64"])
+    if r.returncode != 0:
+        fail(f"modulo-aarch64: fixture failed to compile rc={r.returncode}\n"
+             f"{r.stderr.decode()[-300:]}")
+        return
+    b = read(out)
+    # udiv x9, x1, x0 = 0x9AC00829 ; msub x0, x9, x0, x1 = 0x9B008520 (little-endian)
+    pair = bytes.fromhex("2908c09a2085009b")
+    if pair not in b:
+        fail("modulo-aarch64: no 'udiv x9,x1,x0 ; msub x0,x9,x0,x1' pair in the aarch64 "
+             f"image (R-58: % is not a - (a÷b)*b).  image={b[:96].hex()}")
+        return
+    # the old swapped-operand msub: `msub x0, x0, x1, x9` = 0x9B01A400
+    if bytes.fromhex("00a4019b") in b:
+        fail("modulo-aarch64: swapped-operand 'msub x0,x0,x1,x9' survived "
+             "(R-58 regression: (a÷b) - b*a)")
+        return
+    ok("modulo-aarch64: `%` emits udiv + correctly-ordered msub "
+       "(X0 = X1 - X9*X0 = a - (a÷b)*b)")
+
+
 CHECKS = {
     "gen-fresh": check_gen_fresh,
     "abi-identity": check_abi_identity,
@@ -2264,6 +2297,7 @@ CHECKS = {
     "cr10-lvalue-resolved": check_cr10_lvalue_resolved,
     "cr12-aki-entry": check_cr12_aki_entry,
     "entry-explicit": check_entry_explicit,
+    "modulo-aarch64": check_modulo_aarch64,
 }
 
 

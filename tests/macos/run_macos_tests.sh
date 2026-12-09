@@ -128,5 +128,35 @@ else
     ok "no-entry: refused, no partial artifact"
 fi
 
+# 5. R-58: aarch64 `%` at RUNTIME. The pre-fix codegen emitted
+# `msub x0, x0, x1, x9` = (a÷b) - b*a, so 123 % 10 evaluated to -1218
+# instead of 3. The huge dividend also pins the unsigned semantics of the
+# R-25 family on this backend: 0xFFFFFFFFFFFFF000 % 0x1000 == 0.
+cat > "$OUT/modulo.ae" <<'AE'
+@entry
+func app/start() : Int32 {
+    var r: UInt64 = 123 % 10
+    if r != 3 {
+        return 1
+    }
+    var s: UInt64 = 0xFFFFFFFFFFFFF000 % 0x1000
+    if s != 0 {
+        return 2
+    }
+    return 0
+}
+AE
+if "$AETHELC" "$OUT/modulo.ae" --format macos -o "$OUT/modulo" >"$OUT/modulo.log" 2>&1; then
+    "$OUT/modulo"
+    RC=$?
+    if [ "$RC" -ne 0 ]; then
+        bad "modulo: exit $RC (expected 0: 123 % 10 == 3 and 0xFFFFFFFFFFFFF000 % 0x1000 == 0)"
+    else
+        ok "modulo: 123 % 10 == 3 and huge-UInt64 remainder unsigned at runtime (R-58)"
+    fi
+else
+    bad "modulo: compile failed: $(tail -3 "$OUT/modulo.log" | tr '\n' ' ')"
+fi
+
 echo "RESULT: PASS=$PASS FAIL=$FAIL"
 [ "$FAIL" -eq 0 ]

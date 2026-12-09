@@ -8742,9 +8742,13 @@ static int mc_emit_expr_a64(McCtx *ctx, ASTNode *expr) {
             /* R-25：同为无符号语义（见 x86-64 分支的说明）。 */
             if (strcmp(op, "÷") == 0) return mc_emit_a64_insn(&ctx->code, a64_insn_udiv_reg(0, 1, 0));
             if (strcmp(op, "%") == 0) {
-                /* ARM64需要多指令求余: X9 = X1 / X0; X0 = X1 - X9 * X0 */
+                /* ARM64需要多指令求余: X9 = X1 / X0; X0 = X1 - X9 * X0
+                 * a64_insn_msub_reg(rd, ra, rn, rm) 语义为 Rd = Ra - Rn*Rm，
+                 * 故此处必须传 (0, 1, 9, 0)：X0 = X1 - X9*X0。
+                 * 旧调用 (0, 9, 0, 1) 发出 msub x0,x0,x1,x9，算的是
+                 * (X1/X0) - X0*X1 而非 X1 - (X1/X0)*X0（123 % 10 → -1218）。 */
                 if (mc_emit_a64_insn(&ctx->code, a64_insn_udiv_reg(9, 1, 0)) != 0) return -1;
-                return mc_emit_a64_insn(&ctx->code, a64_insn_msub_reg(0, 9, 0, 1));
+                return mc_emit_a64_insn(&ctx->code, a64_insn_msub_reg(0, 1, 9, 0));
             }
             if (strcmp(op, "&") == 0) return mc_emit_a64_insn(&ctx->code, a64_insn_and_reg(0, 1, 0));
             if (strcmp(op, "|") == 0) return mc_emit_a64_insn(&ctx->code, a64_insn_orr_reg(0, 1, 0));
