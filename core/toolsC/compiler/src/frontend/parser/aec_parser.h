@@ -380,6 +380,7 @@ struct ASTNode {
         struct {
             char *module;
             int is_rimport;        // 0 for import, 1 for Rimport
+            int is_use;            // 1 for `use "artifact"` (external binary)
         } import_stmt;
         
         /* 新增：switch 语句 */

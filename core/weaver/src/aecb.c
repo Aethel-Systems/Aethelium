@@ -25,6 +25,7 @@
  */
 
 #include "aecb.h"
+#include "sha256.h"
 
 #include <ctype.h>
 #include <errno.h>
@@ -57,6 +58,8 @@
 #define MAX_ROW 64
 #define MAX_ROW_FIELD 64
 #define MAX_BLOB 32
+#define MAX_AUTO_FIELD 64
+#define MAX_BITFIELD 1024
 
 typedef struct {
     char *name;
@@ -93,6 +96,47 @@ typedef struct {
 } Blob;
 
 typedef struct {
+    char *at_expr;
+    char *align_expr;
+    char *stride_expr;
+    Field fields[MAX_AUTO_FIELD];
+    int field_count;
+    uint64_t at, align, stride;
+    int count;
+} AutoTable;
+
+typedef struct {
+    char *at_expr;
+    char *count_expr;
+    char *stride_expr;
+    char *align_expr;
+    char *when_expr;
+    Field fields[MAX_AUTO_FIELD];
+    int field_count;
+    uint64_t at, align, stride;
+    int count;
+} RepeatBlock;
+
+typedef struct {
+    uint64_t offset;
+    uint8_t bit;
+    uint8_t width;
+    char *expr;
+} BitField;
+
+typedef struct {
+    char *at_expr;
+    char *align_expr;
+    uint64_t at, align, size;
+    uint8_t *data;
+    uint32_t *symbol_name;
+    uint32_t *import_symbol;
+    uint32_t *import_dylib;
+    size_t symbol_count;
+    size_t import_count;
+} AecbStringTable;
+
+typedef struct {
     char *kind, *at, *from, *to;
 } Seal;
 
@@ -103,6 +147,7 @@ typedef struct {
     Field fields[MAX_ROW_FIELD];
     int field_count;
     int emitted;
+    uint64_t base;
 } Row;
 
 typedef struct {
@@ -115,6 +160,9 @@ typedef struct {
     int row_count;
     uint64_t at, stride, align;
     int count;
+    int nested;
+    int parent_table;
+    int parent_row;
 } Table;
 
 typedef struct {
@@ -135,12 +183,24 @@ struct AecbDocument {
     Blob blobs[MAX_BLOB];
     int blob_count;
     char *source_dir;
+    const AecbArtifact *artifacts;
+    size_t artifact_count;
     Seal seals[MAX_SEAL];
     int seal_count;
     Assertion asserts[MAX_ASSERT];
     int assert_count;
     Table tables[MAX_TABLE];
     int table_count;
+    AutoTable symbols;
+    AutoTable imports;
+    RepeatBlock repeat;
+    int has_repeat;
+    BitField bitfields[MAX_BITFIELD];
+    int bit_count;
+    AecbStringTable strings;
+    int has_symbols;
+    int has_imports;
+    int has_strings;
 };
 
 /* ------------------------------------------------------------------------- */
@@ -360,6 +420,17 @@ typedef struct {
     Table *table;
     Row *row;
     uint64_t row_index, row_offset, row_size;
+    uint64_t act_va, mirror_va, truth_va, pulse_va;
+    const CodegenSymbol *symbols;
+    size_t symbol_count;
+    const CodegenImport *imports;
+    size_t import_count;
+    size_t cur_symbol, cur_import;
+    uint32_t *symbol_name_off;
+    uint32_t *import_symbol_off;
+    uint32_t *import_dylib_off;
+    uint64_t strings_size;
+    uint64_t loop_index, loop_count;
 } Eval;
 
 static uint64_t parse_or(Eval *e, int *ok);
@@ -455,6 +526,43 @@ static uint64_t resolve(Eval *e, const char *name, int *ok) {
     if (!strcmp(name, "image\\fill")) return e->doc->fill;
     if (!strcmp(name, "genesis\\offset")) return e->genesis_offset;
     if (!strcmp(name, "genesis\\address")) return e->genesis_address;
+    if (!strcmp(name, "loop\\index")) return e->loop_index;
+    if (!strcmp(name, "loop\\count")) return e->loop_count;
+    if (!strcmp(name, "symbols\\count")) return (uint64_t)e->symbol_count;
+    if (!strcmp(name, "imports\\count")) return (uint64_t)e->import_count;
+    if (!strcmp(name, "strings\\size")) return e->strings_size;
+    if (!strncmp(name, "symbol\\", 7)) {
+        const char *m = name + 7;
+        const CodegenSymbol *sym;
+        if (e->cur_symbol >= e->symbol_count) { eerr(e, "symbol index out of range"); *ok = 0; return 0; }
+        sym = &e->symbols[e->cur_symbol];
+        if (!strcmp(m, "name/offset")) return e->symbol_name_off ? e->symbol_name_off[e->cur_symbol] : 0;
+        if (!strcmp(m, "address")) {
+            uint64_t base = 0;
+            if (sym->section == 1) base = e->act_va;
+            else if (sym->section == 2) base = e->mirror_va;
+            else if (sym->section == 3) base = e->truth_va;
+            else if (sym->section == 4) base = e->pulse_va;
+            return base + sym->offset;
+        }
+        if (!strcmp(m, "size")) return sym->size;
+        if (!strcmp(m, "kind")) return sym->kind;
+        if (!strcmp(m, "section")) return sym->section;
+        if (!strcmp(m, "index")) return (uint64_t)e->cur_symbol;
+        eerr(e, "unknown symbol member '%s'", m);
+        *ok = 0;
+        return 0;
+    }
+    if (!strncmp(name, "import\\", 7)) {
+        const char *m = name + 7;
+        if (e->cur_import >= e->import_count) { eerr(e, "import index out of range"); *ok = 0; return 0; }
+        if (!strcmp(m, "symbol/offset")) return e->import_symbol_off ? e->import_symbol_off[e->cur_import] : 0;
+        if (!strcmp(m, "dylib/offset")) return e->import_dylib_off ? e->import_dylib_off[e->cur_import] : 0;
+        if (!strcmp(m, "index")) return (uint64_t)e->cur_import;
+        eerr(e, "unknown import member '%s'", m);
+        *ok = 0;
+        return 0;
+    }
     if (!strcmp(name, "row\\index")) return e->row_index;
     if (!strcmp(name, "row\\offset")) return e->row_offset;
     if (!strcmp(name, "row\\size")) return e->row_size;
@@ -700,9 +808,12 @@ typedef struct {
     char *err;
     size_t err_size;
     int line;
-    int ctx; /* 0 none, 1 image, 2 segment, 3 seal, 4 assert, 5 table, 6 row */
+    int ctx; /* 0 none, 1 image, 2 segment, 3 seal, 4 assert, 5 table, 6 row, 7..10 auto/repeat */
     int seg, seal, assertion, table, row;
     const char *current_file;
+    int ctx_stack[8], seg_stack[8], seal_stack[8], assert_stack[8];
+    int table_stack[8], row_stack[8];
+    int sp;
 } AecbParserCtx;
 
 static void perr(AecbParserCtx *p, const char *fmt, ...) {
@@ -737,6 +848,29 @@ static int add_field(AecbDocument *doc, const char *value, AecbParserCtx *p) {
     doc->fields[doc->field_count].be = be;
     doc->fields[doc->field_count].expr = dupstr(parts[2]);
     doc->field_count++;
+    free(tmp);
+    return 0;
+}
+
+static int add_auto_field(Field *fields, int *count, const char *value, AecbParserCtx *p) {
+    char *tmp = dupstr(value), *parts[4];
+    int n;
+    uint64_t off;
+    uint8_t width;
+    int be;
+    if (!tmp) return -1;
+    n = split_commas(tmp, parts, 4);
+    if (n < 3 || parse_u64(parts[0], &off) || parse_type(parts[1], &width, &be)) {
+        perr(p, "Field needs [offset, type, expression]");
+        free(tmp);
+        return -1;
+    }
+    if (*count >= MAX_AUTO_FIELD) { perr(p, "too many table fields"); free(tmp); return -1; }
+    fields[*count].offset = off;
+    fields[*count].width = width;
+    fields[*count].be = be;
+    fields[*count].expr = dupstr(parts[2]);
+    (*count)++;
     free(tmp);
     return 0;
 }
@@ -813,6 +947,28 @@ static int parse_bytes(AecbDocument *doc, const char *value, AecbParserCtx *p) {
     return 0;
 }
 
+static int parse_bitfield(AecbDocument *doc, const char *value, AecbParserCtx *p) {
+    char *tmp = dupstr(value), *parts[5];
+    int n;
+    uint64_t off, bit, width;
+    if (!tmp) return -1;
+    n = split_commas(tmp, parts, 5);
+    if (n < 4 || parse_u64(parts[0], &off) || parse_u64(parts[1], &bit) ||
+        parse_u64(parts[2], &width) || width == 0 || width > 64 || bit > 7) {
+        perr(p, "BitField needs [offset, bit(0..7), width(1..64), expression]");
+        free(tmp);
+        return -1;
+    }
+    if (doc->bit_count >= MAX_BITFIELD) { perr(p, "too many BitField directives"); free(tmp); return -1; }
+    doc->bitfields[doc->bit_count].offset = off;
+    doc->bitfields[doc->bit_count].bit = (uint8_t)bit;
+    doc->bitfields[doc->bit_count].width = (uint8_t)width;
+    doc->bitfields[doc->bit_count].expr = dupstr(parts[3]);
+    doc->bit_count++;
+    free(tmp);
+    return 0;
+}
+
 static int parse_blob(AecbDocument *doc, const char *value, AecbParserCtx *p) {
     char *tmp = dupstr(value), *parts[4];
     int n;
@@ -871,6 +1027,15 @@ static int parse_zone(AecbDocument *doc, Segment *s, const char *name,
     char *tmp, *parts[16];
     int n, i;
     if (s->zone_count >= MAX_ZONE) { perr(p, "too many zones in '%s'", s->name); return -1; }
+    {
+        int zi;
+        for (zi = 0; zi < s->zone_count; zi++) {
+            if (!strcmp(s->zones[zi].name, name)) {
+                perr(p, "duplicate zone '%s' in segment '%s'", name, s->name);
+                return -1;
+            }
+        }
+    }
     z = &s->zones[s->zone_count++];
     memset(z, 0, sizeof(*z));
     z->name = dupstr(name);
@@ -918,6 +1083,9 @@ static int process_key(AecbParserCtx *p, const char *key, const char *value) {
         if (p->ctx == 0 || p->ctx == 1) return add_field(doc, value, p);
         if (p->ctx == 6 && p->table >= 0 && p->row >= 0)
             return add_row_field(&doc->tables[p->table].rows[p->row], value, p);
+        if (p->ctx == 7) return add_auto_field(doc->symbols.fields, &doc->symbols.field_count, value, p);
+        if (p->ctx == 8) return add_auto_field(doc->imports.fields, &doc->imports.field_count, value, p);
+        if (p->ctx == 10) return add_auto_field(doc->repeat.fields, &doc->repeat.field_count, value, p);
         perr(p, "Field inside this block is not supported");
         return -1;
     }
@@ -926,10 +1094,41 @@ static int process_key(AecbParserCtx *p, const char *key, const char *value) {
         perr(p, "Bytes inside this block is not supported");
         return -1;
     }
+    if (!strcasecmp(key, "BitField")) {
+        if (p->ctx == 0 || p->ctx == 1) return parse_bitfield(doc, value, p);
+        perr(p, "BitField inside this block is not supported");
+        return -1;
+    }
     if (!strcasecmp(key, "Blob")) {
         if (p->ctx == 0 || p->ctx == 1) return parse_blob(doc, value, p);
         perr(p, "Blob inside this block is not supported");
         return -1;
+    }
+    if (p->ctx == 10) {
+        RepeatBlock *r = &doc->repeat;
+        if (!strcasecmp(key, "At")) { free(r->at_expr); r->at_expr = dupstr(value); }
+        else if (!strcasecmp(key, "Count")) { free(r->count_expr); r->count_expr = dupstr(value); }
+        else if (!strcasecmp(key, "Stride")) { free(r->stride_expr); r->stride_expr = dupstr(value); }
+        else if (!strcasecmp(key, "Align")) { free(r->align_expr); r->align_expr = dupstr(value); }
+        else if (!strcasecmp(key, "When")) { free(r->when_expr); r->when_expr = dupstr(value); }
+        else if (!strcasecmp(key, "Field")) return add_auto_field(r->fields, &r->field_count, value, p);
+        else { perr(p, "unknown Repeat key '%s'", key); return -1; }
+        return 0;
+    }
+    if (p->ctx == 7 || p->ctx == 8) {
+        AutoTable *t = (p->ctx == 7) ? &doc->symbols : &doc->imports;
+        if (!strcasecmp(key, "At")) { free(t->at_expr); t->at_expr = dupstr(value); }
+        else if (!strcasecmp(key, "Stride")) { free(t->stride_expr); t->stride_expr = dupstr(value); }
+        else if (!strcasecmp(key, "Align")) { free(t->align_expr); t->align_expr = dupstr(value); }
+        else if (!strcasecmp(key, "Field")) return add_auto_field(t->fields, &t->field_count, value, p);
+        else { perr(p, "unknown Symbol/Import key '%s'", key); return -1; }
+        return 0;
+    }
+    if (p->ctx == 9) {
+        if (!strcasecmp(key, "At")) { free(doc->strings.at_expr); doc->strings.at_expr = dupstr(value); }
+        else if (!strcasecmp(key, "Align")) { free(doc->strings.align_expr); doc->strings.align_expr = dupstr(value); }
+        else { perr(p, "unknown Strings key '%s'", key); return -1; }
+        return 0;
     }
     if (p->ctx == 5) {
         Table *t = &doc->tables[p->table];
@@ -1000,11 +1199,39 @@ bad:
     return -1;
 }
 
+static void push_ctx(AecbParserCtx *p) {
+    if (!p || p->sp >= 8) return;
+    p->ctx_stack[p->sp] = p->ctx;
+    p->seg_stack[p->sp] = p->seg;
+    p->seal_stack[p->sp] = p->seal;
+    p->assert_stack[p->sp] = p->assertion;
+    p->table_stack[p->sp] = p->table;
+    p->row_stack[p->sp] = p->row;
+    p->sp++;
+}
+
+static void pop_ctx(AecbParserCtx *p) {
+    if (!p) return;
+    if (p->sp > 0) {
+        p->sp--;
+        p->ctx = p->ctx_stack[p->sp];
+        p->seg = p->seg_stack[p->sp];
+        p->seal = p->seal_stack[p->sp];
+        p->assertion = p->assert_stack[p->sp];
+        p->table = p->table_stack[p->sp];
+        p->row = p->row_stack[p->sp];
+    } else {
+        p->ctx = 0;
+        p->seg = p->seal = p->assertion = p->table = p->row = -1;
+    }
+}
+
 static int section(AecbParserCtx *p, char *line) {
     AecbDocument *doc = p->doc;
     char name[256];
     const char *after = NULL;
     char *s;
+    int pc, pt, pr;
     if (leading_bracket(trim(line + 1), name, sizeof(name), &after)) {
         perr(p, "malformed section header");
         return -1;
@@ -1017,10 +1244,19 @@ static int section(AecbParserCtx *p, char *line) {
         return 0;
     }
     if (*s != '{') { perr(p, "expected ':' or '{' after '[%s]'", name); return -1; }
+    pc = p->ctx; pt = p->table; pr = p->row;
+    push_ctx(p);
     if (!strcasecmp(name, "Image")) { p->ctx = 1; return 1; }
     if (!strncasecmp(name, "Segment/", 8)) {
         Segment *seg;
+        int si;
         if (doc->seg_count >= MAX_SEG) { perr(p, "too many segments"); return -1; }
+        for (si = 0; si < doc->seg_count; si++) {
+            if (!strcmp(doc->segs[si].name, name + 8)) {
+                perr(p, "duplicate segment '%s'", name + 8);
+                return -1;
+            }
+        }
         seg = &doc->segs[doc->seg_count++];
         memset(seg, 0, sizeof(*seg));
         seg->name = dupstr(name + 8);
@@ -1035,10 +1271,17 @@ static int section(AecbParserCtx *p, char *line) {
         t = &doc->tables[doc->table_count++];
         memset(t, 0, sizeof(*t));
         t->name = dupstr(name + 6);
+        t->nested = (pc == 6);
+        t->parent_table = t->nested ? pt : -1;
+        t->parent_row = t->nested ? pr : -1;
         p->table = doc->table_count - 1;
         p->ctx = 5;
         return 1;
     }
+    if (!strcasecmp(name, "Repeat")) { doc->has_repeat = 1; p->ctx = 10; return 1; }
+    if (!strcasecmp(name, "Symbols")) { doc->has_symbols = 1; p->ctx = 7; return 1; }
+    if (!strcasecmp(name, "Imports")) { doc->has_imports = 1; p->ctx = 8; return 1; }
+    if (!strcasecmp(name, "Strings")) { doc->has_strings = 1; p->ctx = 9; return 1; }
     if (!strcasecmp(name, "Seal")) {
         if (doc->seal_count >= MAX_SEAL) { perr(p, "too many seals"); return -1; }
         p->seal = doc->seal_count++;
@@ -1118,9 +1361,7 @@ static int parse_into(const char *path, AecbParserCtx *p, int depth) {
         t = trim(line);
         if (!*t) continue;
         if (*t == '}') {
-            if (p->ctx == 6) { p->ctx = 5; p->row = -1; continue; }
-            p->ctx = 0;
-            p->seg = p->seal = p->assertion = p->table = p->row = -1;
+            pop_ctx(p);
             continue;
         }
         if (!strncasecmp(t, "[Include]", 9) && p->ctx == 0) {
@@ -1151,7 +1392,9 @@ static int parse_into(const char *path, AecbParserCtx *p, int depth) {
                 return -1;
             }
             if (!strcasecmp(key, "Row")) {
-                Row *r = &tb->rows[tb->row_count++];
+                Row *r;
+                push_ctx(p);
+                r = &tb->rows[tb->row_count++];
                 memset(r, 0, sizeof(*r));
                 r->name = dupstr(value);
                 p->row = tb->row_count - 1;
@@ -1206,8 +1449,19 @@ AecbDocument *aecb_parse_file(const char *path, char *err, size_t err_size) {
 /* layout / emission                                                         */
 /* ------------------------------------------------------------------------- */
 
-static uint64_t zone_size(const char *name, size_t code, size_t mirror,
-                          size_t truth, uint64_t pulse, int *found) {
+static uint64_t zone_size(AecbDocument *doc, const char *name, size_t code,
+                          size_t mirror, size_t truth, uint64_t pulse, int *found) {
+    if (!strncmp(name, "use/", 4)) {
+        size_t i;
+        for (i = 0; i < doc->artifact_count; i++) {
+            if (strcmp(doc->artifacts[i].name, name + 4) == 0) {
+                *found = 1;
+                return doc->artifacts[i].size;
+            }
+        }
+        *found = 0;
+        return 0;
+    }
     *found = 1;
     if (!strcmp(name, "act/flow")) return code;
     if (!strcmp(name, "constant/truth")) return truth;
@@ -1265,6 +1519,237 @@ static int write_atomic(const char *path, const uint8_t *data, size_t size,
     return 0;
 }
 
+static int string_append(uint8_t **buf, size_t *len, size_t *cap,
+                         const char *s, uint32_t *offset) {
+    size_t n;
+    if (!s) s = "";
+    n = strlen(s) + 1;
+    if (*len + n > *cap) {
+        size_t nc = *cap ? *cap * 2 : 256;
+        uint8_t *nb;
+        while (nc < *len + n) nc *= 2;
+        nb = (uint8_t *)realloc(*buf, nc);
+        if (!nb) return -1;
+        *buf = nb;
+        *cap = nc;
+    }
+    if (offset) *offset = (uint32_t)*len;
+    memcpy(*buf + *len, s, n);
+    *len += n;
+    return 0;
+}
+
+static int build_symbol_strings(AecbDocument *doc, const CodegenSymbol *syms,
+                                size_t nsym, const CodegenImport *imps,
+                                size_t nimp) {
+    size_t cap = 0, len = 0;
+    uint8_t *buf = NULL;
+    size_t i;
+    doc->strings.symbol_count = nsym;
+    doc->strings.import_count = nimp;
+    doc->strings.symbol_name = nsym ? (uint32_t *)calloc(nsym, sizeof(uint32_t)) : NULL;
+    doc->strings.import_symbol = nimp ? (uint32_t *)calloc(nimp, sizeof(uint32_t)) : NULL;
+    doc->strings.import_dylib = nimp ? (uint32_t *)calloc(nimp, sizeof(uint32_t)) : NULL;
+    if ((nsym && !doc->strings.symbol_name) || (nimp && (!doc->strings.import_symbol || !doc->strings.import_dylib)))
+        return -1;
+    for (i = 0; i < nsym; i++) {
+        if (string_append(&buf, &len, &cap, syms[i].name, &doc->strings.symbol_name[i]) != 0) {
+            free(buf); return -1;
+        }
+    }
+    for (i = 0; i < nimp; i++) {
+        if (string_append(&buf, &len, &cap, imps[i].symbol, &doc->strings.import_symbol[i]) != 0 ||
+            string_append(&buf, &len, &cap, imps[i].dylib, &doc->strings.import_dylib[i]) != 0) {
+            free(buf); return -1;
+        }
+    }
+    doc->strings.data = buf;
+    doc->strings.size = len;
+    return 0;
+}
+
+static void put_bits(uint8_t *image, size_t image_size, uint64_t off,
+                     uint8_t bit, uint8_t width, uint64_t value) {
+    uint8_t i;
+    for (i = 0; i < width; i++) {
+        uint64_t pos = off * 8u + bit + i;
+        uint64_t byte = pos / 8u;
+        uint8_t mask = (uint8_t)(1u << (pos % 8u));
+        if (byte >= image_size) return;
+        if ((value >> i) & 1u) image[byte] |= mask;
+        else image[byte] &= (uint8_t)~mask;
+    }
+}
+
+static uint64_t auto_row_max(const AutoTable *t) {
+    uint64_t m = 0;
+    int i;
+    for (i = 0; i < t->field_count; i++) {
+        uint64_t e = t->fields[i].offset + t->fields[i].width;
+        if (e > m) m = e;
+    }
+    return m;
+}
+
+static uint64_t field_max(const Field *fields, int count) {
+    uint64_t m = 0;
+    int i;
+    for (i = 0; i < count; i++) {
+        uint64_t e = fields[i].offset + fields[i].width;
+        if (e > m) m = e;
+    }
+    return m;
+}
+
+static uint64_t table_row_max(const Table *t) {
+    uint64_t m = 0;
+    int r;
+    for (r = 0; r < t->row_count; r++) {
+        uint64_t e = field_max(t->rows[r].fields, t->rows[r].field_count);
+        if (e > m) m = e;
+    }
+    return m;
+}
+
+static int emit_table_rows(AecbDocument *doc, int ti, Eval *ev,
+                           uint8_t *image, uint64_t image_size,
+                           uint64_t parent_base, char *err, size_t err_size,
+                           int depth) {
+    Table *t;
+    uint64_t cursor2, at, stride, align;
+    int emitted = 0, r;
+    if (!doc || !ev || ti < 0 || ti >= doc->table_count) return -1;
+    if (depth > 8) {
+        snprintf(err, err_size, "aecb: nested table depth exceeds 8");
+        return -1;
+    }
+    t = &doc->tables[ti];
+    at = t->nested ? parent_base : 0;
+    if (t->at_expr) {
+        uint64_t v = 0;
+        ev->row_offset = parent_base;
+        if (eval_string(ev, t->at_expr, &v)) {
+            snprintf(err, err_size, "aecb: table '%s' At: %s", t->name,
+                     ev->err ? ev->err : "?");
+            return -1;
+        }
+        at += v;
+    }
+    stride = t->stride;
+    if (t->stride_expr && eval_string(ev, t->stride_expr, &stride)) {
+        snprintf(err, err_size, "aecb: table '%s' Stride: %s", t->name,
+                 ev->err ? ev->err : "?");
+        return -1;
+    }
+    align = t->align ? t->align : 1;
+    if (t->align_expr && eval_string(ev, t->align_expr, &align)) {
+        snprintf(err, err_size, "aecb: table '%s' Align: %s", t->name,
+                 ev->err ? ev->err : "?");
+        return -1;
+    }
+    if (!align) align = 1;
+    t->at = at; t->stride = stride; t->align = align;
+    cursor2 = at;
+    for (r = 0; r < t->row_count; r++) {
+        Row *row = &t->rows[r];
+        uint64_t base = stride ? at + (uint64_t)emitted * stride : cursor2;
+        uint64_t rowsize = 0, when = 1;
+        int fi, ni;
+        ev->table = t;
+        ev->row = row;
+        ev->row_index = (uint64_t)emitted;
+        ev->row_offset = base;
+        if (row->when_expr && eval_string(ev, row->when_expr, &when)) {
+            snprintf(err, err_size, "aecb: row When: %s", ev->err ? ev->err : "?");
+            return -1;
+        }
+        if (!when) continue;
+        for (fi = 0; fi < row->field_count; fi++) {
+            uint64_t end = row->fields[fi].offset + row->fields[fi].width;
+            if (end > rowsize) rowsize = end;
+        }
+        if (row->size_expr && eval_string(ev, row->size_expr, &rowsize)) {
+            snprintf(err, err_size, "aecb: row Size: %s", ev->err ? ev->err : "?");
+            return -1;
+        }
+        ev->row_size = rowsize;
+        row->base = base;
+        for (fi = 0; fi < row->field_count; fi++) {
+            Field *f = &row->fields[fi];
+            uint64_t v, dst = base + f->offset;
+            if (dst + f->width > image_size) {
+                snprintf(err, err_size, "aecb: table '%s' field exceeds image", t->name);
+                return -1;
+            }
+            if (eval_string(ev, f->expr, &v)) {
+                snprintf(err, err_size, "aecb: table '%s' field: %s", t->name,
+                         ev->err ? ev->err : "?");
+                return -1;
+            }
+            put_int(image + dst, v, f->width, f->be);
+        }
+        for (ni = 0; ni < doc->table_count; ni++) {
+            if (doc->tables[ni].nested &&
+                doc->tables[ni].parent_table == ti &&
+                doc->tables[ni].parent_row == r) {
+                if (emit_table_rows(doc, ni, ev, image, image_size, base,
+                                    err, err_size, depth + 1) != 0)
+                    return -1;
+            }
+        }
+        if (!stride) cursor2 = align_up(base + rowsize, align);
+        emitted++;
+    }
+    t->count = emitted;
+    return 0;
+}
+
+static int ranges_overlap(uint64_t a, uint64_t asz, uint64_t b, uint64_t bsz) {
+    return asz && bsz && a < b + bsz && b < a + asz;
+}
+
+static int validate_layout(AecbDocument *doc, char *err, size_t err_size) {
+    int i, j, zi, zj;
+    for (i = 0; i < doc->seg_count; i++) {
+        Segment *a = &doc->segs[i];
+        for (zi = 0; zi < a->zone_count; zi++) {
+            Zone *za = &a->zones[zi];
+            for (zj = zi + 1; zj < a->zone_count; zj++) {
+                Zone *zb = &a->zones[zj];
+                if (!za->bss && !zb->bss &&
+                    ranges_overlap(za->file, za->size, zb->file, zb->size)) {
+                    snprintf(err, err_size,
+                             "aecb: zones '%s' and '%s' overlap in file space",
+                             za->name, zb->name);
+                    return -1;
+                }
+                if (ranges_overlap(za->vaddr, za->size, zb->vaddr, zb->size)) {
+                    snprintf(err, err_size,
+                             "aecb: zones '%s' and '%s' overlap in memory",
+                             za->name, zb->name);
+                    return -1;
+                }
+            }
+        }
+        for (j = i + 1; j < doc->seg_count; j++) {
+            Segment *b = &doc->segs[j];
+            if (ranges_overlap(a->file, a->file_size, b->file, b->file_size)) {
+                snprintf(err, err_size,
+                         "aecb: segments '%s' and '%s' overlap in file space",
+                         a->name, b->name);
+                return -1;
+            }
+            if (ranges_overlap(a->vaddr, a->mem_size, b->vaddr, b->mem_size)) {
+                snprintf(err, err_size,
+                         "aecb: segments '%s' and '%s' overlap in memory",
+                         a->name, b->name);
+                return -1;
+            }
+        }
+    }
+    return 0;
+}
+
 int aecb_emit(AecbDocument *doc, CodeGenerator *gen,
               const uint8_t *code, size_t code_size,
               const uint8_t *mirror, size_t mirror_size,
@@ -1278,6 +1763,9 @@ int aecb_emit(AecbDocument *doc, CodeGenerator *gen,
     uint8_t *image = NULL, *code_work = NULL;
     int i, j, rc = -1;
     const char *out;
+    const CodegenSymbol *syms = NULL;
+    const CodegenImport *imps = NULL;
+    size_t nsym = 0, nimp = 0;
 
     if (err && err_size) err[0] = 0;
     if (!doc || !gen || !code) {
@@ -1286,6 +1774,18 @@ int aecb_emit(AecbDocument *doc, CodeGenerator *gen,
     }
     memset(&ev, 0, sizeof(ev));
     ev.doc = doc;
+    syms = codegen_symbols(gen, &nsym);
+    imps = codegen_imports(gen, &nimp);
+    ev.symbols = syms; ev.symbol_count = nsym;
+    ev.imports = imps; ev.import_count = nimp;
+    if (doc->has_strings && build_symbol_strings(doc, syms, nsym, imps, nimp) != 0) {
+        snprintf(err, err_size, "aecb: out of memory building string table");
+        goto cleanup;
+    }
+    ev.symbol_name_off = doc->strings.symbol_name;
+    ev.import_symbol_off = doc->strings.import_symbol;
+    ev.import_dylib_off = doc->strings.import_dylib;
+    ev.strings_size = doc->strings.size;
 
     for (i = 0; i < doc->seg_count; i++) {
         Segment *s = &doc->segs[i];
@@ -1297,7 +1797,7 @@ int aecb_emit(AecbDocument *doc, CodeGenerator *gen,
         for (j = 0; j < s->zone_count; j++) {
             Zone *z = &s->zones[j];
             int found = 0;
-            uint64_t size = zone_size(z->name, code_size, mirror_size, truth_size, pulse_size, &found);
+            uint64_t size = zone_size(doc, z->name, code_size, mirror_size, truth_size, pulse_size, &found);
             if (!found) {
                 snprintf(err, err_size, "aecb: unknown zone '%s'", z->name);
                 goto cleanup;
@@ -1325,10 +1825,13 @@ int aecb_emit(AecbDocument *doc, CodeGenerator *gen,
             Zone *z = &doc->segs[i].zones[j];
             if (!strcmp(z->name, "act/flow")) act_va = z->vaddr;
             else if (!strcmp(z->name, "constant/truth")) truth_va = z->vaddr;
+            else if (!strcmp(z->name, "mirror/state")) ev.mirror_va = z->vaddr;
             else if (!strcmp(z->name, "pulse/memory")) pulse_va = z->vaddr;
         }
     }
     genesis_addr = act_va + genesis_off;
+    ev.act_va = act_va; ev.truth_va = truth_va; ev.pulse_va = pulse_va;
+    if (validate_layout(doc, err, err_size) != 0) goto cleanup;
 
     image_size = cursor;
     for (i = 0; i < doc->field_count; i++) {
@@ -1343,6 +1846,22 @@ int aecb_emit(AecbDocument *doc, CodeGenerator *gen,
         uint64_t end = doc->blobs[i].offset + doc->blobs[i].size;
         if (end > image_size) image_size = end;
     }
+    if (doc->has_strings) {
+        uint64_t at = 0, al = 1;
+        if (doc->strings.at_expr && eval_string(&ev, doc->strings.at_expr, &at)) {
+            snprintf(err, err_size, "aecb: Strings At: %s", ev.err ? ev.err : "?");
+            goto cleanup;
+        }
+        if (doc->strings.align_expr && eval_string(&ev, doc->strings.align_expr, &al)) {
+            snprintf(err, err_size, "aecb: Strings Align: %s", ev.err ? ev.err : "?");
+            goto cleanup;
+        }
+        if (!al) al = 1;
+        doc->strings.at = align_up(at, al);
+        doc->strings.align = al;
+        if (doc->strings.at + doc->strings.size > image_size)
+            image_size = doc->strings.at + doc->strings.size;
+    }
     /* Table extent pre-pass.  Row fields and explicit row sizes are enough to
      * reserve space; values are written after the image exists. */
     ev.image_size = image_size;
@@ -1351,6 +1870,7 @@ int aecb_emit(AecbDocument *doc, CodeGenerator *gen,
         uint64_t at = 0, stride = 0, align = 1, cursor2;
         uint64_t maxw = 0;
         int r;
+        if (t->nested) continue;
         if (t->at_expr && eval_string(&ev, t->at_expr, &at)) {
             snprintf(err, err_size, "aecb: table '%s' At: %s", t->name, ev.err ? ev.err : "?");
             goto cleanup;
@@ -1387,6 +1907,90 @@ int aecb_emit(AecbDocument *doc, CodeGenerator *gen,
             if (size > maxw) maxw = size;
         }
         (void)maxw;
+    }
+    if (doc->has_symbols || doc->has_imports) {
+        int ai;
+        for (ai = 0; ai < 2; ai++) {
+            AutoTable *t = ai == 0 ? &doc->symbols : &doc->imports;
+            uint64_t at = 0, stride = 0, al = 1, rowmax = auto_row_max(t);
+            int cnt = ai == 0 ? (int)nsym : (int)nimp;
+            if ((ai == 0 && !doc->has_symbols) || (ai == 1 && !doc->has_imports)) continue;
+            if (t->at_expr && eval_string(&ev, t->at_expr, &at)) {
+                snprintf(err, err_size, "aecb: auto table At: %s", ev.err ? ev.err : "?");
+                goto cleanup;
+            }
+            if (t->stride_expr && eval_string(&ev, t->stride_expr, &stride)) {
+                snprintf(err, err_size, "aecb: auto table Stride: %s", ev.err ? ev.err : "?");
+                goto cleanup;
+            }
+            if (t->align_expr && eval_string(&ev, t->align_expr, &al)) {
+                snprintf(err, err_size, "aecb: auto table Align: %s", ev.err ? ev.err : "?");
+                goto cleanup;
+            }
+            if (!al) al = 1;
+            t->at = at; t->stride = stride; t->align = al; t->count = cnt;
+            if (stride) {
+                if (at + (uint64_t)cnt * stride + rowmax > image_size)
+                    image_size = at + (uint64_t)cnt * stride + rowmax;
+            } else {
+                uint64_t cur = at;
+                int k;
+                for (k = 0; k < cnt; k++) {
+                    if (cur + rowmax > image_size) image_size = cur + rowmax;
+                    cur = align_up(cur + rowmax, al);
+                }
+            }
+        }
+    }
+    if (doc->has_repeat) {
+        RepeatBlock *r = &doc->repeat;
+        uint64_t at = 0, cnt = 0, stride = 0, al = 1;
+        uint64_t rowmax = field_max(r->fields, r->field_count);
+        if (r->at_expr && eval_string(&ev, r->at_expr, &at)) {
+            snprintf(err, err_size, "aecb: Repeat At: %s", ev.err ? ev.err : "?");
+            goto cleanup;
+        }
+        if (!r->count_expr || eval_string(&ev, r->count_expr, &cnt)) {
+            snprintf(err, err_size, "aecb: Repeat Count: %s", ev.err ? ev.err : "missing");
+            goto cleanup;
+        }
+        if (r->stride_expr && eval_string(&ev, r->stride_expr, &stride)) {
+            snprintf(err, err_size, "aecb: Repeat Stride: %s", ev.err ? ev.err : "?");
+            goto cleanup;
+        }
+        if (r->align_expr && eval_string(&ev, r->align_expr, &al)) {
+            snprintf(err, err_size, "aecb: Repeat Align: %s", ev.err ? ev.err : "?");
+            goto cleanup;
+        }
+        if (!al) al = 1;
+        r->at = at; r->stride = stride; r->align = al; r->count = (int)cnt;
+        if (stride) {
+            if (at + cnt * stride + rowmax > image_size) image_size = at + cnt * stride + rowmax;
+        } else {
+            uint64_t cur = at;
+            uint64_t k;
+            for (k = 0; k < cnt; k++) {
+                if (cur + rowmax > image_size) image_size = cur + rowmax;
+                cur = align_up(cur + rowmax, al);
+            }
+        }
+    }
+    for (i = 0; i < doc->bit_count; i++) {
+        uint64_t end = doc->bitfields[i].offset + ((doc->bitfields[i].bit + doc->bitfields[i].width + 7u) / 8u);
+        if (end > image_size) image_size = end;
+    }
+    for (i = 0; i < doc->table_count; i++) {
+        Table *nt = &doc->tables[i];
+        Table *pt;
+        uint64_t pbase, nextent;
+        if (!nt->nested || nt->parent_table < 0 ||
+            nt->parent_table >= doc->table_count) continue;
+        pt = &doc->tables[nt->parent_table];
+        pbase = pt->at + (uint64_t)pt->row_count *
+                (pt->stride ? pt->stride : table_row_max(pt));
+        nextent = (uint64_t)nt->row_count *
+                  (nt->stride ? nt->stride : table_row_max(nt));
+        if (pbase + nextent > image_size) image_size = pbase + nextent;
     }
     if (doc->image_size_fixed && doc->image_size > image_size) image_size = doc->image_size;
     if (doc->file_align) image_size = align_up(image_size, doc->file_align);
@@ -1425,60 +2029,112 @@ int aecb_emit(AecbDocument *doc, CodeGenerator *gen,
             } else if (!strcmp(z->name, "mirror/state")) {
                 if (z->size != mirror_size) { snprintf(err, err_size, "aecb: mirror size"); goto cleanup; }
                 if (mirror_size) memcpy(image + z->file, mirror, mirror_size);
+            } else if (!strncmp(z->name, "use/", 4)) {
+                size_t ai;
+                int copied = 0;
+                for (ai = 0; ai < doc->artifact_count; ai++) {
+                    if (strcmp(doc->artifacts[ai].name, z->name + 4) == 0) {
+                        if (z->size != doc->artifacts[ai].size) {
+                            snprintf(err, err_size, "aecb: use zone size mismatch");
+                            goto cleanup;
+                        }
+                        if (z->size) memcpy(image + z->file, doc->artifacts[ai].data, z->size);
+                        copied = 1;
+                        break;
+                    }
+                }
+                if (!copied) {
+                    snprintf(err, err_size, "aecb: use zone '%s' has no artifact", z->name);
+                    goto cleanup;
+                }
             }
         }
     }
 
-    /* Materialize tables before global fields so a field may read
-     * `table/<name>\count`. */
-    for (i = 0; i < doc->table_count; i++) {
-        Table *t = &doc->tables[i];
+    if (doc->has_strings && doc->strings.size) {
+        if (doc->strings.at + doc->strings.size > image_size) {
+            snprintf(err, err_size, "aecb: string table exceeds image");
+            goto cleanup;
+        }
+        memcpy(image + doc->strings.at, doc->strings.data, doc->strings.size);
+    }
+
+    /* [Symbols]/[Imports] auto tables: rows come from compiler facts, never
+     * from AETB.  Each row's fields are described by the blueprint. */
+    for (i = 0; i < 2; i++) {
+        AutoTable *t = (i == 0) ? &doc->symbols : &doc->imports;
+        int cnt = (i == 0) ? (int)nsym : (int)nimp;
         uint64_t cursor2 = t->at;
-        int emitted = 0;
-        int r;
-        for (r = 0; r < t->row_count; r++) {
-            Row *row = &t->rows[r];
-            uint64_t base = t->stride ? t->at + (uint64_t)emitted * t->stride : cursor2;
-            uint64_t rowsize = 0;
-            uint64_t when = 1;
-            int fi;
-            ev.table = t;
-            ev.row = row;
-            ev.row_index = (uint64_t)emitted;
-            ev.row_offset = base;
-            if (row->when_expr && eval_string(&ev, row->when_expr, &when)) {
-                snprintf(err, err_size, "aecb: row When: %s", ev.err ? ev.err : "?");
-                goto cleanup;
-            }
-            if (!when) continue;
-            for (fi = 0; fi < row->field_count; fi++) {
-                uint64_t end = row->fields[fi].offset + row->fields[fi].width;
-                if (end > rowsize) rowsize = end;
-            }
-            if (row->size_expr && eval_string(&ev, row->size_expr, &rowsize)) {
-                snprintf(err, err_size, "aecb: row Size: %s", ev.err ? ev.err : "?");
-                goto cleanup;
-            }
-            ev.row_size = rowsize;
-            for (fi = 0; fi < row->field_count; fi++) {
-                Field *f = &row->fields[fi];
-                uint64_t v;
+        int k, fi;
+        if ((i == 0 && !doc->has_symbols) || (i == 1 && !doc->has_imports)) continue;
+        for (k = 0; k < cnt; k++) {
+            uint64_t base = t->stride ? t->at + (uint64_t)k * t->stride : cursor2;
+            uint64_t rowmax = auto_row_max(t);
+            if (i == 0) ev.cur_symbol = (size_t)k;
+            else ev.cur_import = (size_t)k;
+            for (fi = 0; fi < t->field_count; fi++) {
+                Field *f = &t->fields[fi];
                 uint64_t at = base + f->offset;
+                uint64_t v;
                 if (at + f->width > image_size) {
-                    snprintf(err, err_size, "aecb: table '%s' field exceeds image", t->name);
+                    snprintf(err, err_size, "aecb: auto table field exceeds image");
                     goto cleanup;
                 }
                 if (eval_string(&ev, f->expr, &v)) {
-                    snprintf(err, err_size, "aecb: table '%s' field: %s", t->name,
+                    snprintf(err, err_size, "aecb: auto table field: %s",
                              ev.err ? ev.err : "?");
                     goto cleanup;
                 }
                 put_int(image + at, v, f->width, f->be);
             }
-            if (!t->stride) cursor2 = align_up(base + rowsize, t->align);
+            if (!t->stride) cursor2 = align_up(base + rowmax, t->align ? t->align : 1);
+        }
+        t->count = cnt;
+    }
+
+    if (doc->has_repeat) {
+        RepeatBlock *r = &doc->repeat;
+        uint64_t cursor2 = r->at;
+        int k, fi;
+        int emitted = 0;
+        for (k = 0; k < r->count; k++) {
+            uint64_t base = r->stride ? r->at + (uint64_t)k * r->stride : cursor2;
+            uint64_t rowmax = field_max(r->fields, r->field_count);
+            uint64_t when = 1;
+            ev.loop_index = (uint64_t)k;
+            ev.loop_count = (uint64_t)r->count;
+            if (r->when_expr && eval_string(&ev, r->when_expr, &when)) {
+                snprintf(err, err_size, "aecb: Repeat When: %s", ev.err ? ev.err : "?");
+                goto cleanup;
+            }
+            if (!when) continue;
+            for (fi = 0; fi < r->field_count; fi++) {
+                Field *f = &r->fields[fi];
+                uint64_t at = base + f->offset;
+                uint64_t v;
+                if (at + f->width > image_size) {
+                    snprintf(err, err_size, "aecb: Repeat field exceeds image");
+                    goto cleanup;
+                }
+                if (eval_string(&ev, f->expr, &v)) {
+                    snprintf(err, err_size, "aecb: Repeat field: %s", ev.err ? ev.err : "?");
+                    goto cleanup;
+                }
+                put_int(image + at, v, f->width, f->be);
+            }
+            if (!r->stride) cursor2 = align_up(base + rowmax, r->align ? r->align : 1);
             emitted++;
         }
-        t->count = emitted;
+        r->count = emitted;
+    }
+
+    /* Materialize top-level tables; nested tables are emitted recursively
+     * beneath the parent row that owns them. */
+    for (i = 0; i < doc->table_count; i++) {
+        if (doc->tables[i].nested) continue;
+        if (emit_table_rows(doc, i, &ev, image, image_size, 0,
+                            err, err_size, 0) != 0)
+            goto cleanup;
     }
 
     for (i = 0; i < doc->bytes_count; i++) {
@@ -1517,10 +2173,21 @@ int aecb_emit(AecbDocument *doc, CodeGenerator *gen,
         put_int(image + f->offset, v, f->width, f->be);
     }
 
+    for (i = 0; i < doc->bit_count; i++) {
+        BitField *b = &doc->bitfields[i];
+        uint64_t v;
+        if (eval_string(&ev, b->expr, &v)) {
+            snprintf(err, err_size, "aecb: BitField: %s", ev.err ? ev.err : "?");
+            goto cleanup;
+        }
+        put_bits(image, image_size, b->offset, b->bit, b->width, v);
+    }
+
     for (i = 0; i < doc->seal_count; i++) {
         Seal *s = &doc->seals[i];
         uint64_t at, from, to;
-        if (!s->kind || strcasecmp(s->kind, "crc32")) {
+        int is_sha256 = s->kind && !strcasecmp(s->kind, "sha256");
+        if (!s->kind || (strcasecmp(s->kind, "crc32") && !is_sha256)) {
             snprintf(err, err_size, "aecb: unsupported seal '%s'", s->kind ? s->kind : "?");
             goto cleanup;
         }
@@ -1530,11 +2197,17 @@ int aecb_emit(AecbDocument *doc, CodeGenerator *gen,
             snprintf(err, err_size, "aecb: seal expression: %s", ev.err ? ev.err : "missing");
             goto cleanup;
         }
-        if (at + 4 > image_size || from > to || to > image_size) {
+        if (from > to || to > image_size || at + (is_sha256 ? 32u : 4u) > image_size) {
             snprintf(err, err_size, "aecb: seal range out of bounds");
             goto cleanup;
         }
-        put_int(image + at, crc32_ieee(image + from, (size_t)(to - from)), 4, 0);
+        if (is_sha256) {
+            uint8_t digest[32];
+            aethel_sha256(image + from, (size_t)(to - from), digest);
+            memcpy(image + at, digest, sizeof(digest));
+        } else {
+            put_int(image + at, crc32_ieee(image + from, (size_t)(to - from)), 4, 0);
+        }
     }
 
     for (i = 0; i < doc->assert_count; i++) {
@@ -1572,6 +2245,12 @@ cleanup:
 /* accessors / destroy                                                       */
 /* ------------------------------------------------------------------------- */
 
+void aecb_set_artifacts(AecbDocument *d, const AecbArtifact *items, size_t count) {
+    if (!d) return;
+    d->artifacts = items;
+    d->artifact_count = count;
+}
+
 const char *aecb_name(const AecbDocument *d) { return d ? d->name : NULL; }
 const char *aecb_output(const AecbDocument *d) { return d ? d->output : NULL; }
 const char *aecb_runtime(const AecbDocument *d) { return d ? d->runtime : NULL; }
@@ -1591,6 +2270,16 @@ void aecb_destroy(AecbDocument *d) {
     for (i = 0; i < d->field_count; i++) free(d->fields[i].expr);
     for (i = 0; i < d->bytes_count; i++) free(d->bytes[i].data);
     for (i = 0; i < d->blob_count; i++) free(d->blobs[i].data);
+    free(d->strings.at_expr); free(d->strings.align_expr); free(d->strings.data);
+    free(d->strings.symbol_name); free(d->strings.import_symbol); free(d->strings.import_dylib);
+    for (i = 0; i < d->bit_count; i++) free(d->bitfields[i].expr);
+    for (i = 0; i < d->repeat.field_count; i++) free(d->repeat.fields[i].expr);
+    free(d->repeat.at_expr); free(d->repeat.count_expr); free(d->repeat.stride_expr);
+    free(d->repeat.align_expr); free(d->repeat.when_expr);
+    for (i = 0; i < d->symbols.field_count; i++) free(d->symbols.fields[i].expr);
+    for (i = 0; i < d->imports.field_count; i++) free(d->imports.fields[i].expr);
+    free(d->symbols.at_expr); free(d->symbols.align_expr); free(d->symbols.stride_expr);
+    free(d->imports.at_expr); free(d->imports.align_expr); free(d->imports.stride_expr);
     free(d->source_dir);
     for (i = 0; i < d->seal_count; i++) {
         free(d->seals[i].kind); free(d->seals[i].at);

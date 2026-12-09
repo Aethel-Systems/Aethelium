@@ -31,7 +31,7 @@ on arm64.
 ## Runtime contract
 
 The compiler runtime (entry stub, `print`, process exit) is **data**, not C:
-`core/abi/darwin-arm64.aecb` declares the `[ABI]` services.
+`AELibrary/ABI/darwin-arm64.aecb` declares the `[ABI]` services.
 
 ```text
 [Runtime/Entry]: [call]
@@ -43,7 +43,7 @@ The compiler runtime (entry stub, `print`, process exit) is **data**, not C:
 function and forwards its return value to `exit(2)`.  `print()` becomes a
 `write(1, buf, len)` call through the same import machinery.
 
-`core/runtime/darwin.ae` is prepended for `--format macos`.  It provides the
+`AELibrary/Darwin/Platform/darwin.ae` is prepended for `--format macos`.  It provides the
 Aethelium-visible wrappers `Runtime/Open`, `Runtime/Read`, `Runtime/Write`,
 `Runtime/Close`, `Runtime/Seek`, `Runtime/Alloc`, `Runtime/Free`, `Runtime/Map`,
 `Runtime/Unmap`, `Runtime/Exit` and the usual open/mmap constants.

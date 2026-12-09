@@ -7,7 +7,7 @@ external symbols, merges objects, or performs library search.  The compiler
 still emits a final binary directly from source.
 
 ```sh
-aethelc app.ae --aecb core/blueprints/elf-arm64.aecb -o build/app
+aethelc app.ae --aecb AELibrary/Formats/elf-arm64.aecb -o build/app
 ```
 
 The driver parses the blueprint **before** codegen so it can learn the ISA,
@@ -87,13 +87,29 @@ ActFlow / MirrorState / ConstantTruth / PulseMemory buffers.
 - `[Table/<name>]`: `At`, `Stride`, `Align`, `Count`; contains `[Row]: [name]`
   blocks with `When`, `Size` and `[Field]` directives.  A fixed-stride row is
   placed at `At + index * Stride`; without `Stride` rows are laid out
-  sequentially with `Align`.  `table/<name>\count|at|stride|align` and
-  `row\index|offset|size` are available to expressions.
+  sequentially with `Align`.  A `[Table]` may be nested inside a `[Row]`; its
+  `At` is then relative to that row's base.  `table/<name>\count|at|stride|align`
+  and `row\index|offset|size` are available to expressions.
 - `[Bytes]: [offset, 0x7F, "ELF", 2, ...]` (strings become UTF-8 bytes).
 - `[Blob]: [offset, path]` embeds an external file verbatim (path resolved
   relative to the document; `>` routing applies).
 - `[Include]: [path]` splices another document at the root (nesting limit 8;
   paths relative to the including file).
+- `[Strings]`: `At`, `Align`; builds a NUL-separated string table from every
+  compiler symbol name plus import symbol/dylib names.
+- `[Symbols]` / `[Imports]`: `At`, `Stride`, `Align`, `[Field]`; rows are
+  populated from **compiler facts**, never from AETB.  Expressions:
+  `symbol\name/offset|address|size|kind|section|index`,
+  `import\symbol/offset|dylib/offset|index`.
+- `[Repeat]`: `At`, `Count`, `Stride`, `Align`, `When`, `[Field]`; emits
+  `loop\index` / `loop\count` rows.  This is the general repeated-record
+  primitive; `[Table]` remains the named-record form.
+- `[BitField]: [byte_offset, bit(0..7), width(1..64), expression]` writes a
+  little-endian bit field.
+- `[Seal]` accepts `crc32` (4 bytes) and `sha256` (32 bytes).
+- `use "artifact"` in `.ae` adds external bytes as a `use/<stem>` zone; the
+  blueprint places it like any other zone and describes any tables around it.
+  `use` never invokes a linker or an external compiler.
 - `[Seal]`: currently `crc32` over `[From, To)`, written at `At`.
 - `[Assert]`: a non-zero expression must hold or the weave fails.
 
@@ -123,7 +139,7 @@ which previously used ADR, shares the same ADRP+ADD fixups.)
 
 Implemented and tested: Blueprint/Image/Segment/Zone/Field/Bytes/Seal/Assert,
 absolute and auto placement, BSS, CRC32, boundary checks, atomic output,
-AECF `[Weave]/[Blueprint]`, and the `core/blueprints/elf-arm64.aecb`
+AECF `[Weave]/[Blueprint]`, and the `AELibrary/Formats/elf-arm64.aecb`
 ELF64/AArch64 ET_EXEC acceptance case.  `tests/aecb/run_aecb_tests.sh`
 compiles that blueprint, verifies the ELF headers, and runs the image in an
 Apple `container` Ubuntu arm64 guest (`hello elf`, exit 0).
@@ -131,10 +147,14 @@ Apple `container` Ubuntu arm64 guest (`hello elf`, exit 0).
 Implemented in the table slice: fixed-stride and sequential `[Table]` rows,
 conditional `When`, explicit `Size`, and row/table expression names.
 
-Implemented in the composition slice: `[Include]` and `[Blob]`; the AECB
-gate now composes a blueprint from an include and verifies an embedded binary.
+Implemented in the industrial slice: compiler-fed `[Symbols]/[Strings]/[Imports]`
+tables, `[Repeat]` loops, `[BitField]`, SHA-256 seals, `use` artifacts, and
+the AECB gate (including container execution).  `AELibrary` now owns the
+runtime/ABI/format files; the compiler resolves them through `Library.aecf`.
 
-Next slices (documented, not yet in this commit): nested tables, symbol/string/
-relocation table generation, and AECB-driven dynamic import tables.  None of
-those are required for the current ELF case; all format numbers for that case
-are already data, not C.
+Validation is fail-closed: duplicate segment/zone/table names, overlapping
+zones/segments in file or memory space, out-of-image fields, invalid seal
+ranges and alignment violations are refused.
+
+Still future: relocation/import **section** layouts for dynamic formats.  The
+symbol/import facts themselves are already exposed; AECB describes their bytes.

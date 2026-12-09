@@ -5003,16 +5003,37 @@ ASTNode* parser_parse_program(Parser *parser) {
         parse_attributes(parser, &attributes, &attr_count);
         while (match(parser, TK_NEWLINE));
         
-        /* 处理 use 语句 */
+        /* 处理 use 语句：只接受外部二进制/预编译产物路径。Aethelium 源码
+         * 用 import/Rimport/--lib；use 的产物由 AECB 描述放置与表。 */
         if (check(parser, TK_USE)) {
             advance(parser);
-            /* use 可以是: use "file.ae" 或 use module_name */
+            char *artifact = NULL;
             if (check(parser, TK_STRING)) {
+                Token tok = current_token(parser);
+                const char *lex = tok.lexeme ? tok.lexeme : "";
+                size_t n = strlen(lex);
+                if (n >= 2 && lex[0] == '"' && lex[n-1] == '"') {
+                    artifact = (char *)safe_malloc(n - 1);
+                    memcpy(artifact, lex + 1, n - 2);
+                    artifact[n - 2] = '\0';
+                } else {
+                    artifact = safe_strdup(lex);
+                }
                 advance(parser);
             } else if (check(parser, TK_IDENT)) {
+                Token tok = current_token(parser);
+                artifact = safe_strdup(tok.lexeme);
                 advance(parser);
+            } else {
+                error(parser, "use expects a quoted artifact path");
+                break;
             }
+            ASTNode *use_node = ast_create_node(AST_IMPORT_STMT);
+            use_node->data.import_stmt.module = artifact;
+            use_node->data.import_stmt.is_rimport = 0;
+            use_node->data.import_stmt.is_use = 1;
             while (match(parser, TK_NEWLINE) || match(parser, TK_SEMICOLON));
+            parser_program_append_decl(program, &decl_capacity, use_node);
             continue;
         }
         

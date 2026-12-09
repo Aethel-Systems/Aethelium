@@ -26,6 +26,7 @@
 typedef struct {
     char module[256];
     int is_rimport;
+    int is_use;
     char from_file[512];
 } ImportRequest;
 

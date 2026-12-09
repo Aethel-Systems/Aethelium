@@ -26,6 +26,12 @@ extern "C" {
 
 typedef struct AecbDocument AecbDocument;
 
+typedef struct {
+    const char *name;       /* zone name: use/<name> */
+    const uint8_t *data;
+    size_t size;
+} AecbArtifact;
+
 AecbDocument *aecb_parse_file(const char *path, char *err, size_t err_size);
 void aecb_destroy(AecbDocument *doc);
 
@@ -35,6 +41,9 @@ const char *aecb_runtime(const AecbDocument *doc);
 const char *aecb_abi_path(const AecbDocument *doc);
 const char *aecb_isa(const AecbDocument *doc);
 int aecb_bits(const AecbDocument *doc);
+
+/* `use "artifact"` inputs.  The caller owns name/data until aecb_emit returns. */
+void aecb_set_artifacts(AecbDocument *doc, const AecbArtifact *items, size_t count);
 
 int aecb_emit(AecbDocument *doc, CodeGenerator *gen,
               const uint8_t *code, size_t code_size,

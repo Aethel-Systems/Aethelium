@@ -44,6 +44,28 @@ typedef struct {
     const char *dylib;
 } CodegenExternalCall;
 
+/* Compiler facts handed to a generic weaver.  These are NOT read from AETB:
+ * codegen owns them directly, so AECB never treats a target image as an
+ * intermediate symbol store. */
+typedef enum {
+    CODEGEN_SYMBOL_FUNCTION = 1,
+    CODEGEN_SYMBOL_DATA = 2
+} CodegenSymbolKind;
+
+typedef struct {
+    const char *name;      /* Aethelium declaration name */
+    uint64_t offset;       /* offset inside its zone */
+    uint64_t size;
+    uint32_t kind;         /* CodegenSymbolKind */
+    uint32_t section;      /* 1 act/flow, 2 mirror/state, 3 truth, 4 pulse */
+} CodegenSymbol;
+
+typedef struct {
+    const char *symbol;    /* C symbol (no _ prefix) */
+    const char *dylib;     /* logical dylib, e.g. System */
+    uint32_t index;
+} CodegenImport;
+
 typedef struct CodegenRuntime CodegenRuntime;
 
 typedef struct {
@@ -137,5 +159,7 @@ uint64_t codegen_user_entry_offset(CodeGenerator *gen);
  */
 const CodegenExternalCall *codegen_external_calls(CodeGenerator *gen,
                                                   size_t *count);
+const CodegenSymbol *codegen_symbols(CodeGenerator *gen, size_t *count);
+const CodegenImport *codegen_imports(CodeGenerator *gen, size_t *count);
 
 #endif /* AEC_CODEGEN_H */

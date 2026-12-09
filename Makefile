@@ -476,7 +476,7 @@ aefstool-test: $(AEFSTOOL_OUT)
 # =============================================================================
 PYTHON ?= python3
 
-test: test-compiler test-macos test-aecb
+test: test-compiler test-macos test-aecb test-core
 
 test-compiler: $(COMPILER_CORE)
 	@chmod +x tests/run_compiler_tests.sh tests/gen_isa_corpus.py tests/isa_golden.py \
@@ -504,6 +504,12 @@ test-macos: $(COMPILER_CORE)
 test-aecb: $(COMPILER_CORE)
 	@chmod +x tests/aecb/run_aecb_tests.sh
 	@tests/aecb/run_aecb_tests.sh $(COMPILER_CORE)
+
+# AELibrary is the first-class core library; portable modules run on the
+# native macOS target, with the runtime/ABI loaded from AELibrary/Library.aecf.
+test-core: $(COMPILER_CORE)
+	@chmod +x tests/core/run_core_tests.sh
+	@tests/core/run_core_tests.sh $(COMPILER_CORE)
 
 # ISA byte-level golden only (fast; same independent NASM reference).
 test-isa: $(COMPILER_CORE)

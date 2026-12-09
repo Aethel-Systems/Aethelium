@@ -43,10 +43,10 @@ Aethelium/
     default.  No external linker or `codesign` is invoked.
 *   **Generic `.aecb` weaver (`--aecb <blueprint>`)** describes segments,
     zones, fields, tables, seals and assertions in AECF/Aethelium syntax; the
-    compiler emits any self-contained image directly.  `core/blueprints/
+    compiler emits any self-contained image directly.  `AELibrary/Formats/
     elf-arm64.aecb` produces an ELF64/AArch64 executable that runs in an Apple
     container Ubuntu arm64 guest.
-*   **ABI profiles (`core/abi/*.aecb`)** make the syscall instruction/register,
+*   **ABI profiles (`AELibrary/ABI/*.aecb`)** make the syscall instruction/register,
     number, dylib calls and entry/exit contract data: Darwin uses `x16` +
     libSystem, Linux uses `x8` + `svc`.
 
@@ -56,7 +56,7 @@ Aethelium/
 /tmp/macos-runtime
 
 # ELF64/AArch64 from a blueprint
-./build/output/aethelc examples/hello.ae --aecb core/blueprints/elf-arm64.aecb -o /tmp/hello-elf
+./build/output/aethelc examples/ELFHello.ae --aecb ../AELibrary/Formats/elf-arm64.aecb -o /tmp/hello-elf
 ```
 
 ---

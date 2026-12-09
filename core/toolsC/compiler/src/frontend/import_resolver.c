@@ -200,6 +200,7 @@ static void collect_from_node(const ASTNode *node, const char *from_file, Import
                                    sizeof(list->items[list->count].from_file),
                                    from_file ? from_file : "");
                     list->items[list->count].is_rimport = node->data.import_stmt.is_rimport;
+                    list->items[list->count].is_use = node->data.import_stmt.is_use;
                     list->count++;
                 }
             }

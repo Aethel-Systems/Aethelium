@@ -1,0 +1,6 @@
+// Minimal hosted entry for the AELibrary ELF64/AArch64 blueprint.
+@entry
+func app/start() : Int32 {
+    print("hello elf")
+    return 0
+}

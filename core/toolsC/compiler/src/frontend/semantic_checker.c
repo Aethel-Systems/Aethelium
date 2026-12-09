@@ -262,6 +262,10 @@ static void analyze_import(const ASTNode *node, SemanticContext *ctx) {
     SemanticImportKind kind;
     const char *module = node->data.import_stmt.module;
 
+    /* `use` is an external binary artifact, not an Aethelium module; AECB
+     * owns its placement and tables. */
+    if (node->data.import_stmt.is_use) return;
+
     if (!classify_import(module, node->data.import_stmt.is_rimport, &kind)) {
         set_error(ctx,
                   "Invalid import syntax '%s' at line %d. Allowed: [intent:xx], dir>file>symbol, dir-sub-file, dir/branch",

@@ -238,6 +238,113 @@ static const char *g_argv0 = "aethelc";
 
 /* Locate a compiler-shipped .ae module (core/runtime/...) using the same
  * installation-relative search order as the ABI profiles. */
+static int file_is_readable(const char *path) {
+    return path && access(path, R_OK) == 0;
+}
+
+/* AELibrary is the language's first-class core library.  Resolution is a
+ * compiler mechanism; the library's own Library.aecf owns the target facts. */
+static int find_aelibrary_root(char *out, size_t out_size) {
+    const char *env = getenv("AELibraryPATH");
+    char cwd[1024];
+    char exe_dir[1024];
+    char candidate[2048];
+    char *slash;
+    if (!out || out_size == 0) return -1;
+    if (!env || !env[0]) env = getenv("AELibraryPath");
+    if (env && env[0]) {
+        snprintf(candidate, sizeof(candidate), "%s/Library.aecf", env);
+        if (file_is_readable(candidate)) {
+            snprintf(out, out_size, "%s", env);
+            return 0;
+        }
+    }
+    if (getcwd(cwd, sizeof(cwd))) {
+        const char *rels[] = { "AELibrary", "../AELibrary", "../../AELibrary" };
+        size_t i;
+        for (i = 0; i < sizeof(rels)/sizeof(rels[0]); i++) {
+            snprintf(candidate, sizeof(candidate), "%s/%s/Library.aecf", cwd, rels[i]);
+            if (file_is_readable(candidate)) {
+                snprintf(out, out_size, "%s/%s", cwd, rels[i]);
+                return 0;
+            }
+        }
+    }
+    snprintf(exe_dir, sizeof(exe_dir), "%s", g_argv0 ? g_argv0 : "");
+    slash = strrchr(exe_dir, '/');
+    if (slash) {
+        *slash = '\0';
+        {
+            const char *rels[] = { "../AELibrary", "../../AELibrary",
+                                   "../../../AELibrary", "../../../../AELibrary" };
+            size_t i;
+            for (i = 0; i < sizeof(rels)/sizeof(rels[0]); i++) {
+                snprintf(candidate, sizeof(candidate), "%s/%s/Library.aecf", exe_dir, rels[i]);
+                if (file_is_readable(candidate)) {
+                    snprintf(out, out_size, "%s/%s", exe_dir, rels[i]);
+                    return 0;
+                }
+            }
+        }
+    }
+    return -1;
+}
+
+static int library_manifest_lookup(const char *root, const char *target,
+                                   const char *key, char *out, size_t out_size) {
+    char path[2048], line[1024];
+    FILE *f;
+    int in_target = 0;
+    if (!root || !target || !key || !out || out_size == 0) return -1;
+    snprintf(path, sizeof(path), "%s/Library.aecf", root);
+    f = fopen(path, "r");
+    if (!f) return -1;
+    while (fgets(line, sizeof(line), f)) {
+        char *t = line;
+        char *close;
+        while (*t == ' ' || *t == '\t') t++;
+        if (!strncmp(t, "> [Target/", 10)) {
+            close = strchr(t, ']');
+            if (close) {
+                *close = '\0';
+                in_target = (strcasecmp(t + 10, target) == 0);
+            }
+            continue;
+        }
+        if (!in_target) continue;
+        if (*t == '[') {
+            char *k = t + 1;
+            char *kc = strchr(k, ']');
+            char *v;
+            if (!kc) continue;
+            *kc = '\0';
+            if (strcasecmp(k, key) != 0) continue;
+            v = kc + 1;
+            while (*v == ' ' || *v == '\t' || *v == ':') v++;
+            if (*v == '[') {
+                char *vc = strchr(v, ']');
+                char *end;
+                if (!vc) continue;
+                v++;
+                end = vc;
+                while (end > v && (end[-1] == ' ' || end[-1] == '\t')) end--;
+                {
+                    size_t n = (size_t)(end - v);
+                    if (n >= out_size) n = out_size - 1;
+                    memcpy(out, v, n);
+                    out[n] = '\0';
+                }
+            } else {
+                snprintf(out, out_size, "%s", v);
+            }
+            fclose(f);
+            return 0;
+        }
+    }
+    fclose(f);
+    return -1;
+}
+
 static int resolve_tool_ae_file(const char *relative, char *out, size_t out_size) {
     const char *env = getenv("AETHELIUM_RUNTIME_DIR");
     char candidate[1024];
@@ -785,6 +892,8 @@ typedef struct {
     const char *target_mode;    /* "application" or "kernel" */
     const char *emit_format;    /* --emit override */
     const char *aecb_file;      /* --aecb <blueprint> */
+    char *use_files[64];        /* `use "artifact"` external binaries */
+    int use_count;
     int machine_bits;           /* 16/32/64 */
     const char *isa;            /* x86|x86_64|aarch64 */
     int isa_explicit;           /* user/AECF selected an ISA, not the default */
@@ -1182,6 +1291,7 @@ static int parse_args(int argc, char **argv, CompilerOptions *opts) {
     opts->target_mode = "application";
     opts->emit_format = NULL;
     opts->aecb_file = NULL;
+    opts->use_count = 0;
     opts->machine_bits = 64;
     opts->isa = "x86";
     opts->bin_flat = 0;
@@ -2075,6 +2185,13 @@ static int run_compiler(CompilerOptions *opts) {
     const char *output_file = opts->output_file;
     int target_format = FORMAT_AETB;  /* 默认 */
     AecbDocument *aecb_doc = NULL;
+    AecbArtifact use_items[64];
+    char use_names[64][128];
+    uint8_t *use_data[64];
+    size_t use_n = 0;
+    memset(use_items, 0, sizeof(use_items));
+    memset(use_names, 0, sizeof(use_names));
+    memset(use_data, 0, sizeof(use_data));
     if (opts->aecb_file) {
         target_format = FORMAT_AECB;
     } else if (opts->emit_format) {
@@ -2129,6 +2246,8 @@ static int run_compiler(CompilerOptions *opts) {
     if (target_format == FORMAT_AECB) {
         char aecb_err[512];
         char abi_path[1024];
+        char lib_root[1024];
+        char abi_rel[1024];
         const char *abi_name = NULL;
         char *abi_resolved = NULL;
         aecb_doc = aecb_parse_file(opts->aecb_file, aecb_err, sizeof(aecb_err));
@@ -2166,16 +2285,20 @@ static int run_compiler(CompilerOptions *opts) {
             free(abi_resolved);
             have_abi_profile = 1;
         } else {
-            if (aecb_runtime(aecb_doc) && strcmp(aecb_runtime(aecb_doc), "darwin") == 0)
-                abi_name = "darwin-arm64.aecb";
-            else
-                abi_name = "linux-arm64.aecb";
-            if (aethel_abi_profile_resolve_path(abi_name, g_argv0,
-                                                abi_path, sizeof(abi_path)) != 0) {
-                fprintf(stderr, "Error: AECB: cannot locate ABI profile '%s'\n", abi_name);
+            const char *target = (aecb_runtime(aecb_doc) &&
+                                  strcmp(aecb_runtime(aecb_doc), "darwin") == 0)
+                                     ? "Darwin" : "Linux";
+            abi_name = (strcmp(target, "Darwin") == 0)
+                           ? "darwin-arm64.aecb" : "linux-arm64.aecb";
+            if (find_aelibrary_root(lib_root, sizeof(lib_root)) != 0 ||
+                library_manifest_lookup(lib_root, target, "ABI",
+                                        abi_rel, sizeof(abi_rel)) != 0) {
+                fprintf(stderr, "Error: AECB: AELibrary/%s ABI not found; "
+                                "set AELibraryPATH to the AELibrary checkout\n", target);
                 aecb_destroy(aecb_doc);
                 return 1;
             }
+            snprintf(abi_path, sizeof(abi_path), "%s/%s", lib_root, abi_rel);
             if (aethel_abi_profile_load(abi_path, &abi_profile,
                                         aecb_err, sizeof(aecb_err)) != 0) {
                 fprintf(stderr, "Error: AECB ABI profile: %s\n", aecb_err);
@@ -2184,6 +2307,7 @@ static int run_compiler(CompilerOptions *opts) {
             }
             have_abi_profile = 1;
         }
+
         if (opts->verbose) {
             printf("[INFO] AECB: %s (%s), ISA=%s, ABI=%s\n",
                    aecb_doc ? aecb_name(aecb_doc) : "?", opts->aecb_file,
@@ -2205,11 +2329,17 @@ static int run_compiler(CompilerOptions *opts) {
          * service (write/exit/entry).  The layout stays native; the ABI is data. */
         opts->isa = "aarch64";
         opts->machine_bits = 64;
-        if (aethel_abi_profile_resolve_path("darwin-arm64.aecb", g_argv0,
-                                            abi_path, sizeof(abi_path)) != 0) {
-            fprintf(stderr, "Error: cannot locate ABI profile 'darwin-arm64.aecb' "
-                            "(set AETHELIUM_ABI_DIR or install core/abi)\n");
-            return 1;
+        {
+            char lib_root[1024];
+            char abi_rel[1024];
+            if (find_aelibrary_root(lib_root, sizeof(lib_root)) != 0 ||
+                library_manifest_lookup(lib_root, "Darwin", "ABI",
+                                        abi_rel, sizeof(abi_rel)) != 0) {
+                fprintf(stderr, "Error: AELibrary/Darwin ABI not found; "
+                                "set AELibraryPATH to the AELibrary checkout\n");
+                return 1;
+            }
+            snprintf(abi_path, sizeof(abi_path), "%s/%s", lib_root, abi_rel);
         }
         if (aethel_abi_profile_load(abi_path, &abi_profile, abi_err, sizeof(abi_err)) != 0) {
             fprintf(stderr, "Error: invalid ABI profile: %s\n", abi_err);
@@ -2224,7 +2354,17 @@ static int run_compiler(CompilerOptions *opts) {
          * constants; unused wrappers are removed by DCE. */
         {
             char runtime_path[1024];
-            if (resolve_tool_ae_file("runtime/darwin.ae", runtime_path, sizeof(runtime_path)) == 0) {
+            char lib_root[1024];
+            char runtime_rel[1024];
+            if (find_aelibrary_root(lib_root, sizeof(lib_root)) != 0 ||
+                library_manifest_lookup(lib_root, "Darwin", "Runtime",
+                                        runtime_rel, sizeof(runtime_rel)) != 0) {
+                fprintf(stderr, "Error: AELibrary/Darwin runtime not found; "
+                                "set AELibraryPATH to the AELibrary checkout\n");
+                return 1;
+            }
+            snprintf(runtime_path, sizeof(runtime_path), "%s/%s", lib_root, runtime_rel);
+            if (access(runtime_path, R_OK) == 0) {
                 int already = 0;
                 for (int ri = 0; ri < opts->input_count; ri++) {
                     const char *base = strrchr(opts->input_files[ri], '/');
@@ -2623,6 +2763,19 @@ static int run_compiler(CompilerOptions *opts) {
             if (from_buf[0]) {
                 from_dir = dirname(from_buf);
             }
+            if (imports.items[ii].is_use) {
+                char use_path[1024];
+                if (imports.items[ii].module[0] == '/')
+                    snprintf(use_path, sizeof(use_path), "%s", imports.items[ii].module);
+                else
+                    snprintf(use_path, sizeof(use_path), "%s/%s",
+                             from_dir ? from_dir : ".", imports.items[ii].module);
+                if (opts->use_count < 64)
+                    opts->use_files[opts->use_count++] = strdup(use_path);
+                else
+                    fprintf(stderr, "[WARN] too many use artifacts; ignored '%s'\n", use_path);
+                continue;
+            }
 
             if (opts->input_count > 0) {
                 strncpy(root_buf, opts->input_files[0], sizeof(root_buf) - 1);
@@ -2658,6 +2811,13 @@ static int run_compiler(CompilerOptions *opts) {
         if (frontend_failed) {
             break;
         }
+    }
+
+    if (opts->use_count > 0 && target_format != FORMAT_AECB) {
+        fprintf(stderr, "Error: use \"artifact\" requires --aecb; the blueprint owns its placement.\n");
+        codegen_destroy(gen);
+        fclose(temp_output);
+        return 1;
     }
 
     if (frontend_failed) {
@@ -3144,6 +3304,50 @@ static int run_compiler(CompilerOptions *opts) {
         aecb_err[0] = '\0';
         out = (opts->output_file && strcmp(opts->output_file, "a.out") != 0)
                   ? opts->output_file : NULL;
+        for (size_t ui = 0; ui < (size_t)opts->use_count && use_n < 64; ui++) {
+            FILE *uf = fopen(opts->use_files[ui], "rb");
+            long usz;
+            const char *base;
+            char stem[128];
+            size_t sn = 0, k;
+            if (!uf) {
+                fprintf(stderr, "Error: use artifact '%s' cannot be opened\n", opts->use_files[ui]);
+                aecb_destroy(aecb_doc);
+                return 1;
+            }
+            fseek(uf, 0, SEEK_END);
+            usz = ftell(uf);
+            fseek(uf, 0, SEEK_SET);
+            if (usz < 0 || usz > (long)(64u * 1024u * 1024u)) {
+                fprintf(stderr, "Error: use artifact '%s' is too large\n", opts->use_files[ui]);
+                fclose(uf);
+                aecb_destroy(aecb_doc);
+                return 1;
+            }
+            use_data[use_n] = (uint8_t *)malloc(usz ? (size_t)usz : 1);
+            if (!use_data[use_n] || (usz && fread(use_data[use_n], 1, (size_t)usz, uf) != (size_t)usz)) {
+                fprintf(stderr, "Error: use artifact '%s' read failed\n", opts->use_files[ui]);
+                fclose(uf);
+                aecb_destroy(aecb_doc);
+                return 1;
+            }
+            fclose(uf);
+            base = strrchr(opts->use_files[ui], '/');
+            base = base ? base + 1 : opts->use_files[ui];
+            for (k = 0; base[k] && base[k] != '.' && sn + 1 < sizeof(stem); k++) {
+                unsigned char c = (unsigned char)base[k];
+                stem[sn++] = (char)((c == '-' || c == '_' || isalnum(c)) ? c : '_');
+            }
+            stem[sn] = '\0';
+            if (sn == 0) snprintf(stem, sizeof(stem), "artifact%d", (int)use_n);
+            snprintf(use_names[use_n], sizeof(use_names[use_n]), "%s", stem);
+            use_items[use_n].name = use_names[use_n];
+            use_items[use_n].data = use_data[use_n];
+            use_items[use_n].size = (size_t)usz;
+            use_n++;
+        }
+        aecb_set_artifacts(aecb_doc, use_items, use_n);
+
         format_result = aecb_emit(aecb_doc, gen,
                                   code, code_size,
                                   mirror_data, mirror_size,
@@ -3163,6 +3367,7 @@ static int run_compiler(CompilerOptions *opts) {
         gen = NULL;
         aecb_destroy(aecb_doc);
         aecb_doc = NULL;
+        for (size_t ui = 0; ui < use_n; ui++) free(use_data[ui]);
         if (format_result != 0) {
             fprintf(stderr, "Error: AECB weave failed: %s\n",
                     aecb_err[0] ? aecb_err : "<unknown>");

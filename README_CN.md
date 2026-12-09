@@ -39,8 +39,8 @@ Aethelium/
 ## 🧵 宿主目标与通用织机
 
 *   **macOS arm64 动态可执行（`--format macos`）**：直接发射 `MH_EXECUTE`，经 dyld 绑定 libSystem；chained fixups、GOT/桩、`LC_MAIN`、自签名全部由编译器完成，不调用外部 linker/codesign。`print()`、`Runtime/Alloc/Open/Read/Write/Close/Map` 等基础封装随目标默认链接。
-*   **通用 `.aecb` 织机（`--aecb <blueprint>`）**：用 AECF + Aethelium 表达式描述段/区/槽/表/封印；编译器按描述直接发射任意自包含镜像。`core/blueprints/elf-arm64.aecb` 已产出并在 Apple container 的 Ubuntu arm64 中运行通过。
-*   **ABI profile（`core/abi/*.aecb`）**：syscall 指令/寄存器/编号、外部 dylib 调用、入口/退出都是数据；Darwin 用 `x16`+libSystem，Linux 用 `x8`+`svc`。
+*   **通用 `.aecb` 织机（`--aecb <blueprint>`）**：用 AECF + Aethelium 表达式描述段/区/槽/表/封印；编译器按描述直接发射任意自包含镜像。`AELibrary/Formats/elf-arm64.aecb` 已产出并在 Apple container 的 Ubuntu arm64 中运行通过。
+*   **ABI profile（`AELibrary/ABI/*.aecb`）**：syscall 指令/寄存器/编号、外部 dylib 调用、入口/退出都是数据；Darwin 用 `x16`+libSystem，Linux 用 `x8`+`svc`。
 
 ```sh
 # macOS arm64 原生可执行
@@ -48,7 +48,7 @@ Aethelium/
 /tmp/macos-runtime
 
 # 由 .aecb 描述发射 ELF64/AArch64
-./build/output/aethelc examples/hello.ae --aecb core/blueprints/elf-arm64.aecb -o /tmp/hello-elf
+./build/output/aethelc examples/ELFHello.ae --aecb ../AELibrary/Formats/elf-arm64.aecb -o /tmp/hello-elf
 ```
 
 ---

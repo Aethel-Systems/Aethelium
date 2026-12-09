@@ -1858,6 +1858,13 @@ struct CodegenRuntime {
     uint64_t user_entry_offset;
     uint64_t runtime_entry_offset;
     int has_runtime_entry;
+
+    CodegenSymbol *symbols;
+    size_t symbol_count;
+    size_t symbol_cap;
+    CodegenImport *imports;
+    size_t import_count;
+    size_t import_cap;
 };
 
 static void codegen_runtime_free(CodegenRuntime *rt) {
@@ -1875,12 +1882,68 @@ static void codegen_runtime_free(CodegenRuntime *rt) {
     }
     free(rt->calls);
     free(rt->zone_fixups);
+    for (i = 0; i < rt->symbol_count; i++) free((void *)rt->symbols[i].name);
+    free(rt->symbols);
+    for (i = 0; i < rt->import_count; i++) {
+        free((void *)rt->imports[i].symbol);
+        free((void *)rt->imports[i].dylib);
+    }
+    free(rt->imports);
     free(rt);
 }
 
 static CodegenRuntime *codegen_runtime_create(void) {
     CodegenRuntime *rt = (CodegenRuntime *)calloc(1, sizeof(CodegenRuntime));
     return rt;
+}
+
+static int codegen_runtime_add_symbol(CodegenRuntime *rt, const char *name,
+                                      uint64_t offset, uint64_t size,
+                                      uint32_t kind, uint32_t section) {
+    CodegenSymbol *sym;
+    if (!rt || !name) return -1;
+    if (rt->symbol_count >= rt->symbol_cap) {
+        size_t cap = rt->symbol_cap ? rt->symbol_cap * 2 : 32;
+        CodegenSymbol *ns = (CodegenSymbol *)realloc(rt->symbols, cap * sizeof(*ns));
+        if (!ns) return -1;
+        rt->symbols = ns;
+        rt->symbol_cap = cap;
+    }
+    sym = &rt->symbols[rt->symbol_count++];
+    memset(sym, 0, sizeof(*sym));
+    sym->name = strdup(name);
+    sym->offset = offset;
+    sym->size = size;
+    sym->kind = kind;
+    sym->section = section;
+    return sym->name ? 0 : -1;
+}
+
+static int codegen_runtime_add_import(CodegenRuntime *rt, const char *symbol,
+                                      const char *dylib) {
+    CodegenImport *imp;
+    size_t i;
+    if (!rt || !symbol) return -1;
+    for (i = 0; i < rt->import_count; i++) {
+        if (strcmp(rt->imports[i].symbol, symbol) == 0 &&
+            strcmp(rt->imports[i].dylib, dylib ? dylib : "System") == 0)
+            return 0;
+    }
+    if (rt->import_count >= rt->import_cap) {
+        size_t cap = rt->import_cap ? rt->import_cap * 2 : 16;
+        CodegenImport *ni = (CodegenImport *)realloc(rt->imports, cap * sizeof(*ni));
+        if (!ni) return -1;
+        rt->imports = ni;
+        rt->import_cap = cap;
+    }
+    imp = &rt->imports[rt->import_count];
+    memset(imp, 0, sizeof(*imp));
+    imp->symbol = strdup(symbol);
+    imp->dylib = strdup(dylib ? dylib : "System");
+    imp->index = (uint32_t)rt->import_count;
+    if (!imp->symbol || !imp->dylib) return -1;
+    rt->import_count++;
+    return 0;
 }
 
 static McExternDecl *codegen_runtime_find_extern(CodegenRuntime *rt, const char *name) {
@@ -2396,6 +2459,16 @@ static int mc_emit_a64_memop_disp(McCtx *ctx, int is_load, int rt, int rn, int32
     int scratch;
     uint32_t aligned_unit;
     if (!ctx || !mc_is_aarch64(ctx)) return -1;
+    if (width_bytes == 1 || width_bytes == 2) {
+        if (disp >= 0 && disp <= 4095) {
+            return mc_emit_a64_insn(&ctx->code,
+                                    is_load ? (width_bytes == 1 ? a64_insn_ldrb_imm(rt, rn, (uint16_t)disp)
+                                                                : a64_insn_ldrh_imm(rt, rn, (uint16_t)disp))
+                                            : (width_bytes == 1 ? a64_insn_strb_imm(rt, rn, (uint16_t)disp)
+                                                                : a64_insn_strh_imm(rt, rn, (uint16_t)disp)));
+        }
+        width_bytes = 8;
+    }
     aligned_unit = (width_bytes == 4) ? 4u : 8u;
     if (disp >= 0 && ((uint32_t)disp % aligned_unit) == 0) {
         uint32_t scaled = (uint32_t)disp / aligned_unit;
@@ -8530,10 +8603,59 @@ static int mc_emit_expr_a64(McCtx *ctx, ASTNode *expr) {
             }
             return mc_emit_mov_acc_imm(ctx, 0);
         }
+        case AST_REFERENCE: {
+            ASTNode *operand = expr->data.reference.operand;
+            if (!operand) return mc_emit_mov_acc_imm(ctx, 0);
+            if (operand->type == AST_ACCESS && operand->data.access.member &&
+                strcmp(operand->data.access.member, "[index]") == 0) {
+                return mc_emit_indexed_address(ctx, operand);
+            }
+            if (operand->type == AST_ACCESS) {
+                const char *ft = NULL;
+                uint32_t fs = 0;
+                return mc_emit_address_of_access(ctx, operand, &ft, &fs);
+            }
+            if (operand->type == AST_IDENT && operand->data.ident.name) {
+                McSymbol *sym = mc_find_symbol(ctx->local_symbols, ctx->local_symbol_count,
+                                               operand->data.ident.name);
+                if (sym) {
+                    if (sym->kind == MC_SYM_STACK)
+                        return mc_emit_a64_stack_addr(ctx, 0, sym->stack_offset);
+                    if (sym->kind == MC_SYM_GLOBAL || sym->kind == MC_SYM_PULSE_MEM)
+                        return mc_emit_global_addr(ctx, sym, 0);
+                }
+                sym = mc_find_symbol(ctx->global_symbols, ctx->global_symbol_count,
+                                     operand->data.ident.name);
+                if (sym && (sym->kind == MC_SYM_GLOBAL || sym->kind == MC_SYM_PULSE_MEM))
+                    return mc_emit_global_addr(ctx, sym, 0);
+            }
+            return mc_emit_mov_acc_imm(ctx, 0);
+        }
         case AST_TYPECAST:
             return mc_emit_expr(ctx, expr->data.typecast.expr);
         case AST_UNARY_OP:
             op = expr->data.unary_op.op;
+            if (strcmp(op, "&") == 0) {
+                ASTNode *operand = expr->data.unary_op.operand;
+                if (operand && operand->type == AST_ACCESS &&
+                    operand->data.access.member &&
+                    strcmp(operand->data.access.member, "[index]") == 0) {
+                    return mc_emit_indexed_address(ctx, operand);
+                }
+                if (operand && operand->type == AST_ACCESS) {
+                    const char *ft = NULL;
+                    uint32_t fs = 0;
+                    return mc_emit_address_of_access(ctx, operand, &ft, &fs);
+                }
+                if (operand && operand->type == AST_IDENT && operand->data.ident.name) {
+                    McSymbol *sym = mc_find_symbol(ctx->local_symbols, ctx->local_symbol_count,
+                                                   operand->data.ident.name);
+                    if (!sym) sym = mc_find_symbol(ctx->global_symbols, ctx->global_symbol_count,
+                                                   operand->data.ident.name);
+                    if (sym) return mc_symbol_base_addr_to_rax(ctx, sym);
+                }
+                return mc_emit_mov_acc_imm(ctx, 0);
+            }
             if (mc_emit_expr(ctx, expr->data.unary_op.operand) != 0) return -1;
             if (strcmp(op, "*") == 0) {
                 /* SD-1: a narrow pointee must load narrow (see mc_emit_deref_load). */
@@ -8654,6 +8776,12 @@ static int mc_emit_expr_a64(McCtx *ctx, ASTNode *expr) {
             char full_path[256];
             McSymbol *obj_sym = NULL;
             McStructField *field = NULL;
+            if (expr->data.access.member &&
+                strcmp(expr->data.access.member, "[index]") == 0) {
+                uint32_t width = mc_access_index_elem_size(ctx, expr);
+                if (mc_emit_indexed_address(ctx, expr) != 0) return -1;
+                return mc_emit_deref_load(ctx, width);
+            }
             if (mc_build_access_path(expr, full_path, sizeof(full_path)) == 0) {
                 const char *tail = strrchr(full_path, '/');
                 tail = tail ? tail + 1 : full_path;
@@ -8926,6 +9054,17 @@ static int mc_emit_stmt_a64(McCtx *ctx, ASTNode *stmt) {
                 if (strstr(full_path, "CPU/Current/Control/") == full_path) {
                     return mc_emit_a64_sysreg_write(tail, ctx);
                 }
+            }
+
+            if (stmt->data.assignment.left && stmt->data.assignment.left->type == AST_ACCESS &&
+                stmt->data.assignment.left->data.access.member &&
+                strcmp(stmt->data.assignment.left->data.access.member, "[index]") == 0) {
+                uint32_t width = mc_access_index_elem_size(ctx, stmt->data.assignment.left);
+                if (mc_emit_expr(ctx, stmt->data.assignment.right) != 0) return -1;
+                if (mc_emit_a64_push_reg(ctx, 0) != 0) return -1;
+                if (mc_emit_indexed_address(ctx, stmt->data.assignment.left) != 0) return -1;
+                if (mc_emit_a64_pop_reg(ctx, 1) != 0) return -1;
+                return mc_emit_a64_memop_disp(ctx, 0, 1, 0, 0, width);
             }
 
             if (stmt->data.assignment.left && stmt->data.assignment.left->type == AST_ACCESS) {
@@ -10171,6 +10310,27 @@ static int mc_emit_expr(McCtx *ctx, ASTNode *expr) {
         }
         case AST_UNARY_OP:
             op = expr->data.unary_op.op;
+            if (strcmp(op, "&") == 0) {
+                ASTNode *operand = expr->data.unary_op.operand;
+                if (operand && operand->type == AST_ACCESS &&
+                    operand->data.access.member &&
+                    strcmp(operand->data.access.member, "[index]") == 0) {
+                    return mc_emit_indexed_address(ctx, operand);
+                }
+                if (operand && operand->type == AST_ACCESS) {
+                    const char *ft = NULL;
+                    uint32_t fs = 0;
+                    return mc_emit_address_of_access(ctx, operand, &ft, &fs);
+                }
+                if (operand && operand->type == AST_IDENT && operand->data.ident.name) {
+                    McSymbol *sym = mc_find_symbol(ctx->local_symbols, ctx->local_symbol_count,
+                                                   operand->data.ident.name);
+                    if (!sym) sym = mc_find_symbol(ctx->global_symbols, ctx->global_symbol_count,
+                                                   operand->data.ident.name);
+                    if (sym) return mc_symbol_base_addr_to_rax(ctx, sym);
+                }
+                return mc_emit_mov_acc_imm(ctx, 0);
+            }
             if (mc_emit_expr(ctx, expr->data.unary_op.operand) != 0) return -1;
             if (strcmp(op, "*") == 0) {
                 /* SD-1: `p: ptr<UInt32>` dereference must be a 32-bit load
@@ -13807,6 +13967,32 @@ int codegen_generate(CodeGenerator *gen, ASTNode *ast) {
         }
     }
 
+    /* Export compiler facts directly (never via AETB).  AECB's [Symbols],
+     * [Strings] and [Imports] blocks consume these arrays. */
+    if (gen->runtime) {
+        CodegenRuntime *rt = gen->runtime;
+        size_t si;
+        for (si = 0; si < mc.func_count; si++) {
+            if (mc.funcs[si].name)
+                codegen_runtime_add_symbol(rt, mc.funcs[si].name,
+                                           mc.funcs[si].offset, mc.funcs[si].size,
+                                           CODEGEN_SYMBOL_FUNCTION, 1);
+        }
+        for (si = 0; si < mc.global_symbol_count; si++) {
+            McSymbol *gs = &mc.global_symbols[si];
+            uint64_t sz;
+            uint32_t section;
+            if (!gs->name || gs->kind < MC_SYM_GLOBAL) continue;
+            section = (gs->kind == MC_SYM_PULSE_MEM) ? 4u : 3u;
+            sz = mc_type_size_from_name(&mc, gs->type_name);
+            if (sz == 0) sz = 8;
+            codegen_runtime_add_symbol(rt, gs->name, gs->const_value, sz,
+                                       CODEGEN_SYMBOL_DATA, section);
+        }
+        for (si = 0; si < rt->extern_count; si++)
+            codegen_runtime_add_import(rt, rt->externs[si].symbol, rt->externs[si].dylib);
+    }
+
     if (gen->target_format == MC_TF_MACOS || gen->target_format == MC_TF_AECB) {
         const AetheliumAbiProfile *abi = gen->abi_profile;
         CodegenRuntime *rt = gen->runtime;
@@ -14342,4 +14528,18 @@ const CodegenExternalCall *codegen_external_calls(CodeGenerator *gen,
     if (!gen || !gen->runtime) return NULL;
     if (count) *count = gen->runtime->call_count;
     return gen->runtime->calls;
+}
+
+const CodegenSymbol *codegen_symbols(CodeGenerator *gen, size_t *count) {
+    if (count) *count = 0;
+    if (!gen || !gen->runtime) return NULL;
+    if (count) *count = gen->runtime->symbol_count;
+    return gen->runtime->symbols;
+}
+
+const CodegenImport *codegen_imports(CodeGenerator *gen, size_t *count) {
+    if (count) *count = 0;
+    if (!gen || !gen->runtime) return NULL;
+    if (count) *count = gen->runtime->import_count;
+    return gen->runtime->imports;
 }
