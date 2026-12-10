@@ -389,12 +389,15 @@ run_mutation "icc-slot-two-nops" "icc-slot" \
 import os
 p = os.path.join(os.environ["MUT_ROOT"], "core/toolsC/compiler/src/middleend/codegen/aec_codegen.c")
 src = open(p, encoding="utf-8").read()
-old = """    for (int i = 0; i < 4; i++) {
-        if (mc_emit_u8(&ctx->code, 0x90) != 0) return -1;
-    }"""
-new = """    for (int i = 0; i < 2; i++) {
-        if (mc_emit_u8(&ctx->code, 0x90) != 0) return -1;
-    }"""
+# Re-anchored (R-59): the padding loop lives in mc_emit_icc_slot at 8/12-space
+# indentation; the old 4/8-space anchor had gone stale and the mutation never
+# applied.
+old = """        for (int i = 0; i < 4; i++) {
+            if (mc_emit_u8(&ctx->code, 0x90) != 0) return -1;
+        }"""
+new = """        for (int i = 0; i < 2; i++) {
+            if (mc_emit_u8(&ctx->code, 0x90) != 0) return -1;
+        }"""
 assert old in src, "anchor missing"
 open(p, "w", encoding="utf-8").write(src.replace(old, new, 1))
 '
@@ -630,6 +633,9 @@ p = os.path.join(os.environ["MUT_ROOT"], "core/toolsC/compiler/src/middleend/cod
 src = open(p, encoding="utf-8").read()
 # CR-10 made the same kind test appear in the store paths too, so the anchor now
 # carries the load body with it to stay unique.
+# Re-anchored (R-59): the load body now lives in BOTH emitters (the aarch64 and
+# the x86 symbol-resolution paths), so the anchor matches twice by design -- the
+# mutation drops the PULSE_MEM acceptance at both sites together.
 old = """            if (sym && (sym->kind == MC_SYM_GLOBAL || sym->kind == MC_SYM_PULSE_MEM)) {
                 uint32_t width = mc_type_size_from_name(ctx, sym->type_name);
                 if (width == 0 || width > 8) width = 8;
@@ -640,8 +646,8 @@ new = """            if (sym && sym->kind == MC_SYM_GLOBAL) {   /* MUTATION */
                 if (width == 0 || width > 8) width = 8;
                 if (mc_emit_global_addr(ctx, sym, 0) != 0) return -1;
                 return mc_emit_load_acc_from_rax_disp(ctx, 0, width);"""
-assert src.count(old) == 1, "anchor missing (%d)" % src.count(old)
-open(p, "w", encoding="utf-8").write(src.replace(old, new, 1))
+assert src.count(old) == 2, "expected the a64 and the x86 site, found %d" % src.count(old)
+open(p, "w", encoding="utf-8").write(src.replace(old, new))
 '
 
 # --- SD-6: `.hda` contract/pt goes back to the zero placeholder ------------
@@ -752,7 +758,11 @@ run_mutation "for-loop-silently-dropped" "continue-loop" \
 import os, re
 p = os.path.join(os.environ["MUT_ROOT"], "core/toolsC/compiler/src/middleend/codegen/aec_codegen.c")
 src = open(p, encoding="utf-8").read()
-pat = re.compile(r"        case AST_FOR_STMT:\n(?:.*?\n)*?            return -1;")
+# Re-anchored (R-59): a third `case AST_FOR_STMT:` site exists now (the
+# trace_calls reachability walker), so the loose pattern matched three spans and
+# the assert never held.  Anchor on the SD-8 refusal itself -- exactly the a64
+# and the x86 emitter site.
+pat = re.compile(r"        case AST_FOR_STMT:\n            mc_error\(ctx, stmt, .*\n.*\n            return -1;")
 out, n = pat.subn("        case AST_FOR_STMT:\n            return 0;   /* MUTATION: drop the loop silently */", src)
 assert n == 2, "expected the a64 and the x86 site, found %d" % n
 open(p, "w", encoding="utf-8").write(out)
@@ -1174,6 +1184,86 @@ p = os.path.join(os.environ["MUT_ROOT"], "core/toolsC/compiler/src/middleend/cod
 src = open(p, encoding="utf-8").read()
 old = "return mc_emit_a64_insn(&ctx->code, a64_insn_msub_reg(0, 1, 9, 0));"
 new = "return mc_emit_a64_insn(&ctx->code, a64_insn_msub_reg(0, 9, 0, 1));   /* MUTATION: swapped operands */"
+assert src.count(old) == 1, "anchor missing (%d)" % src.count(old)
+open(p, "w", encoding="utf-8").write(src.replace(old, new, 1))
+'
+
+# --- R-59: the multi-line continuation bridge is removed ----------------------
+# bridge_to_ops stops crossing the boundary newlines, i.e. the exact pre-fix
+# parser: `a ||\n  b` dies with "Expected expression" on the newline and
+# `a\n  || b` on the operator itself.  The fixture no longer compiles, so
+# `or-continuation` cannot run its shape assertions => detected.
+run_mutation "or-continuation-unbridged" "or-continuation" \
+  "core/toolsC/compiler/src/frontend/parser/aec_parser.c" '
+import os
+p = os.path.join(os.environ["MUT_ROOT"], "core/toolsC/compiler/src/frontend/parser/aec_parser.c")
+src = open(p, encoding="utf-8").read()
+old = """    int pos = parser->pos;
+    while (parser->tokens[pos].type != TK_EOF && parser->tokens[pos].type == TK_NEWLINE) {
+        pos++;
+    }
+    for (int i = 0; i < op_count; i++) {"""
+new = """    int pos = parser->pos;   /* MUTATION: the boundary newlines are not crossed */
+    for (int i = 0; i < op_count; i++) {"""
+assert src.count(old) == 1, "anchor missing (%d)" % src.count(old)
+open(p, "w", encoding="utf-8").write(src.replace(old, new, 1))
+'
+
+# --- R-59/A: the aarch64 `??` emission goes back to a silent drop -------------
+# The CSEL is removed: `a ?? b` on aarch64 emits only the CMP and returns the
+# right operand as the result -- the exact pre-fix behaviour (the old tail was
+# a bare `return 0` that dropped the operator with no diagnostic).  The
+# aarch64 image loses its `??` shape => detected.
+run_mutation "coalesce-silently-dropped" "or-continuation" \
+  "core/toolsC/compiler/src/middleend/codegen/aec_codegen.c" '
+import os
+p = os.path.join(os.environ["MUT_ROOT"], "core/toolsC/compiler/src/middleend/codegen/aec_codegen.c")
+src = open(p, encoding="utf-8").read()
+old = "return mc_emit_a64_insn(&ctx->code, a64_insn_csel_reg(0, 1, 0, A64_COND_NE));"
+new = "return 0;   /* MUTATION: silent drop -- the operator and the left operand vanish */"
+assert src.count(old) == 1, "anchor missing (%d)" % src.count(old)
+open(p, "w", encoding="utf-8").write(src.replace(old, new, 1))
+'
+
+# --- R-59/B: the x86 `&&`/`||` tests go back to an unconditional REX ----------
+# The 16/32-bit machines emit `48 85 C9` (a 64-bit test) again -- the exact
+# pre-fix width defect.  The no-REX assertion on the x16/x32 images fires =>
+# detected.
+run_mutation "logical-and-or-rex-unconditional" "or-continuation" \
+  "core/toolsC/compiler/src/middleend/codegen/aec_codegen.c" '
+import os
+p = os.path.join(os.environ["MUT_ROOT"], "core/toolsC/compiler/src/middleend/codegen/aec_codegen.c")
+src = open(p, encoding="utf-8").read()
+subs = [
+  ("""                if (mc_is_x64(ctx) && mc_emit_u8(&ctx->code, 0x48) != 0) return -1;
+                if (mc_emit_u8(&ctx->code, 0x85) != 0 || mc_emit_u8(&ctx->code, 0xC9) != 0) return -1; /* test cx/ecx/rcx */
+                if (mc_emit_u8(&ctx->code, 0x0F) != 0 || mc_emit_u8(&ctx->code, 0x95) != 0 || mc_emit_u8(&ctx->code, 0xC1) != 0) return -1; /* setne cl */""",
+   """                if (mc_emit_u8(&ctx->code, 0x48) != 0) return -1;   /* MUTATION: unconditional REX */
+                if (mc_emit_u8(&ctx->code, 0x85) != 0 || mc_emit_u8(&ctx->code, 0xC9) != 0) return -1; /* test cx/ecx/rcx */
+                if (mc_emit_u8(&ctx->code, 0x0F) != 0 || mc_emit_u8(&ctx->code, 0x95) != 0 || mc_emit_u8(&ctx->code, 0xC1) != 0) return -1; /* setne cl */"""),
+  ("""                if (mc_is_x64(ctx) && mc_emit_u8(&ctx->code, 0x48) != 0) return -1;
+                if (mc_emit_u8(&ctx->code, 0x85) != 0 || mc_emit_u8(&ctx->code, 0xC0) != 0) return -1; /* test ax/eax/rax */""",
+   """                if (mc_emit_u8(&ctx->code, 0x48) != 0) return -1;   /* MUTATION: unconditional REX */
+                if (mc_emit_u8(&ctx->code, 0x85) != 0 || mc_emit_u8(&ctx->code, 0xC0) != 0) return -1; /* test ax/eax/rax */"""),
+]
+for old, new in subs:
+    assert src.count(old) == 1, "anchor missing (%d)" % src.count(old)
+    src = src.replace(old, new, 1)
+open(p, "w", encoding="utf-8").write(src)
+'
+
+# --- R-59/C: `÷` goes back to being unfodable in const position ---------------
+# The fold table carries the never-arithmetic `/` but not `÷` again, so
+# `const HALF: UInt64 = 100 ÷ 4` fails the SD-2 fold and the fixture
+# does not compile => detected.
+run_mutation "const-div-fold-reverted" "or-continuation" \
+  "core/toolsC/compiler/src/middleend/codegen/aec_codegen.c" '
+import os
+p = os.path.join(os.environ["MUT_ROOT"], "core/toolsC/compiler/src/middleend/codegen/aec_codegen.c")
+src = open(p, encoding="utf-8").read()
+old = """            else if (strcmp(expr->data.binary_op.op, "/") == 0 ||
+                     strcmp(expr->data.binary_op.op, "÷") == 0) {"""
+new = """            else if (strcmp(expr->data.binary_op.op, "/") == 0) {   /* MUTATION: ÷ does not fold */"""
 assert src.count(old) == 1, "anchor missing (%d)" % src.count(old)
 open(p, "w", encoding="utf-8").write(src.replace(old, new, 1))
 '

@@ -2264,6 +2264,134 @@ def check_modulo_aarch64(root: str, aethelc: str, tmp: str) -> None:
        "(X0 = X1 - X9*X0 = a - (a÷b)*b)")
 
 
+# ---------------------------------------------------------------------------
+# R-59 -- multi-line operator continuation (`a ||\n  b` / `a\n  || b`) and
+# the codegen family that rides with it.
+#
+# The lexer emits a TK_NEWLINE per physical line, so a binary chain used to
+# die at the boundary in BOTH writings: "Expected expression" on the newline
+# after the operator, and on the operator itself when it opened the
+# continuation line.  Every chain level (parse_logical_or .. parse_multiplicative,
+# `as`, ranges) now bridges the boundary (bridge_to_ops): the newlines are
+# consumed only when an operator of that level follows them, so a newline
+# otherwise stays the statement separator it already was.
+#
+# The codegen family is locked here on the whole target matrix (x86 16/32/64 +
+# aarch64):
+#   * the fixture compiles everywhere -- the parse gate itself;
+#   * the two `||` line writings are BYTE-IDENTICAL function windows, each
+#     carrying BOTH comparisons joined by an `or` (neither operand dropped);
+#   * the leading-operator `+` chain (the cr6-entry shape) keeps every term on
+#     the returned path -- no dead statement after the `ret` (the SD-10 shape);
+#   * `??` emits its own shape per target: test/jz +2 + mov at 16/32, the REX
+#     forms at 64, CMP X1,#0 + CSEL X0,X1,X0,NE at aarch64 -- the old aarch64
+#     tail silently dropped the operator and returned the right operand;
+#   * the x86 `&&`/`||` join is REX-free at 16/32 (the old unconditional `48`
+#     made those machines emit 64-bit tests) and byte-identical to the locked
+#     x86-64 sequence at 64;
+#   * `÷` folds in a const initializer (the fold table had the never-arithmetic
+#     `/` but not the ruling's division operator).
+# ---------------------------------------------------------------------------
+
+OR_CONT_SRC = os.path.join(CORPUS_POS, "multiline_or_continuation.ae")
+
+# The `||` join as emitted per width: test/setne/movzx on both normalized
+# operands, then and/or, then mov into the accumulator.  The x86-64 form is
+# the locked pre-R-59 byte sequence (the REX guards did not touch it).
+OR_CONT_JOIN_X64 = bytes.fromhex("4885c90f95c10fb6c94885c00f95c00fb6c009c189c8")
+OR_CONT_JOIN_NARROW = bytes.fromhex("85c90f95c10fb6c985c00f95c00fb6c009c189c8")
+OR_CONT_JOIN_REX_HEAD = bytes.fromhex("4885c90f95c1")
+# The `??` emission per target: test / jz over the mov / mov (16/32), the REX
+# forms (64), CMP X1,#0 (F100003F) / CSEL X0,X1,X0,NE (9A801020) at aarch64.
+OR_CONT_COALESCE = (
+    ("x16", bytes.fromhex("85c9740289c8")),
+    ("x32", bytes.fromhex("85c9740289c8")),
+    ("x64", bytes.fromhex("4885c974034889c8")),
+    ("a64", bytes.fromhex("3f0000f12010809a")),
+)
+
+
+def check_or_continuation(root: str, aethelc: str, tmp: str) -> None:
+    """R-59: a chain broken across lines compiles, and every target emits it."""
+    images = {}
+    for isa, bits, tag in (("x86", 16, "x16"), ("x86", 32, "x32"),
+                           ("x86_64", 64, "x64"), ("aarch64", 64, "a64")):
+        out = os.path.join(tmp, f"or_cont_{tag}.bin")
+        r = compile_to(aethelc, OR_CONT_SRC, out, "bin",
+                       ["--bin-flat", "--isa", isa, "--machine-bits", str(bits)])
+        if r.returncode != 0:
+            fail(f"or-continuation: the fixture failed to compile on {isa}/{bits} "
+                 f"rc={r.returncode}\n{r.stderr.decode()[-300:]}")
+            return
+        if not os.path.exists(out) or os.path.getsize(out) == 0:
+            fail(f"or-continuation: {isa}/{bits} compiled but produced an empty artifact")
+            return
+        images[tag] = read(out)
+
+    # `??` must emit its own shape on every target -- never a silent drop.
+    for tag, pair in OR_CONT_COALESCE:
+        if pair not in images[tag]:
+            fail(f"or-continuation: no `??` emission ({pair.hex(' ')}) in the {tag} image "
+                 "-- the coalesce operator (or its left operand) was dropped")
+            return
+
+    # The x86 `&&`/`||` join: REX only at 64, and the 64 bytes are the locked ones.
+    if OR_CONT_JOIN_X64 not in images["x64"]:
+        fail("or-continuation: the x86-64 `||` join sequence changed "
+             "(test/setne/movzx on both sides, or, mov)")
+        return
+    for tag in ("x16", "x32"):
+        if OR_CONT_JOIN_NARROW not in images[tag]:
+            fail(f"or-continuation: the {tag} `||` join is not the REX-free narrow form")
+            return
+        if OR_CONT_JOIN_REX_HEAD in images[tag]:
+            fail(f"or-continuation: the {tag} image still carries the unconditional-REX "
+                 "`&&`/`||` test (48 85 C9 0F 95 C1) -- 16/32-bit must not emit REX")
+            return
+
+    # The two `||` writings: byte-identical windows, both operands joined.
+    windows = function_windows(images["x64"])
+    join_tail = bytes.fromhex("0fb6c009c189c8")   # movzx eax,al ; or ecx,eax ; mov eax,ecx
+    or_wins = [w for w in windows if join_tail in w]
+    if len(or_wins) != 2:
+        fail(f"or-continuation: expected the two `||` writings to emit exactly two "
+             f"function windows, found {len(or_wins)}")
+        return
+    if or_wins[0] != or_wins[1]:
+        fail("or-continuation: `a ||` at EOL and `|| b` at line head compile to "
+             "different code -- the line writing must not change the function")
+        return
+    cmp_form = bytes.fromhex("48390424")          # cmp [rsp],rax (the R-54 comparison form)
+    for w in or_wins:
+        if w.count(cmp_form) != 2:
+            fail(f"or-continuation: a `||` window carries {w.count(cmp_form)} comparisons, "
+                 "expected 2 -- both operands must be evaluated and joined")
+            return
+
+    # The leading-operator `+` chain (the cr6-entry shape): every term on the path.
+    def mov_imm(v: int) -> bytes:
+        return b"\x48\xc7\xc0" + v.to_bytes(4, "little")
+    sum_wins = [w for w in windows if mov_imm(0x7101) in w]
+    if len(sum_wins) != 1:
+        fail(f"or-continuation: expected one window loading 0x7101, found {len(sum_wins)}")
+        return
+    w = sum_wins[0]
+    if mov_imm(0x7202) not in w or mov_imm(0x7303) not in w:
+        fail("or-continuation: the leading-operator `+` chain lost terms to separate "
+             "statements (the SD-10 dead-code shape after the `ret`)")
+        return
+    adds = w.count(bytes.fromhex("4801c1")) + w.count(bytes.fromhex("4801c8"))
+    if adds < 2:
+        fail(f"or-continuation: the `+` chain carries {adds} adds in its window, "
+             "expected >= 2 -- every term must be added on the returned path")
+        return
+
+    ok("or-continuation: `a ||\\n b` and `a\\n || b` are byte-identical functions with both "
+       "comparisons joined; `&&`/`??`/leading-`+` chains stay whole on x86 16/32/64 and "
+       "aarch64; `??` emits test/jz/mov (16/32), REX forms (64) and CMP/CSEL (aarch64); "
+       "`÷` folds in const position")
+
+
 CHECKS = {
     "gen-fresh": check_gen_fresh,
     "abi-identity": check_abi_identity,
@@ -2298,6 +2426,7 @@ CHECKS = {
     "cr12-aki-entry": check_cr12_aki_entry,
     "entry-explicit": check_entry_explicit,
     "modulo-aarch64": check_modulo_aarch64,
+    "or-continuation": check_or_continuation,
 }
 
 

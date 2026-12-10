@@ -8765,16 +8765,32 @@ static int mc_emit_expr_a64(McCtx *ctx, ASTNode *expr) {
                 }
                 return mc_emit_a64_insn(&ctx->code, a64_insn_orr_reg(0, 1, 0));
             }
+            if (strcmp(op, "??") == 0) {
+                /* Null coalesce：nil 在本语言里就是 0，所以 `a ?? b` =
+                 * (a != 0) ? a : b。协议把左操作数放在 X1、右操作数放在
+                 * 累加器 X0 —— CSEL 在左操作数为 nil 时保留右操作数，
+                 * 否则取左操作数：
+                 *   CMP  X1, #0
+                 *   CSEL X0, X1, X0, NE */
+                if (mc_emit_a64_insn(&ctx->code, a64_insn_cmp_imm0(1)) != 0) return -1;
+                return mc_emit_a64_insn(&ctx->code, a64_insn_csel_reg(0, 1, 0, A64_COND_NE));
+            }
 
-            if (mc_emit_a64_insn(&ctx->code, a64_insn_cmp_reg(1, 0)) != 0) return -1;
             if (strcmp(op, "==") == 0) cond = 0;
             else if (strcmp(op, "!=") == 0) cond = 1;
             else if (strcmp(op, "<") == 0) cond = 11;
             else if (strcmp(op, "<=") == 0) cond = 13;
             else if (strcmp(op, ">") == 0) cond = 12;
             else if (strcmp(op, ">=") == 0) cond = 10;
-            if (cond >= 0) return mc_emit_a64_bool_from_cond(ctx, cond);
-            return 0;
+            if (cond < 0) {
+                /* §8.1.4（x86 分派早有此规则）：没有任何分支认领的运算符
+                 * 不得静默通过。旧的 `return 0` 把运算符连同左操作数一起
+                 * 丢掉、把右操作数当结果留下 —— 无诊断、无缺失字节可寻。 */
+                mc_error(ctx, expr, "Unsupported binary operator '%s'", op);
+                return -1;
+            }
+            if (mc_emit_a64_insn(&ctx->code, a64_insn_cmp_reg(1, 0)) != 0) return -1;
+            return mc_emit_a64_bool_from_cond(ctx, cond);
         }
         case AST_ACCESS: {
             char full_path[256];
@@ -10530,20 +10546,46 @@ static int mc_emit_expr(McCtx *ctx, ASTNode *expr) {
                 if (mc_is_x64(ctx) && mc_emit_u8(&ctx->code, 0x48) != 0) return -1;
                 return (mc_emit_u8(&ctx->code, 0x89) || mc_emit_u8(&ctx->code, 0xC8)) ? -1 : 0;
             } else if (strcmp(op, "&&") == 0 || strcmp(op, "||") == 0) {
-                if (mc_emit_u8(&ctx->code, 0x48) != 0) return -1;
-                if (mc_emit_u8(&ctx->code, 0x85) != 0 || mc_emit_u8(&ctx->code, 0xC9) != 0) return -1; /* test rcx, rcx */
+                /* 宽度感知（与 `+`/`-`/`*` 同一约定）：REX 前缀只在 x86-64 发射。
+                 * `85 C9`/`85 C0` 在 16 位是 test cx,cx / test ax,ax，在 32 位是
+                 * test ecx,ecx / test eax,eax；setne/movzx/and/or/mov 的编码是
+                 * 模式中性的（操作数大小跟随模式默认）。旧的无条件 `48` 让
+                 * 16/32 位的发射带上 64 位 test —— x86-64 的字节不变。 */
+                if (mc_is_x64(ctx) && mc_emit_u8(&ctx->code, 0x48) != 0) return -1;
+                if (mc_emit_u8(&ctx->code, 0x85) != 0 || mc_emit_u8(&ctx->code, 0xC9) != 0) return -1; /* test cx/ecx/rcx */
                 if (mc_emit_u8(&ctx->code, 0x0F) != 0 || mc_emit_u8(&ctx->code, 0x95) != 0 || mc_emit_u8(&ctx->code, 0xC1) != 0) return -1; /* setne cl */
-                if (mc_emit_u8(&ctx->code, 0x0F) != 0 || mc_emit_u8(&ctx->code, 0xB6) != 0 || mc_emit_u8(&ctx->code, 0xC9) != 0) return -1; /* movzx ecx, cl */
-                if (mc_emit_u8(&ctx->code, 0x48) != 0) return -1;
-                if (mc_emit_u8(&ctx->code, 0x85) != 0 || mc_emit_u8(&ctx->code, 0xC0) != 0) return -1; /* test rax, rax */
+                if (mc_emit_u8(&ctx->code, 0x0F) != 0 || mc_emit_u8(&ctx->code, 0xB6) != 0 || mc_emit_u8(&ctx->code, 0xC9) != 0) return -1; /* movzx cx/ecx, cl */
+                if (mc_is_x64(ctx) && mc_emit_u8(&ctx->code, 0x48) != 0) return -1;
+                if (mc_emit_u8(&ctx->code, 0x85) != 0 || mc_emit_u8(&ctx->code, 0xC0) != 0) return -1; /* test ax/eax/rax */
                 if (mc_emit_u8(&ctx->code, 0x0F) != 0 || mc_emit_u8(&ctx->code, 0x95) != 0 || mc_emit_u8(&ctx->code, 0xC0) != 0) return -1; /* setne al */
-                if (mc_emit_u8(&ctx->code, 0x0F) != 0 || mc_emit_u8(&ctx->code, 0xB6) != 0 || mc_emit_u8(&ctx->code, 0xC0) != 0) return -1; /* movzx eax, al */
+                if (mc_emit_u8(&ctx->code, 0x0F) != 0 || mc_emit_u8(&ctx->code, 0xB6) != 0 || mc_emit_u8(&ctx->code, 0xC0) != 0) return -1; /* movzx ax/eax, al */
                 if (strcmp(op, "&&") == 0) {
-                    if (mc_emit_u8(&ctx->code, 0x21) != 0 || mc_emit_u8(&ctx->code, 0xC1) != 0) return -1; /* and ecx, eax */
+                    if (mc_emit_u8(&ctx->code, 0x21) != 0 || mc_emit_u8(&ctx->code, 0xC1) != 0) return -1; /* and cx/ecx, ax/eax */
                 } else {
-                    if (mc_emit_u8(&ctx->code, 0x09) != 0 || mc_emit_u8(&ctx->code, 0xC1) != 0) return -1; /* or ecx, eax */
+                    if (mc_emit_u8(&ctx->code, 0x09) != 0 || mc_emit_u8(&ctx->code, 0xC1) != 0) return -1; /* or cx/ecx, ax/eax */
                 }
-                return (mc_emit_u8(&ctx->code, 0x89) || mc_emit_u8(&ctx->code, 0xC8)) ? -1 : 0; /* mov eax, ecx */
+                return (mc_emit_u8(&ctx->code, 0x89) || mc_emit_u8(&ctx->code, 0xC8)) ? -1 : 0; /* mov ax/eax, cx/ecx */
+            } else if (strcmp(op, "??") == 0) {
+                /* Null coalesce：nil 在本语言里就是 0，所以 `a ?? b` =
+                 * (a != 0) ? a : b。协议把左操作数放在 CX/ECX/RCX、右操作数
+                 * 放在累加器 AX/EAX/RAX —— 右操作数已经在结果该在的位置，
+                 * 所以只有"取左"这一侧需要指令：
+                 *
+                 *   test cx/ecx/rcx          ; 左操作数是 nil 吗？
+                 *   jz   keep                ; 是 -> 右操作数原样保留
+                 *   mov  ax/eax/rax, cx/ecx/rcx
+                 *
+                 * jz 的位移就是后面那条 mov 的长度（16/32 位 2 字节，
+                 * x86-64 带 REX 前缀 3 字节）。无标签、无 fixup、无 CMOVcc
+                 * —— 16 位底线不得假设 PPro 级硬件；只借 CX/AX 与标志位，
+                 * R-54 的扩展寄存器规则同样成立。 */
+                if (mc_is_x64(ctx) && mc_emit_u8(&ctx->code, 0x48) != 0) return -1;
+                if (mc_emit_u8(&ctx->code, 0x85) != 0 || mc_emit_u8(&ctx->code, 0xC9) != 0) return -1; /* test cx/ecx/rcx */
+                if (mc_emit_u8(&ctx->code, 0x74) != 0) return -1;                                   /* jz rel8 */
+                if (mc_emit_u8(&ctx->code, mc_is_x64(ctx) ? 0x03 : 0x02) != 0) return -1;           /* 跳过下面的 mov */
+                if (mc_is_x64(ctx) && mc_emit_u8(&ctx->code, 0x48) != 0) return -1;
+                if (mc_emit_u8(&ctx->code, 0x89) != 0 || mc_emit_u8(&ctx->code, 0xC8) != 0) return -1; /* mov ax/eax/rax, cx/ecx/rcx */
+                return 0;
             } else if (strcmp(op, "^") == 0) {
                 if (mc_is_x64(ctx) && mc_emit_u8(&ctx->code, 0x48) != 0) return -1;
                 if (mc_emit_u8(&ctx->code, 0x31) != 0 || mc_emit_u8(&ctx->code, 0xC1) != 0) return -1;
@@ -13220,7 +13262,12 @@ static int mc_eval_const_expr(McCtx *ctx, ASTNode *expr, uint64_t *out) {
              * missing for the same reason; a zero divisor is not a value, so it is
              * a fold failure (which the caller now reports instead of guessing). */
             else if (strcmp(expr->data.binary_op.op, "*") == 0) *out = l * r;
-            else if (strcmp(expr->data.binary_op.op, "/") == 0) {
+            /* Owner ruling (2026-01-30): division is `÷` and nothing else --
+             * `/` is never an arithmetic operator, yet `/` was the only
+             * spelling registered here, so `const A = 10 ÷ 2` failed the SD-2
+             * fold while the never-arithmetic `/` folded.  Both fold now. */
+            else if (strcmp(expr->data.binary_op.op, "/") == 0 ||
+                     strcmp(expr->data.binary_op.op, "÷") == 0) {
                 if (r == 0) return -1;
                 *out = l / r;
             }

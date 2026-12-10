@@ -1,0 +1,92 @@
+/* R-59 regression lock: multi-line operator continuation -- a chain that
+ * crosses a line boundary must be recognised in BOTH writings, and the
+ * operator family it rides on must generate on every target.
+ *
+ * The lexer emits a TK_NEWLINE for every physical line, so before the fix a
+ * binary chain died at the boundary in both writings:
+ *
+ *     a ||                 a
+ *        b                     || b
+ *
+ * ("Expected expression" on the newline after the operator; and on the
+ * operator itself -- no chain level looked past a newline.)  Now every
+ * chain level (parse_logical_or .. parse_multiplicative, `as`, ranges)
+ * bridges the boundary: the newlines are consumed only when an operator of
+ * that level follows them, so a newline otherwise stays the statement
+ * separator it already was.
+ *
+ * The codegen family rides with it and `e0_assert.py --only or-continuation`
+ * locks the whole target matrix (x86 16/32/64 + aarch64):
+ *   * `??` had no emission anywhere -- x86 refused it outright and aarch64
+ *     silently dropped it (the right operand came back as the result).  It is
+ *     test/jz/mov at 16/32, the REX forms at 64, CMP/CSEL at aarch64;
+ *   * the x86 `&&`/`||` sequence carried an unconditional REX prefix, so the
+ *     16/32-bit machines emitted 64-bit tests;
+ *   * `÷` was missing from the constant-fold table while the never-arithmetic
+ *     `/` folded (owner ruling: division is `÷` and nothing else).
+ *
+ * or/eol and or/lead are the SAME function in the two line writings -- their
+ * emitted windows must be byte-identical, with both comparisons joined by an
+ * `or`.  sum/lead is the cr6-entry shape (leading-operator `+` lines): every
+ * term must stay on the returned path, never a dead statement after `ret`.
+ */
+
+func or/eol(a: UInt64, b: UInt64) : UInt64 {
+    if a == 0 ||
+       b == 0 {
+        return 1
+    }
+    return a + b
+}
+
+func or/lead(a: UInt64, b: UInt64) : UInt64 {
+    if a == 0
+       || b == 0 {
+        return 1
+    }
+    return a + b
+}
+
+func and/multi(a: UInt64, b: UInt64, c: UInt64) : UInt64 {
+    if a == 0 &&
+       b == 0 &&
+       c == 0 {
+        return 2
+    }
+    return a + b + c
+}
+
+func coalesce/multi(a: UInt64) : UInt64 {
+    let x = a ??
+            7
+    let y = x +
+            1
+    return y
+}
+
+func sum/lead() : UInt64 {
+    return 0x7101
+         + 0x7202
+         + 0x7303
+}
+
+/* the `as` level of the bridge (SD-10's own operator): the cast target on the
+ * line after `as`, and the additive term after that. */
+func cast/cont(v: UInt64) : UInt64 {
+    return v
+         as UInt64
+         + 0x4141
+}
+
+const HALF: UInt64 = 100 ÷ 4
+
+@entry
+func app/start() : UInt64 {
+    let x = or/eol(1, 2)
+    let y = or/lead(3, 4)
+    let z = and/multi(0, 0, 5)
+    let w = coalesce/multi(0)
+    let v = sum/lead()
+    let u = cast/cont(9)
+    return x + y + z + w + v + u + HALF
+}

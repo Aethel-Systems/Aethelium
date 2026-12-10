@@ -1014,7 +1014,8 @@ fn[1] (死语句)    48 c7 c0 11 11 00 00 48 c7 c0 00 00 00 00 c9 c3
 ⇒ 有了这条 guard，SD-10 从"静默错代码"变成"编译不过"。
 （如实说明：在**修好后的调用链**上，所有运算符都会被某一层消费，所以该 guard 对合法输入
 不可达 —— 它是**防回归的安全网**；它的"会开火"是用上面的旧链实验证明的。
-本仓真实源码里"以二元运算符开头的续行"为 **0 处**，因此未对跨行续写做额外拦截。）
+本仓真实源码里"以二元运算符开头的续行"当时为 **0 处**，因此未对跨行续写做额外拦截 ——
+R-59 已把跨行延续接入全部链层（两种写法都识别），见 §20。）
 
 ### 14.4 全仓扫描（`scan_silent_defects` SD-10 段）
 
@@ -1514,6 +1515,66 @@ x86-64 1MiB 标准加载点；API 是 `aki_header_set_genesis_point()`，语义�
   都把 `@entry` 写在辅助函数之后，它们的 `.aki` 变体一直在造"入口指向辅助函数"的产物
   （字节层断言只看头部，所以没人发现）—— 现在 `@entry` 提到最前。
 
+## 20. R-59 — 跨行运算符：多行 `||` 延续必须被识别，整族算符必须在每个目标上可生成
+
+### 根因（解析器一处 + 代码生成两处的同族三 defect）
+
+lexer 对每个物理行发 `TK_NEWLINE`，而二元运算符链的每一层（`parse_logical_or` 直到
+`parse_multiplicative`，外加 `as` 与范围）都**不越过换行看运算符**，于是跨行断开的链
+在两种写法下都死在边界上：
+
+```
+a ||                 a
+   b                     || b
+```
+
+* 运算符在行尾（`a ||` ⏎ `b`）：`Expected expression` —— 运算符后面的换行被当成语句结束；
+* 运算符在续行行首（`a` ⏎ `|| b`）：同样报错 —— 没有任何一层越过换行去找运算符。
+  前一种写法是**响的**（parse error），后一种在 `+` 上曾经是**静默的**：`return X` ⏎ `+ Y`
+  的 `+ Y` 落成 `ret` 之后的死语句（SD-10 的姊妹形状，`cr6_ptr_stride.ae` 的入口正是
+  7 行这种写法，求和从来就没加上去过）。
+
+同根的两处**代码生成静默/宽度缺陷**（§8.1.4 族）：
+
+* aarch64 二元分派的尾部是裸 `return 0`：没有分支认领的运算符把左操作数一起丢掉、
+  把右操作数当结果返回 —— `??` 正是此形（x86 侧早已改成 `mc_error`，aarch64 侧漏了）；
+* x86 的 `&&`/`||` 序列无条件发射 `48` REX 前缀，16/32 位机器发出的是 64 位 test
+  （其余算符都按 `mc_is_x64` 约定守卫，唯独这两个分支没有）。
+
+另有一处折叠表脱同步：owner ruling（2026-01-30）判定除法是 `÷`、`/` 从不是算术运算符，
+而常量折叠表里登记的偏偏是 `/`、漏了 `÷` —— `const A = 10 ÷ 2` 被 SD-2 拒掉。
+
+### 修法
+
+* 新增 `bridge_to_ops()`：链层**仅当**边界换行之后跟着本层的运算符时才消耗这些换行
+  （光标落到运算符上），否则光标不动、换行仍是语句分隔符；每层再在运算符之后跳过换行
+  才取右操作数。13 层全部接入（11 个二元运算符层 + 范围 + `as`）。单行写法走的就是
+  成员判定，**x86-64 字节零变化**。
+* `??` 补上发射（nil 即 0，`a ?? b` = `a != 0 ? a : b`；右操作数本就在累加器里，只有
+  "取左"一侧需要指令）：x86 为 `test` + `jz rel8` + `mov`（16 位底线不假设 PPro 级硬件，
+  故不用 CMOVcc；只借 CX/AX 与标志位，R-54 成立）；aarch64 为 `CMP X1,#0` +
+  `CSEL X0,X1,X0,NE`。aarch64 尾部的 `return 0` 改为 `mc_error`（§8.1.4，与 x86 同规则）。
+* x86 `&&`/`||` 的两个 REX 前缀加 `mc_is_x64` 守卫：`85 C9`/`85 C0` 在 16 位是
+  test cx,cx / test ax,ax、在 32 位是 test ecx,ecx / test eax,eax，setne/movzx/and/or/mov
+  的编码模式中性；x86-64 字节不变。
+* 常量折叠表补 `÷`（与 `/` 同一分支；`/` 保留 —— 它本来就折叠，去掉是行为变化）。
+
+### 封锁
+
+* 正语料 `tests/corpus/positive/multiline_or_continuation.ae`：`or/eol` 与 `or/lead` 是
+  同一函数的两种跨行写法；`and/multi` 是三操作数 `&&` 链；`coalesce/multi` 是跨行 `??`
+  加跨行 `+`；`sum/lead` 是 cr6 入口形状（行首 `+` 续行）；`cast/cont` 锁 `as` 层
+  （SD-10 的运算符）的跨行写法；`const HALF = 100 ÷ 4` 锁 `÷` 折叠。
+* 断言 `tests/e0_assert.py --only or-continuation`：四目标（x86 16/32/64 + aarch64）
+  全部编译通过；两种 `||` 写法的函数窗口**逐字节相同**且各含 2 个比较、由 `or` 相连；
+  行首 `+` 链的三项全部落在返回路径上（无 `ret` 后死语句）；每个目标的 `??` 形状
+  （`85 C9 74 02 89 C8` / REX 形式 / `CMP`+`CSEL`）逐一在场；16/32 位的 `||` 序列
+  无 REX、x86-64 序列与锁定字节一致。
+* 变异 ×4：`or-continuation-unbridged`（拆桥 ⇒ 夹具编不过）、
+  `coalesce-silently-dropped`（去 aarch64 CSEL ⇒ 静默丢算符）、
+  `logical-and-or-rex-unconditional`（还原无条件 REX ⇒ 16/32 位断言红）、
+  `const-div-fold-reverted`（折叠表去 `÷` ⇒ SD-2 拒编）。
+
 ## 附：复现命令
 
 ```sh
@@ -1586,4 +1647,10 @@ cd Aethelium && python3 tests/e0_assert.py --root . --aethelc build/output/aethe
 cd Aethelium && python3 tests/e0_assert.py --root . --aethelc build/output/aethelc --only cr12-aki-entry
 cd Aethelium && python3 tests/e0_assert.py --root . --aethelc build/output/aethelc --only entry-explicit
 cd Aethelium && tests/run_compiler_tests.sh build/output/aethelc | grep cr12
+```
+
+# 16) R-59 跨行运算符延续（`||` 两种写法 + `&&`/`??`/行首 `+`/`÷` 折叠，四目标矩阵 + 变异 ×4）
+cd Aethelium && python3 tests/e0_assert.py --root . --aethelc build/output/aethelc --only or-continuation
+cd Aethelium && tests/run_compiler_tests.sh build/output/aethelc | grep multiline
+cd Aethelium && for t in or-continuation-unbridged coalesce-silently-dropped logical-and-or-rex-unconditional const-div-fold-reverted; do MUT_ONLY=$t tests/mutation_check.sh | tail -1; done
 ```

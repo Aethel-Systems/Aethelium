@@ -281,6 +281,16 @@ Aethelium currently uses compilation rules for automatic imports.
 | `<<` | Left Shift | `<<` | |
 | `>>` | Right Shift | `>>` | |
 
+**Line continuation** (R-59): every binary operator may end a line or open the
+continuation line -- both writings are equivalent.  A newline is swallowed only
+when an operator of the chain actually follows it; otherwise it stays the
+statement separator it already was:
+
+```
+if a == 0 ||              if a == 0
+   b == 0 {                   || b == 0 {
+```
+
 ---
 
 *For specific machine code generation rules corresponding to each instruction, please refer to `docs/HardwareLayerManualMachineCodeComparisonVersion.md`.*

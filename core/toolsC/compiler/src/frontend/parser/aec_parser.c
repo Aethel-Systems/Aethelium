@@ -132,6 +132,59 @@ static Token peek_token_skip_newlines(Parser *parser) {
     return parser->tokens[pos];
 }
 
+/* =====================================================================
+ * 多行延续桥（multi-line operator continuation）
+ *
+ * The lexer emits a TK_NEWLINE for every physical line, so a binary
+ * operator chain used to die at the line boundary in both writings:
+ *
+ *     a ||                 a
+ *        b                     || b
+ *     ("Expected expression"   (the chain levels never looked
+ *      on the newline after      past a newline for the operator)
+ *      the operator)
+ *
+ * bridge_to_ops recognises both: when the newlines at the cursor are
+ * followed by one of `ops`, the cursor moves onto the operator (the
+ * boundary newlines are consumed); otherwise the cursor does not move
+ * and the newline remains the statement separator it already was.
+ * When the operator sits directly at the cursor -- the single-line
+ * writing -- this is a plain membership test, so single-line
+ * expressions are unaffected.  Each chain level then consumes the
+ * operator and skips any newlines that follow it before parsing its
+ * right operand (`a ||` at EOL, operand on the next line).
+ * ===================================================================== */
+static int bridge_to_ops(Parser *parser, const TokenType *ops, int op_count) {
+    if (!parser || !parser->tokens) return 0;
+    int pos = parser->pos;
+    while (parser->tokens[pos].type != TK_EOF && parser->tokens[pos].type == TK_NEWLINE) {
+        pos++;
+    }
+    for (int i = 0; i < op_count; i++) {
+        if (parser->tokens[pos].type == ops[i]) {
+            parser->pos = pos;   /* 吞掉边界换行，光标落在运算符上 */
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* bridge_to_ops 的运算符集合 -- 表达式语法每一层一套
+ * （parse_logical_or .. parse_multiplicative，外加 `as` 与范围运算符）。 */
+static const TokenType OPS_LOGICAL_OR[]     = { TK_OR };
+static const TokenType OPS_LOGICAL_AND[]    = { TK_AND };
+static const TokenType OPS_NULL_COALESCE[]  = { TK_NULL_COALESCE };
+static const TokenType OPS_BITWISE_OR[]     = { TK_PIPE };
+static const TokenType OPS_BITWISE_XOR[]    = { TK_CARET };
+static const TokenType OPS_BITWISE_AND[]    = { TK_AMPERSAND };
+static const TokenType OPS_EQUALITY[]       = { TK_EQ, TK_NE };
+static const TokenType OPS_RELATIONAL[]     = { TK_LT, TK_LE, TK_GT, TK_GE };
+static const TokenType OPS_RANGE[]          = { TK_RANGE, TK_RANGE3, TK_RANGE_EXCLUSIVE };
+static const TokenType OPS_SHIFT[]          = { TK_LSHIFT, TK_RSHIFT };
+static const TokenType OPS_ADDITIVE[]       = { TK_PLUS, TK_MINUS };
+static const TokenType OPS_MULTIPLICATIVE[] = { TK_STAR, TK_SLASH, TK_DIVIDE, TK_PERCENT };
+static const TokenType OPS_CAST[]           = { TK_AS };
+
 static Token token_at(Parser *parser, int pos) {
     Token empty = {0};
     empty.type = TK_EOF;
@@ -2437,11 +2490,10 @@ static ASTNode* parse_multiplicative(Parser *parser) {
     /* SD-10：乘除法的操作数比 `as` 松，所以取 parse_cast（`a as T * b` == `(a as T) * b`）。 */
     ASTNode *left = parse_cast(parser);
     
-    while (check(parser, TK_STAR) || check(parser, TK_SLASH) ||
-           check(parser, TK_DIVIDE) ||
-           check(parser, TK_PERCENT)) {
+    while (bridge_to_ops(parser, OPS_MULTIPLICATIVE, 4)) {
         Token op = current_token(parser);
         advance(parser);
+        while (match(parser, TK_NEWLINE));  /* 跨行延续：右操作数在下一行 */
         
         ASTNode *node = ast_create_node(AST_BINARY_OP);
         strncpy(node->data.binary_op.op, op.lexeme, 3);
@@ -2457,9 +2509,10 @@ static ASTNode* parse_multiplicative(Parser *parser) {
 static ASTNode* parse_additive(Parser *parser) {
     ASTNode *left = parse_multiplicative(parser);
     
-    while (check(parser, TK_PLUS) || check(parser, TK_MINUS)) {
+    while (bridge_to_ops(parser, OPS_ADDITIVE, 2)) {
         Token op = current_token(parser);
         advance(parser);
+        while (match(parser, TK_NEWLINE));  /* 跨行延续：右操作数在下一行 */
         
         ASTNode *node = ast_create_node(AST_BINARY_OP);
         strncpy(node->data.binary_op.op, op.lexeme, 3);
@@ -2478,9 +2531,10 @@ static ASTNode* parse_range(Parser *parser) {
      * 的操作数从 parse_shift 取，而不是从 parse_cast 取。 */
     ASTNode *left = parse_shift(parser);
     
-    if (check(parser, TK_RANGE) || check(parser, TK_RANGE3) || check(parser, TK_RANGE_EXCLUSIVE)) {
+    if (bridge_to_ops(parser, OPS_RANGE, 3)) {
         Token op = current_token(parser);
         advance(parser);
+        while (match(parser, TK_NEWLINE));  /* 跨行延续：end 操作数在下一行 */
         
         ASTNode *node = ast_create_node(AST_RANGE);
         node->data.range.start = left;
@@ -2513,8 +2567,9 @@ static ASTNode* parse_range(Parser *parser) {
 static ASTNode* parse_cast(Parser *parser) {
     ASTNode *left = parse_unary(parser);
     
-    while (check(parser, TK_AS)) {
+    while (bridge_to_ops(parser, OPS_CAST, 1)) {
         advance(parser); // 消耗 'as'
+        while (match(parser, TK_NEWLINE));  /* 跨行延续：类型名在下一行 */
         
         // 解析完整的目标类型（包括指针、数组等）
         ASTNode *target_type = parse_type(parser);
@@ -2536,10 +2591,10 @@ static ASTNode* parse_cast(Parser *parser) {
 static ASTNode* parse_relational(Parser *parser) {
     ASTNode *left = parse_range(parser); // 调用 parse_range (现在处理 as)
     
-    while (check(parser, TK_LT) || check(parser, TK_LE) ||
-           check(parser, TK_GT) || check(parser, TK_GE)) {
+    while (bridge_to_ops(parser, OPS_RELATIONAL, 4)) {
         Token op = current_token(parser);
         advance(parser);
+        while (match(parser, TK_NEWLINE));  /* 跨行延续：右操作数在下一行 */
         
         ASTNode *node = ast_create_node(AST_BINARY_OP);
         strncpy(node->data.binary_op.op, op.lexeme, 3);
@@ -2555,9 +2610,10 @@ static ASTNode* parse_relational(Parser *parser) {
 /* 新增：位移运算 << >> */
 static ASTNode* parse_shift(Parser *parser) {
     ASTNode *left = parse_additive(parser);
-    while (check(parser, TK_LSHIFT) || check(parser, TK_RSHIFT)) {
+    while (bridge_to_ops(parser, OPS_SHIFT, 2)) {
         Token op = current_token(parser);
         advance(parser);
+        while (match(parser, TK_NEWLINE));  /* 跨行延续：右操作数在下一行 */
         ASTNode *node = ast_create_node(AST_BINARY_OP);
         strncpy(node->data.binary_op.op, op.lexeme, 3);
         node->data.binary_op.op[3] = '\0';
@@ -2571,9 +2627,10 @@ static ASTNode* parse_shift(Parser *parser) {
 static ASTNode* parse_equality(Parser *parser) {
     ASTNode *left = parse_relational(parser);
     
-    while (check(parser, TK_EQ) || check(parser, TK_NE)) {
+    while (bridge_to_ops(parser, OPS_EQUALITY, 2)) {
         Token op = current_token(parser);
         advance(parser);
+        while (match(parser, TK_NEWLINE));  /* 跨行延续：右操作数在下一行 */
         
         ASTNode *node = ast_create_node(AST_BINARY_OP);
         strncpy(node->data.binary_op.op, op.lexeme, 3);
@@ -2589,9 +2646,10 @@ static ASTNode* parse_equality(Parser *parser) {
 static ASTNode* parse_logical_and(Parser *parser) {
     ASTNode *left = parse_null_coalesce(parser); // 修改这里：从 parse_bitwise_or 改为 parse_null_coalesce
     
-    while (check(parser, TK_AND)) {
+    while (bridge_to_ops(parser, OPS_LOGICAL_AND, 1)) {
         Token op = current_token(parser);
         advance(parser);
+        while (match(parser, TK_NEWLINE));  /* 跨行延续：右操作数在下一行 */
         
         ASTNode *node = ast_create_node(AST_BINARY_OP);
         strncpy(node->data.binary_op.op, op.lexeme, 3);
@@ -2608,9 +2666,10 @@ static ASTNode* parse_logical_and(Parser *parser) {
 static ASTNode* parse_null_coalesce(Parser *parser) {
     ASTNode *left = parse_bitwise_or(parser);
     
-    while (check(parser, TK_NULL_COALESCE)) {
+    while (bridge_to_ops(parser, OPS_NULL_COALESCE, 1)) {
         Token op = current_token(parser);
         advance(parser);
+        while (match(parser, TK_NEWLINE));  /* 跨行延续：右操作数在下一行 */
         
         ASTNode *node = ast_create_node(AST_BINARY_OP);
         strncpy(node->data.binary_op.op, op.lexeme, 3);
@@ -2626,9 +2685,10 @@ static ASTNode* parse_null_coalesce(Parser *parser) {
 static ASTNode* parse_logical_or(Parser *parser) {
     ASTNode *left = parse_logical_and(parser);
     
-    while (check(parser, TK_OR)) {
+    while (bridge_to_ops(parser, OPS_LOGICAL_OR, 1)) {
         Token op = current_token(parser);
         advance(parser);
+        while (match(parser, TK_NEWLINE));  /* 跨行延续：右操作数在下一行 */
         
         ASTNode *node = ast_create_node(AST_BINARY_OP);
         strncpy(node->data.binary_op.op, op.lexeme, 3);
@@ -2644,9 +2704,10 @@ static ASTNode* parse_logical_or(Parser *parser) {
 /* 新增：按位或 | */
 static ASTNode* parse_bitwise_or(Parser *parser) {
     ASTNode *left = parse_bitwise_xor(parser);
-    while (check(parser, TK_PIPE)) {
+    while (bridge_to_ops(parser, OPS_BITWISE_OR, 1)) {
         Token op = current_token(parser);
         advance(parser);
+        while (match(parser, TK_NEWLINE));  /* 跨行延续：右操作数在下一行 */
         ASTNode *node = ast_create_node(AST_BINARY_OP);
         strncpy(node->data.binary_op.op, op.lexeme, 3);
         node->data.binary_op.op[3] = '\0';
@@ -2660,9 +2721,10 @@ static ASTNode* parse_bitwise_or(Parser *parser) {
 /* 新增：按位异或 ^ */
 static ASTNode* parse_bitwise_xor(Parser *parser) {
     ASTNode *left = parse_bitwise_and(parser);
-    while (check(parser, TK_CARET)) {
+    while (bridge_to_ops(parser, OPS_BITWISE_XOR, 1)) {
         Token op = current_token(parser);
         advance(parser);
+        while (match(parser, TK_NEWLINE));  /* 跨行延续：右操作数在下一行 */
         ASTNode *node = ast_create_node(AST_BINARY_OP);
         strncpy(node->data.binary_op.op, op.lexeme, 3);
         node->data.binary_op.op[3] = '\0';
@@ -2676,9 +2738,10 @@ static ASTNode* parse_bitwise_xor(Parser *parser) {
 /* 新增：按位与 & (解决报错的关键) */
 static ASTNode* parse_bitwise_and(Parser *parser) {
     ASTNode *left = parse_equality(parser);
-    while (check(parser, TK_AMPERSAND)) {
+    while (bridge_to_ops(parser, OPS_BITWISE_AND, 1)) {
         Token op = current_token(parser);
         advance(parser);
+        while (match(parser, TK_NEWLINE));  /* 跨行延续：右操作数在下一行 */
         ASTNode *node = ast_create_node(AST_BINARY_OP);
         strncpy(node->data.binary_op.op, op.lexeme, 3);
         node->data.binary_op.op[3] = '\0';
