@@ -47,6 +47,29 @@ uint32_t a64_insn_lsrv(int rd, int rn, int rm);
 uint32_t a64_insn_asrv(int rd, int rn, int rm);
 uint32_t a64_insn_cmp_reg(int rn, int rm);
 uint32_t a64_insn_cmp_imm0(int rn);
+
+/* ============================================================================
+ * Scalar floating point (D = binary64, S = binary32).  The backend keeps a
+ * float value as its raw bit pattern in a GPR, so FMOV {D,S} <-> {X,W} is the
+ * bridge.  Encodings verified against llvm-mc.
+ * ========================================================================== */
+uint32_t a64_insn_fmov_d_from_x(int d, int n);
+uint32_t a64_insn_fmov_x_from_d(int d, int n);
+uint32_t a64_insn_fmov_s_from_w(int d, int n);
+uint32_t a64_insn_fmov_w_from_s(int d, int n);
+uint32_t a64_insn_fadd(int d, int n, int m, int is_double);
+uint32_t a64_insn_fsub(int d, int n, int m, int is_double);
+uint32_t a64_insn_fmul(int d, int n, int m, int is_double);
+uint32_t a64_insn_fdiv(int d, int n, int m, int is_double);
+uint32_t a64_insn_fneg(int d, int n, int is_double);
+uint32_t a64_insn_fcmp(int n, int m, int is_double);
+uint32_t a64_insn_fcmp_zero(int n, int is_double);
+uint32_t a64_insn_fcvt_d_from_s(int d, int n);
+uint32_t a64_insn_fcvt_s_from_d(int d, int n);
+uint32_t a64_insn_scvtf(int d, int n, int is_double, int from64);
+uint32_t a64_insn_fcvtzs(int d, int n, int is_double, int to64);
+uint32_t a64_insn_fcvtzu(int d, int n, int is_double, int to64);
+uint32_t a64_insn_fcvtns(int d, int n, int is_double, int to64);
 uint32_t a64_insn_str_imm(int rt, int rn, uint32_t byte_offset, int width_bytes);
 uint32_t a64_insn_ldr_imm(int rt, int rn, uint32_t byte_offset, int width_bytes);
 uint32_t a64_insn_stur(int rt, int rn, int32_t byte_offset, int width_bytes);

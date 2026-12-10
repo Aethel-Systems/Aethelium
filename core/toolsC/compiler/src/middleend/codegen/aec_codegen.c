@@ -1764,6 +1764,15 @@ typedef struct {
     int label_id;
 } McBranchFixup;
 
+/* One function's ABI-facing scalar signature.  Only the type *names* matter
+ * here; layout and argument registers stay with the existing emitters. */
+typedef struct McFuncSig {
+    const char *name;
+    const char *return_type;
+    const char **param_types;
+    int param_count;
+} McFuncSig;
+
 typedef enum {
     MC_SYM_PARAM = 0,
     MC_SYM_STACK = 1,
@@ -2196,10 +2205,29 @@ typedef struct {
      * failure return; this flag lets the emitter refuse to write an artifact at
      * all instead of rounding a rejected type up to 8 bytes. */
     int type_name_error;
+    /* Function signatures (name, return type, parameter types), collected once
+     * before any body is emitted.  Both back-ends need them for two things that
+     * were previously guessed: the scalar class of a call expression (so
+     * `print(f())` knows f returns a Double) and implicit argument conversion
+     * (`f(3)` where the parameter is a Double).  The strings are owned by the
+     * AST, which outlives this context. */
+    struct McFuncSig *func_sigs;
+    size_t func_sig_count;
+    size_t func_sig_cap;
     /* Hosted-runtime bookkeeping owned by CodeGenerator. */
     CodegenRuntime *runtime;
 } McCtx;
 /* ---------------- 替换结束 ---------------- */
+
+typedef enum {
+    MC_SC_UNKNOWN = 0,   /* type not nameable here: no vote */
+    MC_SC_UINT,          /* unsigned integer / pointer / address */
+    MC_SC_SINT,          /* signed integer */
+    MC_SC_BOOL,          /* 0/1 predicate, unsigned */
+    MC_SC_F32,           /* 32-bit IEEE-754 single */
+    MC_SC_F64            /* 64-bit IEEE-754 double */
+} McScalarClass;
+static McScalarClass mc_expr_scalar_class(McCtx *ctx, ASTNode *expr);
 
 /* Record the first hard codegen error together with its source line.
  *
@@ -2289,6 +2317,10 @@ static int mc_emit_expr(McCtx *ctx, ASTNode *expr);
 static int mc_emit_mov_acc_imm(McCtx *ctx, int64_t v);
 static int mc_emit_expr_a64(McCtx *ctx, ASTNode *expr);
 static int mc_emit_stmt_a64(McCtx *ctx, ASTNode *stmt);
+static int mc_emit_compound_assignment(McCtx *ctx, ASTNode *stmt);
+static int mc_emit_coerce_acc_to_type(McCtx *ctx, McScalarClass from, const char *target_type_name);
+static int mc_emit_condition(McCtx *ctx, ASTNode *expr);
+static int mc_emit_x86_jcc_label(McCtx *ctx, uint8_t cc, int label_id);
 static int mc_emit_function_a64(McCtx *ctx, ASTNode *decl);
 static int mc_emit_embed_blob_and_lea_reg(McCtx *ctx, const uint8_t *blob, size_t blob_len, int dst_reg_low3);
 static int mc_patch_u32(McBuf *b, size_t off, uint32_t v);
@@ -3176,6 +3208,14 @@ static uint32_t mc_type_size_from_name(McCtx *ctx, const char *type_name) {
         strcmp(t, "Bool") == 0 || strcmp(t, "bool") == 0) return 1;
     if (strcmp(t, "UInt16") == 0 || strcmp(t, "Int16") == 0 ||
         strcmp(t, "u16") == 0 || strcmp(t, "i16") == 0) return 2;
+    /* Floating point has a real width: `Float` is IEEE-754 binary32 and
+     * `Double`/`Float64` are binary64 (the same mapping zero_copy_view.c uses).
+     * Falling through to the 8-byte default made a `Float` field occupy twice
+     * its declared size in every struct/view layout. */
+    if (strcmp(t, "Float") == 0 || strcmp(t, "Float32") == 0 ||
+        strcmp(t, "float") == 0 || strcmp(t, "f32") == 0) return 4;
+    if (strcmp(t, "Double") == 0 || strcmp(t, "Float64") == 0 ||
+        strcmp(t, "double") == 0 || strcmp(t, "f64") == 0) return 8;
     if (strcmp(t, "UInt32") == 0 || strcmp(t, "Int32") == 0 ||
         strcmp(t, "u32") == 0 || strcmp(t, "i32") == 0) return 4;
     if (strcmp(t, "UInt64") == 0 || strcmp(t, "Int64") == 0 ||
@@ -3277,13 +3317,18 @@ static int mc_add_local_symbol(McCtx *ctx, const McSymbol *sym) {
     return mc_add_symbol(&ctx->local_symbols, &ctx->local_symbol_count, &ctx->local_symbol_cap, sym);
 }
 
-static int mc_add_const_symbol(McCtx *ctx, const char *name, uint64_t value) {
+static int mc_add_const_symbol(McCtx *ctx, const char *name, const char *type_name,
+                               uint64_t value) {
     McSymbol sym;
     if (!ctx || !name) return -1;
     memset(&sym, 0, sizeof(sym));
     sym.name = (char *)name;
     sym.kind = MC_SYM_CONST;
     sym.const_value = value;
+    /* The declared type is not decoration: constant folding must know whether
+     * the stored bits are an integer or an IEEE-754 value, and which integer
+     * signedness the expression has. */
+    sym.type_name = (char *)type_name;
     return mc_add_symbol(&ctx->const_symbols, &ctx->const_symbol_count, &ctx->const_symbol_cap, &sym);
 }
 
@@ -3296,6 +3341,73 @@ static int mc_add_global_symbol(McCtx *ctx, const char *name, const char *type_n
     sym.const_value = truth_offset;
     sym.type_name = (char *)type_name;
     return mc_add_symbol(&ctx->global_symbols, &ctx->global_symbol_count, &ctx->global_symbol_cap, &sym);
+}
+
+/* Look up a function's scalar signature (case-sensitive, exact name). */
+static const McFuncSig *mc_find_func_sig(const McCtx *ctx, const char *name) {
+    size_t i;
+    if (!ctx || !name) return NULL;
+    for (i = 0; i < ctx->func_sig_count; i++) {
+        if (ctx->func_sigs[i].name && strcmp(ctx->func_sigs[i].name, name) == 0)
+            return &ctx->func_sigs[i];
+    }
+    return NULL;
+}
+
+/* Register (or refresh) one function declaration's signature.  Called for every
+ * AST_FUNC_DECL before any body is emitted, so forward references work too. */
+static int mc_register_func_sig(McCtx *ctx, ASTNode *decl) {
+    const char *name;
+    const char *ret = NULL;
+    const char **params = NULL;
+    int n;
+    int i;
+    McFuncSig *slot;
+    if (!ctx || !decl || decl->type != AST_FUNC_DECL || !decl->data.func_decl.name) return 0;
+    name = decl->data.func_decl.name;
+    if (decl->data.func_decl.return_type &&
+        decl->data.func_decl.return_type->type == AST_TYPE) {
+        ret = decl->data.func_decl.return_type->data.type.name;
+    }
+    n = decl->data.func_decl.param_count;
+    if (n > 0) {
+        params = calloc((size_t)n, sizeof(*params));
+        if (!params) return -1;
+        for (i = 0; i < n; i++) {
+            ASTNode *p = decl->data.func_decl.params ? decl->data.func_decl.params[i] : NULL;
+            if (p && p->type == AST_VAR_DECL && p->data.var_decl.type &&
+                p->data.var_decl.type->type == AST_TYPE) {
+                params[i] = p->data.var_decl.type->data.type.name;
+            } else {
+                params[i] = NULL;
+            }
+        }
+    }
+    slot = NULL;
+    for (i = 0; i < (int)ctx->func_sig_count; i++) {
+        if (ctx->func_sigs[i].name && strcmp(ctx->func_sigs[i].name, name) == 0) {
+            slot = &ctx->func_sigs[i];
+            break;
+        }
+    }
+    if (!slot) {
+        if (ctx->func_sig_count >= ctx->func_sig_cap) {
+            size_t cap = ctx->func_sig_cap ? ctx->func_sig_cap * 2 : 32;
+            McFuncSig *grown = realloc(ctx->func_sigs, cap * sizeof(*grown));
+            if (!grown) { free(params); return -1; }
+            ctx->func_sigs = grown;
+            ctx->func_sig_cap = cap;
+        }
+        slot = &ctx->func_sigs[ctx->func_sig_count++];
+        memset(slot, 0, sizeof(*slot));
+    } else {
+        free((void *)slot->param_types);
+    }
+    slot->name = name;
+    slot->return_type = ret;
+    slot->param_types = params;
+    slot->param_count = n;
+    return 0;
 }
 
 static void mc_reset_locals(McCtx *ctx) {
@@ -4300,6 +4412,14 @@ static int mc_emit_indexed_address(McCtx *ctx, ASTNode *access) {
              * ============================================================= */
             const char *obj_type_name = NULL;
             uint32_t obj_type_size = 0;
+            if (mc_is_aarch64(ctx)) {
+                /* The fallback below is x86-coded; there is no AArch64 layout
+                 * for this shape, so refuse instead of emitting x86 bytes. */
+                mc_error(ctx, obj,
+                         "Cannot compute element address: the indexed object's field "
+                         "layout is not resolvable on AArch64");
+                return -1;
+            }
             if (mc_emit_address_of_access(ctx, obj, &obj_type_name, &obj_type_size) != 0) {
                 return -1;
             }
@@ -5283,7 +5403,11 @@ static int mc_plan_locals_in_stmt(McCtx *ctx, ASTNode *stmt) {
                             sym.type_name = (char *)callee;
                         }
                     } else {
-                        sym.type_name = (char *)callee;
+                        /* Ordinary call: the local's type is the callee's declared
+                         * return type, not the callee's name. */
+                        const McFuncSig *vsig = callee ? mc_find_func_sig(ctx, callee) : NULL;
+                        sym.type_name = (char *)((vsig && vsig->return_type)
+                                                     ? vsig->return_type : callee);
                     }
                 } else if (stmt->data.var_decl.init->type == AST_REFERENCE) {
                     /* SD-3: `let p = &x` must keep x's type -- including when x is
@@ -5292,6 +5416,11 @@ static int mc_plan_locals_in_stmt(McCtx *ctx, ASTNode *stmt) {
                     const char *pt = mc_reference_type_name(ctx, stmt->data.var_decl.init);
                     if (pt) sym.type_name = (char *)pt;
                 } else if (stmt->data.var_decl.init->type == AST_ACCESS) {
+                    sym.type_name = (char *)mc_expr_runtime_type_name(ctx, stmt->data.var_decl.init);
+                } else {
+                    /* Any other initializer (a binary/unary expression, a literal,
+                     * ...) is typed by the rewrite-aware runtime query.  Leaving the
+                     * slot untyped here made `var s = a + b` (two Doubles) an integer. */
                     sym.type_name = (char *)mc_expr_runtime_type_name(ctx, stmt->data.var_decl.init);
                 }
                 type_size = mc_type_size_from_name(ctx, sym.type_name);
@@ -5318,6 +5447,32 @@ static int mc_plan_locals_in_stmt(McCtx *ctx, ASTNode *stmt) {
             return 0;
         case AST_WHILE_STMT:
             return mc_plan_locals_in_stmt(ctx, stmt->data.while_stmt.body);
+        case AST_FOR_STMT: {
+            char internal[80];
+            McSymbol sym;
+            if (stmt->data.for_stmt.variable) {
+                /* Reserve the loop value and its limit as two 8-byte slots and
+                 * register an internal symbol for the value slot.  The visible
+                 * loop-variable name is bound to this slot only while the body
+                 * is emitted (see mc_for_bind_name). */
+                snprintf(internal, sizeof(internal), "$for$%p", (void *)stmt);
+                if (!mc_find_symbol(ctx->local_symbols, ctx->local_symbol_count, internal)) {
+                    memset(&sym, 0, sizeof(sym));
+                    sym.name = internal;
+                    sym.kind = MC_SYM_STACK;
+                    sym.type_name = (char *)"UInt64";
+                    ctx->stack_allocated += 8;
+                    sym.stack_offset = -ctx->stack_allocated;
+                    if (mc_add_local_symbol(ctx, &sym) != 0) return -1;
+                    ctx->stack_allocated += 8;   /* limit slot: var_off - 8 */
+                }
+            }
+            if (stmt->data.for_stmt.iterable &&
+                mc_plan_locals_in_stmt(ctx, stmt->data.for_stmt.iterable) != 0) return -1;
+            if (stmt->data.for_stmt.body &&
+                mc_plan_locals_in_stmt(ctx, stmt->data.for_stmt.body) != 0) return -1;
+            return 0;
+        }
         case AST_HW_BLOCK:
             for (i = 0; i < stmt->data.hw_block.stmt_count; i++) {
                 if (mc_plan_locals_in_stmt(ctx, stmt->data.hw_block.statements[i]) != 0) return -1;
@@ -6799,8 +6954,48 @@ static int mc_record_pulse_mem_addr_fixup(McCtx *ctx, size_t pulse_off, int dst_
     return mc_emit_u32(&ctx->code, 0);
 }
 
+/* Measure the NUL-terminated string whose head is in X0; the length lands in
+ * X9.  Clobbers X9/X10 only.  The runtime integer-print helpers (dec/hex)
+ * format into a stack buffer and hand its head to print via X0 -- i.e. they
+ * call mc_emit_print_buffer with buf == NULL -- so the ABI-SYSCALL and Darwin
+ * paths measure the string at runtime instead of rejecting it. */
+static int mc_emit_a64_runtime_strlen_x9(McCtx *ctx) {
+    size_t loop_start;
+    int64_t disp_words;
+    int32_t offset;
+    if (!ctx || !mc_is_aarch64(ctx)) return -1;
+    if (mc_emit_a64_load_imm_reg(ctx, 9, 0) != 0) return -1;                        /* X9  = 0     */
+    loop_start = ctx->code.size;
+    if (mc_emit_a64_insn(&ctx->code, a64_insn_ldrb_reg(10, 0, 9)) != 0) return -1;  /* LDRB W10, [X0, X9] */
+    if (mc_emit_a64_insn(&ctx->code, a64_insn_cmp_imm0(10)) != 0) return -1;        /* CMP  W10, #0 */
+    if (mc_emit_a64_insn(&ctx->code, a64_insn_b_cond(0, 2)) != 0) return -1;        /* B.EQ +2 (done) */
+    if (mc_emit_a64_insn(&ctx->code, a64_insn_add_imm(9, 9, 1)) != 0) return -1;    /* ADD  X9, X9, #1 */
+    disp_words = (int64_t)loop_start - (int64_t)ctx->code.size;
+    offset = (int32_t)(disp_words / 4);
+    return mc_emit_a64_insn(&ctx->code, a64_insn_b_cond(1, offset));                /* B.NE loop */
+}
+
+/* write(fd, X0-string, len) on the raw-syscall ABI: X9 holds the length
+ * (mc_emit_a64_runtime_strlen_x9), then the standard svc sequence. */
+static int mc_emit_a64_runtime_write_x0_string(McCtx *ctx, int64_t fd,
+                                               const char *number_reg,
+                                               uint64_t number) {
+    int nreg;
+    if (mc_emit_a64_runtime_strlen_x9(ctx) != 0) return -1;
+    if (mc_emit_a64_move_reg(ctx, 1, 0) != 0) return -1;      /* X1 = buf */
+    if (mc_emit_a64_move_reg(ctx, 2, 9) != 0) return -1;      /* X2 = n   */
+    if (mc_emit_mov_acc_imm(ctx, fd) != 0) return -1;         /* X0 = fd  */
+    nreg = mc_a64_reg_id_from_name(number_reg);
+    if (nreg < 0) nreg = 8; /* Linux AArch64 default */
+    if (mc_emit_a64_load_imm_reg(ctx, nreg, number) != 0) return -1;
+    return mc_emit_a64_insn(&ctx->code, A64_INSN_SVC_0);
+}
+
 static int mc_emit_print_buffer(McCtx *ctx, McPrintMode mode, const uint8_t *buf, size_t len) {
-    if (!ctx || !buf) return -1;
+    if (!ctx) return -1;
+    /* buf == NULL means "the string is already in X0" (runtime integer
+     * formatting); only the two aarch64 hosted-ABI modes accept that shape. */
+    if (!buf && mode != MC_PRINT_MODE_ABI_SYSCALL && mode != MC_PRINT_MODE_DARWIN) return -1;
     if (mc_is_aarch64(ctx)) {
         if (mode == MC_PRINT_MODE_RAW) {
             return mc_emit_raw_print_bytes_immediate(ctx, buf, len);
@@ -6829,8 +7024,12 @@ static int mc_emit_print_buffer(McCtx *ctx, McPrintMode mode, const uint8_t *buf
                 return -1;
             }
             if (!buf) {
-                mc_error(ctx, NULL, "runtime integer print is not implemented for syscall ABIs");
-                return -1;
+                /* Runtime-formatted string: the dec/hex integer helpers left the
+                 * NUL-terminated buffer head in X0.  Measure it at runtime and
+                 * issue write(fd, buf, n) -- no compile-time length known. */
+                return mc_emit_a64_runtime_write_x0_string(ctx, abi->write.fd,
+                                                           abi->syscall_number_reg,
+                                                           abi->write.number);
             }
             if (len == 0) return 0;
             if (mc_emit_embed_blob_and_lea_reg(ctx, buf, len, 1) != 0) return -1; /* x1 */
@@ -6855,8 +7054,14 @@ static int mc_emit_print_buffer(McCtx *ctx, McPrintMode mode, const uint8_t *buf
              * x2=n.  The integer-formatting helpers pass their buffer in x0
              * with buf==NULL; that path is not wired to Darwin yet. */
             if (!buf) {
-                mc_error(ctx, NULL, "runtime integer print is not implemented for the Darwin ABI");
-                return -1;
+                /* Runtime-formatted string in X0 (see the ABI-syscall branch):
+                 * measure at runtime, then write(X0=fd, X1=buf, X2=n) via the
+                 * profile's dylib service. */
+                if (mc_emit_a64_runtime_strlen_x9(ctx) != 0) return -1;
+                if (mc_emit_a64_move_reg(ctx, 1, 0) != 0) return -1; /* X1 = buf */
+                if (mc_emit_a64_move_reg(ctx, 2, 9) != 0) return -1; /* X2 = n   */
+                if (mc_emit_mov_acc_imm(ctx, (int64_t)ctx->runtime->abi->write.fd) != 0) return -1;
+                return mc_emit_external_call(ctx, ws, wd);
             }
             if (len == 0) return 0; /* an empty literal is a no-op; the newline is separate */
             if (mc_emit_embed_blob_and_lea_reg(ctx, buf, len, 1) != 0) return -1; /* x1 */
@@ -7042,13 +7247,245 @@ static const char *mc_expr_runtime_type_name(McCtx *ctx, ASTNode *expr) {
                 return expr->data.typecast.target_type->data.type.name;
             }
             return k_uint64;
+        case AST_CALL: {
+            /* `cast<T>(x)` / `ptr<T>(x)` / `view<T>(x)` carry their type in the
+             * callee spelling; an ordinary call carries the callee's declared
+             * return type.  mc_static_type_name knows both. */
+            const char *st = mc_static_type_name(ctx, expr);
+            return st ? st : k_uint64;
+        }
         case AST_BINARY_OP:
-        case AST_UNARY_OP:
-        case AST_CALL:
+        case AST_UNARY_OP: {
+            /* A binary/unary expression's type is the class of its result: a
+             * comparison is Bool, a float operation is Float/Float64.  Returning
+             * k_uint64 here made `var s = a + b` (two Doubles) an untyped
+             * integer slot. */
+            McScalarClass c = mc_expr_scalar_class(ctx, expr);
+            if (c == MC_SC_F64) return "Float64";
+            if (c == MC_SC_F32) return "Float";
+            if (c == MC_SC_SINT) return k_int64;
+            if (c == MC_SC_BOOL) return "Bool";
             return k_uint64;
+        }
         default:
             return k_uint64;
     }
+}
+
+/* ============================================================================
+ * Type-directed scalar semantics (signedness + floating point).
+ *
+ * WHY THIS EXISTS.  The code generator used to treat every scalar as UInt64:
+ *
+ *   * `÷` and `%` always emitted the unsigned `div` / `udiv`;
+ *   * `<`, `<=`, `>`, `>=` always emitted the unsigned condition codes;
+ *   * `>>` on AArch64 always emitted `lsrv`;
+ *   * a Float64 literal was truncated to `(int64_t)value` and every arithmetic
+ *     operator was the integer one.
+ *
+ * All four are silent wrong answers, not diagnostics.  The classification below
+ * is the single source of truth for "what does this expression denote", and both
+ * back-ends consult it.  Composite expressions follow the usual arithmetic
+ * conversions used by C-like languages:
+ *
+ *   * any floating operand makes the operation floating (the wider float wins);
+ *   * otherwise, if any operand is unsigned the operation is unsigned;
+ *   * otherwise, if any operand is signed the operation is signed;
+ *   * an operand whose type cannot be named contributes no vote (unknown is
+ *     treated as unsigned, which preserves the historical behaviour for the
+ *     pointer/address arithmetic the language is dominated by).
+ *
+ * `Bool` is an unsigned 8-bit class: `!x`, comparisons and `&&`/`||` yield it.
+ * ========================================================================== */
+
+static int mc_type_name_is_float32(const char *type_name) {
+    char buf[128];
+    const char *t = mc_unwrap_type_text(type_name, buf, sizeof(buf));
+    if (!t) return 0;
+    return strcmp(t, "Float") == 0 || strcmp(t, "Float32") == 0 ||
+           strcmp(t, "f32") == 0 || strcmp(t, "float") == 0;
+}
+
+static int mc_type_name_is_float64(const char *type_name) {
+    char buf[128];
+    const char *t = mc_unwrap_type_text(type_name, buf, sizeof(buf));
+    if (!t) return 0;
+    return strcmp(t, "Double") == 0 || strcmp(t, "Float64") == 0 ||
+           strcmp(t, "f64") == 0 || strcmp(t, "double") == 0;
+}
+
+static int mc_type_name_is_signed_int(const char *type_name) {
+    char buf[128];
+    const char *t = mc_unwrap_type_text(type_name, buf, sizeof(buf));
+    if (!t) return 0;
+    return strcmp(t, "Int8") == 0 || strcmp(t, "Int16") == 0 ||
+           strcmp(t, "Int32") == 0 || strcmp(t, "Int64") == 0 ||
+           strcmp(t, "i8") == 0 || strcmp(t, "i16") == 0 ||
+           strcmp(t, "i32") == 0 || strcmp(t, "i64") == 0;
+}
+
+static McScalarClass mc_scalar_class_from_type_name(const char *type_name) {
+    char buf[128];
+    const char *t;
+    if (!type_name) return MC_SC_UNKNOWN;
+    t = mc_unwrap_type_text(type_name, buf, sizeof(buf));
+    if (!t) return MC_SC_UNKNOWN;
+    if (mc_type_name_is_float32(t)) return MC_SC_F32;
+    if (mc_type_name_is_float64(t)) return MC_SC_F64;
+    if (mc_type_name_is_signed_int(t)) return MC_SC_SINT;
+    if (strcmp(t, "UInt8") == 0 || strcmp(t, "UInt16") == 0 ||
+        strcmp(t, "UInt32") == 0 || strcmp(t, "UInt64") == 0 ||
+        strcmp(t, "u8") == 0 || strcmp(t, "u16") == 0 ||
+        strcmp(t, "u32") == 0 || strcmp(t, "u64") == 0 ||
+        strcmp(t, "PhysAddr") == 0 || strcmp(t, "VirtAddr") == 0 ||
+        strncmp(t, "ptr<", 4) == 0 || strncmp(t, "view<", 5) == 0 ||
+        strncmp(t, "[*]", 3) == 0 || strncmp(t, "reg<", 4) == 0 ||
+        strncmp(t, "port<", 5) == 0 || t[0] == '*' || t[0] == '[')
+        return MC_SC_UINT;
+    if (strcmp(t, "Bool") == 0 || strcmp(t, "bool") == 0) return MC_SC_BOOL;
+    return MC_SC_UNKNOWN;
+}
+
+/* Static class of an expression, recursing through unary/binary nodes so a
+ * compound right-hand side is classified from its real operands rather than
+ * from the node kind. */
+static McScalarClass mc_expr_scalar_class(McCtx *ctx, ASTNode *expr) {
+    if (!ctx || !expr) return MC_SC_UNKNOWN;
+    switch (expr->type) {
+        case AST_LITERAL:
+            if (expr->data.literal.is_string) return MC_SC_UINT;
+            if (expr->data.literal.is_float) return MC_SC_F64;
+            return MC_SC_SINT;      /* integer literals are signed 64-bit */
+        case AST_IDENT: {
+            const char *n = expr->data.ident.name;
+            McSymbol *sym;
+            if (!n) return MC_SC_UNKNOWN;
+            sym = mc_find_symbol(ctx->local_symbols, ctx->local_symbol_count, n);
+            if (!sym) sym = mc_find_symbol(ctx->const_symbols, ctx->const_symbol_count, n);
+            if (!sym) sym = mc_find_symbol(ctx->global_symbols, ctx->global_symbol_count, n);
+            if (sym && sym->type_name) return mc_scalar_class_from_type_name(sym->type_name);
+            return MC_SC_UNKNOWN;
+        }
+        case AST_ACCESS:
+            return mc_scalar_class_from_type_name(mc_access_runtime_type_name(ctx, expr));
+        case AST_REFERENCE:
+            return MC_SC_UINT;      /* a pointer */
+        case AST_TYPECAST:
+            if (expr->data.typecast.target_type &&
+                expr->data.typecast.target_type->type == AST_TYPE) {
+                return mc_scalar_class_from_type_name(
+                    expr->data.typecast.target_type->data.type.name);
+            }
+            return MC_SC_UNKNOWN;
+        case AST_UNARY_OP: {
+            const char *op = expr->data.unary_op.op;
+            if (strcmp(op, "&") == 0) return MC_SC_UINT;
+            if (strcmp(op, "!") == 0) return MC_SC_BOOL;
+            if (strcmp(op, "*") == 0) {
+                /* The class of `*p` lives in the pointee type; falling back to
+                 * UNKNOWN keeps the caller's default (unsigned) for pointers
+                 * whose pointee type is not nameable. */
+                const char *t = mc_static_type_name(ctx, expr->data.unary_op.operand);
+                char buf[128];
+                const char *inner;
+                if (!t) return MC_SC_UNKNOWN;
+                t = mc_unwrap_type_text(t, buf, sizeof(buf));
+                if (!t) return MC_SC_UNKNOWN;
+                if (strncmp(t, "ptr<", 4) == 0) inner = t + 4;
+                else if (strncmp(t, "view<", 5) == 0) inner = t + 5;
+                else if (strncmp(t, "[*]", 3) == 0) inner = t + 3;
+                else if (t[0] == '*') inner = t + 1;
+                else return MC_SC_UNKNOWN;
+                {
+                    const char *end = mc_matching_gt(inner);
+                    size_t len = (end && end > inner) ? (size_t)(end - inner) : strlen(inner);
+                    char elem[128];
+                    if (len == 0 || len >= sizeof(elem)) return MC_SC_UNKNOWN;
+                    memcpy(elem, inner, len);
+                    elem[len] = '\0';
+                    return mc_scalar_class_from_type_name(elem);
+                }
+            }
+            return mc_expr_scalar_class(ctx, expr->data.unary_op.operand);
+        }
+        case AST_BINARY_OP: {
+            const char *op = expr->data.binary_op.op;
+            McScalarClass l, r;
+            int have_f = 0, fw = 0, have_u = 0, have_s = 0;
+            if (strcmp(op, "==") == 0 || strcmp(op, "!=") == 0 ||
+                strcmp(op, "<") == 0 || strcmp(op, "<=") == 0 ||
+                strcmp(op, ">") == 0 || strcmp(op, ">=") == 0 ||
+                strcmp(op, "&&") == 0 || strcmp(op, "||") == 0)
+                return MC_SC_BOOL;
+            if (strcmp(op, "??") == 0)
+                return mc_expr_scalar_class(ctx, expr->data.binary_op.left);
+            l = mc_expr_scalar_class(ctx, expr->data.binary_op.left);
+            r = mc_expr_scalar_class(ctx, expr->data.binary_op.right);
+            if (l == MC_SC_F32 || l == MC_SC_F64) { have_f = 1; fw = (l == MC_SC_F64) ? 8 : 4; }
+            if (r == MC_SC_F32 || r == MC_SC_F64) { have_f = 1; if ((r == MC_SC_F64 ? 8 : 4) > fw) fw = 8; }
+            if (have_f) return (fw == 4) ? MC_SC_F32 : MC_SC_F64;
+            if (l == MC_SC_UINT || l == MC_SC_BOOL || r == MC_SC_UINT || r == MC_SC_BOOL) have_u = 1;
+            if (l == MC_SC_SINT || r == MC_SC_SINT) have_s = 1;
+            if (have_u) return MC_SC_UINT;
+            if (have_s) return MC_SC_SINT;
+            return MC_SC_UNKNOWN;
+        }
+        case AST_CALL: {
+            /* `cast<T>(x)` / `ptr<T>(x)` / `view<T>(x)` carry their type in the
+             * callee spelling.  Ordinary calls stay UNKNOWN (the signature table
+             * is not consulted here). */
+            const char *callee = (expr->data.call.func && expr->data.call.func->type == AST_IDENT)
+                                     ? expr->data.call.func->data.ident.name : NULL;
+            const char *lt, *gt;
+            size_t len;
+            char buf[128];
+            if (!callee) return MC_SC_UNKNOWN;
+            if (strncmp(callee, "cast<", 5) != 0 &&
+                strncmp(callee, "ptr<", 4) != 0 &&
+                strncmp(callee, "view<", 5) != 0) {
+                /* Ordinary call: its declared return type decides the class
+                 * (`print(f())` must know f returns a Double). */
+                const McFuncSig *sig = mc_find_func_sig(ctx, callee);
+                return (sig && sig->return_type)
+                           ? mc_scalar_class_from_type_name(sig->return_type)
+                           : MC_SC_UNKNOWN;
+            }
+            lt = strchr(callee, '<');
+            gt = lt ? strrchr(callee, '>') : NULL;
+            if (!lt || !gt || gt <= lt + 1) return MC_SC_UNKNOWN;
+            len = (size_t)(gt - lt - 1);
+            if (len >= sizeof(buf)) return MC_SC_UNKNOWN;
+            memcpy(buf, lt + 1, len);
+            buf[len] = '\0';
+            return mc_scalar_class_from_type_name(buf);
+        }
+        default:
+            return MC_SC_UNKNOWN;
+    }
+}
+
+/* Width in bytes of the floating-point representation of `expr`, or 0 when the
+ * expression is not floating point. */
+static int mc_expr_float_width(McCtx *ctx, ASTNode *expr) {
+    McScalarClass c = mc_expr_scalar_class(ctx, expr);
+    if (c == MC_SC_F32) return 4;
+    if (c == MC_SC_F64) return 8;
+    return 0;
+}
+
+/* Signedness of an operation from its two operand classes: unsigned wins over
+ * signed (usual arithmetic conversions); an unnameable operand does not vote. */
+static int mc_scalar_op_signedness(McScalarClass lc, McScalarClass rc) {
+    if (lc == MC_SC_UINT || lc == MC_SC_BOOL || rc == MC_SC_UINT || rc == MC_SC_BOOL) return 0;
+    return (lc == MC_SC_SINT || rc == MC_SC_SINT);
+}
+
+/* Is this assignment operator a compound one?  ("=" is the only plain one.) */
+static int mc_assignment_op_is_compound(const ASTNode *stmt) {
+    const char *op;
+    if (!stmt || stmt->type != AST_ASSIGNMENT) return 0;
+    op = stmt->data.assignment.op;
+    return op[0] != '\0' && !(op[0] == '=' && op[1] == '\0');
 }
 
 /* ============================================================================
@@ -7089,11 +7526,17 @@ static const char *mc_static_type_name(McCtx *ctx, ASTNode *expr) {
             const char *lt, *gt;
             size_t len;
             if (!callee) return NULL;
-            /* cast<ptr<T>>(x) / ptr<T>(x) / view<T>(x): the type is in the name. */
-            if (strncmp(callee, "cast<", 5) != 0 &&
-                strncmp(callee, "ptr<", 4) != 0 &&
-                strncmp(callee, "view<", 5) != 0) {
-                return NULL;
+            /* `cast<T>(x)` has type T (the text inside cast<>).  `ptr<T>(x)` and
+             * `view<T>(x)` are call-shaped *pointer* casts: their type is the
+             * whole `ptr<T>` / `view<T>`, NOT T.  Returning the inner text here made
+             * `ptr<UInt16>(p)[i]` untyped while `cast<ptr<UInt16>>(p)[i]` was typed,
+             * so the two spellings of the same access diverged. */
+            if (strncmp(callee, "ptr<", 4) == 0 || strncmp(callee, "view<", 5) == 0) {
+                return callee;
+            }
+            if (strncmp(callee, "cast<", 5) != 0) {
+                const McFuncSig *sig = mc_find_func_sig(ctx, callee);
+                return (sig && sig->return_type) ? sig->return_type : NULL;
             }
             lt = strchr(callee, '<');
             gt = lt ? strrchr(callee, '>') : NULL;
@@ -7172,6 +7615,33 @@ static uint32_t mc_deref_scalar_width(McCtx *ctx, ASTNode *operand) {
     return 0;
 }
 
+/* Pointee type name of a pointer-valued expression, or NULL.  Used by the
+ * dereference emitters to sign-extend `*p` when p points at Int8/Int16/Int32:
+ * a zero-extended narrow load turns -1 into 255/65535/4294967295. */
+static const char *mc_pointer_pointee_name(McCtx *ctx, ASTNode *operand) {
+    static char buf[256];
+    char unwrapped[256];
+    const char *t = mc_static_type_name(ctx, operand);
+    const char *start;
+    const char *end;
+    size_t len;
+    if (!t) return NULL;
+    t = mc_unwrap_type_text(t, unwrapped, sizeof(unwrapped));
+    if (!t) return NULL;
+    if (strncmp(t, "ptr<", 4) == 0) start = t + 4;
+    else if (strncmp(t, "view<", 5) == 0) start = t + 5;
+    else if (strncmp(t, "[*]", 3) == 0) start = t + 3;
+    else if (t[0] == '*') start = t + 1;
+    else return NULL;
+    if (strncmp(t, "[*]", 3) == 0) end = NULL;
+    else end = mc_matching_gt(start);
+    len = (end && end > start) ? (size_t)(end - start) : strlen(start);
+    if (len == 0 || len >= sizeof(buf)) return NULL;
+    memcpy(buf, start, len);
+    buf[len] = '\0';
+    return buf;
+}
+
 /* ============================================================================
  * SD-3 -- the type of `&x`, or NULL when x's type is not knowable.
  *
@@ -7241,20 +7711,32 @@ static int mc_emit_truncate_acc_to_type(McCtx *ctx, const char *type_name) {
     if (!ctx || !type_name) return 0;
     if (mc_is_aarch64(ctx)) return 0;   /* W-register writes zero-extend; see docs */
     t = mc_trim_type_prefixes(type_name);
-    if (strcmp(t, "UInt8") == 0 || strcmp(t, "Int8") == 0 ||
-        strcmp(t, "u8") == 0 || strcmp(t, "i8") == 0) {
+    if (strcmp(t, "Int8") == 0 || strcmp(t, "i8") == 0) {
+        if (mc_emit_u8(&ctx->code, 0x48) != 0 || mc_emit_u8(&ctx->code, 0x0F) != 0 ||
+            mc_emit_u8(&ctx->code, 0xBE) != 0 || mc_emit_u8(&ctx->code, 0xC0) != 0) return -1;
+        return 0;                                     /* movsx rax, al */
+    }
+    if (strcmp(t, "UInt8") == 0 || strcmp(t, "u8") == 0) {
         if (mc_emit_u8(&ctx->code, 0x0F) != 0) return -1;
         if (mc_emit_u8(&ctx->code, 0xB6) != 0) return -1;
         return mc_emit_u8(&ctx->code, 0xC0);          /* movzx eax, al */
     }
-    if (strcmp(t, "UInt16") == 0 || strcmp(t, "Int16") == 0 ||
-        strcmp(t, "u16") == 0 || strcmp(t, "i16") == 0) {
+    if (strcmp(t, "Int16") == 0 || strcmp(t, "i16") == 0) {
+        if (mc_emit_u8(&ctx->code, 0x48) != 0 || mc_emit_u8(&ctx->code, 0x0F) != 0 ||
+            mc_emit_u8(&ctx->code, 0xBF) != 0 || mc_emit_u8(&ctx->code, 0xC0) != 0) return -1;
+        return 0;                                     /* movsx rax, ax */
+    }
+    if (strcmp(t, "UInt16") == 0 || strcmp(t, "u16") == 0) {
         if (mc_emit_u8(&ctx->code, 0x0F) != 0) return -1;
         if (mc_emit_u8(&ctx->code, 0xB7) != 0) return -1;
         return mc_emit_u8(&ctx->code, 0xC0);          /* movzx eax, ax */
     }
-    if (strcmp(t, "UInt32") == 0 || strcmp(t, "Int32") == 0 ||
-        strcmp(t, "u32") == 0 || strcmp(t, "i32") == 0) {
+    if (strcmp(t, "Int32") == 0 || strcmp(t, "i32") == 0) {
+        if (mc_emit_u8(&ctx->code, 0x48) != 0 || mc_emit_u8(&ctx->code, 0x63) != 0 ||
+            mc_emit_u8(&ctx->code, 0xC0) != 0) return -1;
+        return 0;                                     /* movsxd rax, eax */
+    }
+    if (strcmp(t, "UInt32") == 0 || strcmp(t, "u32") == 0) {
         if (mc_emit_u8(&ctx->code, 0x89) != 0) return -1;
         return mc_emit_u8(&ctx->code, 0xC0);          /* mov eax, eax */
     }
@@ -7320,6 +7802,22 @@ static int mc_emit_print_u64_dec_runtime(McCtx *ctx, McPrintMode mode, ASTNode *
     int l_loop, l_done, l_is_zero;
     if (!ctx || !expr || !mc_is_x64(ctx) || mode == MC_PRINT_MODE_UEFI) return -1;
     if (mc_emit_expr(ctx, expr) != 0) return -1;
+    /* Signed types print their sign.  The magnitude is kept on the stack across
+     * the compile-time "-" print (RAW mode clobbers AL).  INT64_MIN negates to
+     * itself, whose unsigned magnitude is exactly 2^63 -- correct. */
+    if (mc_expr_scalar_class(ctx, expr) == MC_SC_SINT) {
+        int l_pos = mc_new_label(ctx);
+        if (l_pos < 0) return -1;
+        if (mc_emit_u8(&ctx->code, 0x48) != 0 || mc_emit_u8(&ctx->code, 0x85) != 0 ||
+            mc_emit_u8(&ctx->code, 0xC0) != 0) return -1;              /* test rax,rax */
+        if (mc_emit_x86_jcc_label(ctx, 0x09 /* JNS */, l_pos) != 0) return -1;
+        if (mc_emit_u8(&ctx->code, 0x50) != 0) return -1;              /* push rax */
+        if (mc_emit_print_text(ctx, mode, "-") != 0) return -1;
+        if (mc_emit_u8(&ctx->code, 0x58) != 0) return -1;              /* pop rax */
+        if (mc_emit_u8(&ctx->code, 0x48) != 0 || mc_emit_u8(&ctx->code, 0xF7) != 0 ||
+            mc_emit_u8(&ctx->code, 0xD8) != 0) return -1;              /* neg rax */
+        if (mc_bind_label(ctx, l_pos) != 0) return -1;
+    }
 
     if (mc_emit_u8(&ctx->code, 0x48) != 0 || mc_emit_u8(&ctx->code, 0x83) != 0 ||
         mc_emit_u8(&ctx->code, 0xEC) != 0 || mc_emit_u8(&ctx->code, 0x28) != 0) return -1;
@@ -7469,6 +7967,18 @@ static int mc_emit_print_u64_dec_runtime_a64(McCtx *ctx, McPrintMode mode, ASTNo
 
     /* 1. 评估表达式值并装载到 X0 */
     if (mc_emit_expr(ctx, expr) != 0) return -1;
+    /* Signed types print their sign; X0 is saved across the "-" print. */
+    if (mc_expr_scalar_class(ctx, expr) == MC_SC_SINT) {
+        int l_pos = mc_new_label(ctx);
+        if (l_pos < 0) return -1;
+        if (mc_emit_a64_insn(&ctx->code, a64_insn_cmp_imm0(0)) != 0) return -1;
+        if (mc_emit_a64_bcond_label(ctx, 5 /* PL */, l_pos) != 0) return -1;
+        if (mc_emit_a64_push_reg(ctx, 0) != 0) return -1;
+        if (mc_emit_print_text(ctx, mode, "-") != 0) return -1;
+        if (mc_emit_a64_pop_reg(ctx, 0) != 0) return -1;
+        if (mc_emit_a64_insn(&ctx->code, a64_insn_neg_reg(0, 0)) != 0) return -1;
+        if (mc_bind_label(ctx, l_pos) != 0) return -1;
+    }
 
     /* 2. 申请 32 字节的栈缓冲区用于十进制数位切分 */
     if (mc_emit_a64_insn(&ctx->code, a64_insn_sub_imm(31, 31, 32)) != 0) return -1;
@@ -7510,9 +8020,26 @@ static int mc_emit_print_u64_dec_runtime_a64(McCtx *ctx, McPrintMode mode, ASTNo
     return 0;
 }
 
+static int mc_emit_print_double_runtime(McCtx *ctx, McPrintMode mode);
+
 static int mc_emit_print_expr_runtime(McCtx *ctx, McPrintMode mode, ASTNode *expr) {
     const char *type_name;
     if (!ctx || !expr) return -1;
+
+    {
+        int fwidth = mc_expr_float_width(ctx, expr);
+        if (fwidth) {
+            if (mc_emit_expr(ctx, expr) != 0) return -1;
+            /* The formatter consumes a binary64.  A binary32 value must be
+             * widened first: its 32 bits are NOT a valid double bit pattern (a
+             * denormal-looking double made the normalisation loop underflow to
+             * zero and spin forever -- found by actually running the aarch64
+             * image). */
+            if (fwidth == 4 &&
+                mc_emit_coerce_acc_to_type(ctx, MC_SC_F32, "Double") != 0) return -1;
+            return mc_emit_print_double_runtime(ctx, mode);
+        }
+    }
 
     type_name = mc_expr_runtime_type_name(ctx, expr);
     
@@ -7639,14 +8166,108 @@ static int mc_emit_exe_portal_entry(McCtx *ctx, const char *target_name) {
     return mc_emit_epilogue(ctx);
 }
 
+/* ============================================================================
+ * Compile-time twin of the runtime float formatter.
+ *
+ * The emitted formatter (mc_emit_print_double_x86 / _a64) and this function
+ * implement the SAME format, so `print(1.5)` (folded at compile time) and
+ * `print(x)` (formatted at run time) agree:
+ *
+ *   0 / -0, nan / -nan, inf / -inf
+ *   fixed point with 6 fraction digits (trailing zeros trimmed) for
+ *   1e-6 <= |x| < 1e18, scientific otherwise.
+ *
+ * The rounding step is round-to-nearest-even, matching CVTSD2SI / FCVTNS under
+ * the default rounding mode.  No libm is used (the compiler does not link it).
+ * ========================================================================== */
+static void mc_format_double_c(char *out, size_t out_sz, double v) {
+    char buf[80];
+    char *p = buf;
+    uint64_t bits = 0;
+    uint32_t exp_field, mantissa_nonzero;
+    int negative;
+    double ax;
+    if (!out || out_sz == 0) return;
+    memcpy(&bits, &v, sizeof(bits));
+    negative = (int)(bits >> 63);
+    exp_field = (uint32_t)((bits >> 52) & 0x7FF);
+    mantissa_nonzero = (bits & 0x000FFFFFFFFFFFFFULL) != 0;
+    if (exp_field == 0x7FF) {
+        snprintf(out, out_sz, "%s", negative ? (mantissa_nonzero ? "-nan" : "-inf")
+                                             : (mantissa_nonzero ? "nan" : "inf"));
+        return;
+    }
+    ax = v < 0.0 ? -v : v;
+    if (ax == 0.0) {
+        snprintf(out, out_sz, "%s", negative ? "-0" : "0");
+        return;
+    }
+    if (negative) *p++ = '-';
+    {
+        int scientific = (ax < 1e-6 || ax >= 1e18);
+        int exponent = 0;
+        if (scientific) {
+            while (ax >= 10.0) { ax /= 10.0; exponent++; }
+            while (ax < 1.0) { ax *= 10.0; exponent--; }
+        }
+        {
+            unsigned long long ip = (unsigned long long)ax;
+            double rem = ax - (double)ip;
+            double scaled = rem * 1e6;
+            unsigned long long frac = (unsigned long long)scaled;
+            double frac2 = scaled - (double)frac;
+            char digits[32];
+            int nd = 0, i, len;
+            if (frac2 > 0.5 || (frac2 == 0.5 && (frac & 1))) frac++;
+            if (frac >= 1000000ULL) { ip++; frac -= 1000000ULL; }
+            if (ip == 0) digits[nd++] = '0';
+            while (ip) { digits[nd++] = (char)('0' + (ip % 10)); ip /= 10; }
+            while (nd) *p++ = digits[--nd];
+            {
+                char fd[6];
+                unsigned long long f = frac;
+                for (i = 5; i >= 0; i--) { fd[i] = (char)('0' + (f % 10)); f /= 10; }
+                len = 6;
+                while (len > 0 && fd[len - 1] == '0') len--;
+                if (len > 0) {
+                    *p++ = '.';
+                    for (i = 0; i < len; i++) *p++ = fd[i];
+                }
+            }
+        }
+        if (scientific) {
+            char ed[8];
+            int nd = 0, i;
+            unsigned e = (unsigned)(exponent < 0 ? -exponent : exponent);
+            *p++ = 'e';
+            *p++ = exponent < 0 ? '-' : '+';
+            do { ed[nd++] = (char)('0' + (e % 10)); e /= 10; } while (e);
+            while (nd < 2) ed[nd++] = '0';
+            for (i = nd - 1; i >= 0; i--) *p++ = ed[i];
+        }
+    }
+    *p = '\0';
+    snprintf(out, out_sz, "%s", buf);
+}
+
 static int mc_emit_print_arg(McCtx *ctx, McPrintMode mode, ASTNode *arg) {
     char tmp[128];
     if (!ctx || !arg) return -1;
     if (mc_ast_literal_is_string(arg)) {
         return mc_emit_print_text(ctx, mode, arg->data.literal.value.str_value);
     }
+    /* Compile-time string concatenation: "a" + "b" folds into one literal. */
+    if (arg->type == AST_BINARY_OP && strcmp(arg->data.binary_op.op, "+") == 0 &&
+        mc_ast_literal_is_string(arg->data.binary_op.left) &&
+        mc_ast_literal_is_string(arg->data.binary_op.right)) {
+        char joined[1024];
+        snprintf(joined, sizeof(joined), "%s%s",
+                 arg->data.binary_op.left->data.literal.value.str_value,
+                 arg->data.binary_op.right->data.literal.value.str_value);
+        return mc_emit_print_text(ctx, mode, joined);
+    }
     if (arg->type == AST_LITERAL && arg->data.literal.is_float) {
-        snprintf(tmp, sizeof(tmp), "%g", arg->data.literal.value.float_value);
+        mc_format_double_c(tmp, sizeof(tmp), arg->data.literal.value.float_value);
         return mc_emit_print_text(ctx, mode, tmp);
     }
     if (arg->type == AST_LITERAL && !arg->data.literal.is_string) {
@@ -8547,13 +9168,305 @@ static int mc_emit_hw_isa_param_call_a64(McCtx *ctx,
     return -1;
 }
 
+/* Address of an `obj\member` access on AArch64.  The generic
+ * mc_emit_address_of_access() emits x86 ModRM/add bytes, so calling it on this
+ * target silently corrupted the instruction stream; this is the AArch64 twin
+ * (resolved layout -> base address -> immediate offset). */
+static int mc_emit_a64_address_of_access(McCtx *ctx, ASTNode *access,
+                                         const char **field_type_out,
+                                         uint32_t *field_size_out) {
+    McSymbol *obj_sym = NULL;
+    McStructField *field = NULL;
+    if (!ctx || !access || access->type != AST_ACCESS) return -1;
+    if (access->data.access.member &&
+        strcmp(access->data.access.member, "[index]") == 0) {
+        uint32_t w = mc_access_index_elem_size(ctx, access);
+        if (mc_emit_indexed_address(ctx, access) != 0) return -1;
+        if (field_type_out) *field_type_out = mc_access_runtime_type_name(ctx, access);
+        if (field_size_out) *field_size_out = w;
+        return 0;
+    }
+    if (mc_resolve_access_layout(ctx, access, &obj_sym, &field) != 0 ||
+        !obj_sym || !field) {
+        mc_error(ctx, access,
+                 "Cannot resolve field address '%s' (the base must be a variable whose "
+                 "struct layout is known)",
+                 access->data.access.member ? access->data.access.member : "?");
+        return -1;
+    }
+    if (mc_symbol_type_is_ptr_like(obj_sym)) {
+        if (mc_symbol_pointer_base_to_rax(ctx, obj_sym) != 0) return -1;
+    } else {
+        if (mc_symbol_base_addr_to_rax(ctx, obj_sym) != 0) return -1;
+    }
+    if (field->offset != 0) {
+        if (mc_emit_a64_adjust_reg_imm(ctx, 0, 0, (int32_t)field->offset) != 0) return -1;
+    }
+    if (field_type_out) *field_type_out = field->type_name;
+    if (field_size_out) *field_size_out = field->size;
+    return 0;
+}
+
+/* ============================================================================
+ * AArch64 type-directed scalar / floating-point operations.
+ *
+ * Value convention (same as the rest of the backend): a scalar's VALUE lives in
+ * X0; a floating value is its raw IEEE-754 bit pattern.  The binary helper below
+ * expects the left operand in X1 and the right in X0 and leaves the result in
+ * X0, which is exactly what mc_emit_expr_a64's binary path already sets up.
+ * ========================================================================== */
+
+/* Access width for a struct field of `size` bytes on AArch64.  A 1- or 2-byte
+ * field must be loaded/stored with LDRB/STRB or LDRH/STRH: the old
+ * `(size <= 4) ? 4 : 8` widened a UInt8 field access to 4 bytes and silently
+ * read/clobbered its neighbours. */
+static uint32_t mc_a64_field_access_width(uint32_t size) {
+    if (size == 1) return 1;
+    if (size == 2) return 2;
+    if (size <= 4) return 4;
+    return 8;
+}
+
+/* Convert the integer/float value in GPR `gpr` into scalar FP register `freg`.
+ * Floats are bit-moved; integers are converted with SCVTF (signed) or the
+ * halve-and-double trick (unsigned, exact for the whole 64-bit range). */
+static int mc_a64_int_to_fp(McCtx *ctx, int gpr, McScalarClass cls, int is_double, int freg) {
+    int l_high, l_done;
+    if (!ctx || gpr < 0 || gpr > 31 || freg < 0 || freg > 31) return -1;
+    if (cls == MC_SC_F64) {
+        if (mc_emit_a64_insn(&ctx->code, a64_insn_fmov_d_from_x(freg, gpr)) != 0) return -1;
+        if (!is_double) return mc_emit_a64_insn(&ctx->code, a64_insn_fcvt_s_from_d(freg, freg));
+        return 0;
+    }
+    if (cls == MC_SC_F32) {
+        if (mc_emit_a64_insn(&ctx->code, a64_insn_fmov_s_from_w(freg, gpr)) != 0) return -1;
+        if (is_double) return mc_emit_a64_insn(&ctx->code, a64_insn_fcvt_d_from_s(freg, freg));
+        return 0;
+    }
+    if (cls == MC_SC_SINT) {
+        return mc_emit_a64_insn(&ctx->code, a64_insn_scvtf(freg, gpr, is_double, 1));
+    }
+    /* Unsigned / Bool / Unknown: SCVTF interprets the register as signed, so
+     * values with bit 63 set need (x>>1)|(x&1) converted and then doubled. */
+    l_high = mc_new_label(ctx);
+    l_done = mc_new_label(ctx);
+    if (l_high < 0 || l_done < 0) return -1;
+    if (mc_emit_a64_insn(&ctx->code, a64_insn_cmp_imm0(gpr)) != 0) return -1;
+    if (mc_emit_a64_bcond_label(ctx, 4 /* MI: negative as signed, i.e. >= 2^63 */, l_high) != 0) return -1;
+    if (mc_emit_a64_insn(&ctx->code, a64_insn_scvtf(freg, gpr, is_double, 1)) != 0) return -1;
+    if (mc_emit_jmp_label(ctx, l_done) != 0) return -1;
+    if (mc_bind_label(ctx, l_high) != 0) return -1;
+    if (mc_emit_a64_insn(&ctx->code, a64_insn_lsr_imm(9, gpr, 1)) != 0) return -1;
+    /* X10 = bit 0 of Xgpr.  NOT `and_imm`: that encoder writes the raw value into
+     * the imm12 field, but AArch64 logical immediates are a bitmask encoding. */
+    if (mc_emit_a64_insn(&ctx->code, a64_insn_ubfx_reg(10, gpr, 0, 1)) != 0) return -1;
+    if (mc_emit_a64_insn(&ctx->code, a64_insn_orr_reg(9, 9, 10)) != 0) return -1;
+    if (mc_emit_a64_insn(&ctx->code, a64_insn_scvtf(freg, 9, is_double, 1)) != 0) return -1;
+    if (mc_emit_a64_insn(&ctx->code, a64_insn_fadd(freg, freg, freg, is_double)) != 0) return -1;
+    return mc_bind_label(ctx, l_done);
+}
+
+/* Convert the scalar FP value in `freg` to an integer in X0, honouring the
+ * target signedness (unsigned values at or above 2^63 take the offset path). */
+static int mc_a64_fp_to_int(McCtx *ctx, int freg, int is_double, McScalarClass cls) {
+    int l_high, l_done;
+    if (!ctx || freg < 0 || freg > 31) return -1;
+    if (cls == MC_SC_SINT) {
+        return mc_emit_a64_insn(&ctx->code, a64_insn_fcvtzs(0, freg, is_double, 1));
+    }
+    if (cls != MC_SC_UINT && cls != MC_SC_BOOL && cls != MC_SC_UNKNOWN) return -1;
+    l_high = mc_new_label(ctx);
+    l_done = mc_new_label(ctx);
+    if (l_high < 0 || l_done < 0) return -1;
+    if (is_double) {
+        if (mc_emit_a64_load_imm_reg(ctx, 9, 0x43E0000000000000ULL) != 0) return -1; /* 2^63 as double */
+        if (mc_emit_a64_insn(&ctx->code, a64_insn_fmov_d_from_x(1, 9)) != 0) return -1;
+        if (mc_emit_a64_insn(&ctx->code, a64_insn_fcmp(freg, 1, 1)) != 0) return -1;
+    } else {
+        if (mc_emit_a64_load_imm_reg(ctx, 9, 0x5F000000ULL) != 0) return -1;         /* 2^63 as float */
+        if (mc_emit_a64_insn(&ctx->code, a64_insn_fmov_s_from_w(1, 9)) != 0) return -1;
+        if (mc_emit_a64_insn(&ctx->code, a64_insn_fcmp(freg, 1, 0)) != 0) return -1;
+    }
+    if (mc_emit_a64_bcond_label(ctx, 4 /* MI: value < 2^63 (unordered is N=0) */, l_high) != 0) return -1;
+    if (mc_emit_a64_insn(&ctx->code, a64_insn_fcvtzs(0, freg, is_double, 1)) != 0) return -1;
+    if (mc_emit_jmp_label(ctx, l_done) != 0) return -1;
+    if (mc_bind_label(ctx, l_high) != 0) return -1;
+    if (is_double) {
+        if (mc_emit_a64_insn(&ctx->code, a64_insn_fsub(2, freg, 1, 1)) != 0) return -1;
+        if (mc_emit_a64_insn(&ctx->code, a64_insn_fcvtzs(0, 2, 1, 1)) != 0) return -1;
+    } else {
+        if (mc_emit_a64_insn(&ctx->code, a64_insn_fsub(2, freg, 1, 0)) != 0) return -1;
+        if (mc_emit_a64_insn(&ctx->code, a64_insn_fcvtzs(0, 2, 0, 1)) != 0) return -1;
+    }
+    if (mc_emit_a64_load_imm_reg(ctx, 9, 0x8000000000000000ULL) != 0) return -1;
+    if (mc_emit_a64_insn(&ctx->code, a64_insn_add_reg(0, 0, 9)) != 0) return -1;
+    return mc_bind_label(ctx, l_done);
+}
+
+/* Sign-extend (sign != 0) or zero-extend the accumulator to the width named by
+ * `type_name`.  A no-op for 64-bit and non-integer names. */
+static int mc_emit_a64_extend_acc_for_type(McCtx *ctx, const char *type_name, int sign) {
+    char buf[128];
+    const char *t;
+    if (!ctx || !type_name) return 0;
+    t = mc_unwrap_type_text(type_name, buf, sizeof(buf));
+    if (!t) return 0;
+    if (strcmp(t, "Int8") == 0 || strcmp(t, "UInt8") == 0 ||
+        strcmp(t, "i8") == 0 || strcmp(t, "u8") == 0 ||
+        strcmp(t, "Bool") == 0 || strcmp(t, "bool") == 0)
+        return mc_emit_a64_insn(&ctx->code, sign ? a64_insn_sxtb_reg(0, 0) : a64_insn_uxtb_reg(0, 0));
+    if (strcmp(t, "Int16") == 0 || strcmp(t, "UInt16") == 0 ||
+        strcmp(t, "i16") == 0 || strcmp(t, "u16") == 0)
+        return mc_emit_a64_insn(&ctx->code, sign ? a64_insn_sxth_reg(0, 0) : a64_insn_uxth_reg(0, 0));
+    if (strcmp(t, "Int32") == 0 || strcmp(t, "i32") == 0)
+        return mc_emit_a64_insn(&ctx->code, a64_insn_sxtw_reg(0, 0));
+    if (strcmp(t, "UInt32") == 0 || strcmp(t, "u32") == 0)
+        return mc_emit_a64_insn(&ctx->code, a64_insn_uxtw_reg(0, 0));
+    return 0;
+}
+
+/* Convert the accumulator value to the named scalar type (used by `as` casts,
+ * compound assignment result coercion and typed stores). */
+static int mc_emit_cast_acc_to_type_a64(McCtx *ctx, McScalarClass from, const char *target_type_name) {
+    char buf[128];
+    const char *t;
+    McScalarClass to;
+    if (!ctx || !target_type_name) return 0;
+    t = mc_unwrap_type_text(target_type_name, buf, sizeof(buf));
+    if (!t) return 0;
+    to = mc_scalar_class_from_type_name(t);
+    if (to == MC_SC_F64) {
+        if (from == MC_SC_F32 || from == MC_SC_F64) {
+            if (from == MC_SC_F32) {
+                if (mc_emit_a64_insn(&ctx->code, a64_insn_fmov_s_from_w(0, 0)) != 0) return -1;
+                if (mc_emit_a64_insn(&ctx->code, a64_insn_fcvt_d_from_s(0, 0)) != 0) return -1;
+                return mc_emit_a64_insn(&ctx->code, a64_insn_fmov_x_from_d(0, 0));
+            }
+            return 0;
+        }
+        if (mc_a64_int_to_fp(ctx, 0, from, 1, 0) != 0) return -1;
+        return mc_emit_a64_insn(&ctx->code, a64_insn_fmov_x_from_d(0, 0));
+    }
+    if (to == MC_SC_F32) {
+        if (from == MC_SC_F64) {
+            if (mc_emit_a64_insn(&ctx->code, a64_insn_fmov_d_from_x(0, 0)) != 0) return -1;
+            if (mc_emit_a64_insn(&ctx->code, a64_insn_fcvt_s_from_d(0, 0)) != 0) return -1;
+            return mc_emit_a64_insn(&ctx->code, a64_insn_fmov_w_from_s(0, 0));
+        }
+        if (from == MC_SC_F32) return 0;
+        if (mc_a64_int_to_fp(ctx, 0, from, 0, 0) != 0) return -1;
+        return mc_emit_a64_insn(&ctx->code, a64_insn_fmov_w_from_s(0, 0));
+    }
+    if (to == MC_SC_BOOL) {
+        if (from == MC_SC_F32 || from == MC_SC_F64) {
+            if (from == MC_SC_F32) {
+                if (mc_emit_a64_insn(&ctx->code, a64_insn_fmov_s_from_w(0, 0)) != 0) return -1;
+                if (mc_emit_a64_insn(&ctx->code, a64_insn_fcmp_zero(0, 0)) != 0) return -1;
+            } else {
+                if (mc_emit_a64_insn(&ctx->code, a64_insn_fmov_d_from_x(0, 0)) != 0) return -1;
+                if (mc_emit_a64_insn(&ctx->code, a64_insn_fcmp_zero(0, 1)) != 0) return -1;
+            }
+            /* NE | VS: NaN is truthy (unordered sets V=1 but Z=1, so plain NE
+             * alone would make NaN false).  This matches the x86 path, which
+             * converts to an integer and tests non-zero. */
+            if (mc_emit_a64_insn(&ctx->code, a64_insn_cset_reg(0, A64_COND_NE)) != 0) return -1;
+            if (mc_emit_a64_insn(&ctx->code, a64_insn_cset_reg(1, 6 /* VS */)) != 0) return -1;
+            return mc_emit_a64_insn(&ctx->code, a64_insn_orr_reg(0, 0, 1));
+        }
+        if (mc_emit_a64_insn(&ctx->code, a64_insn_cmp_imm0(0)) != 0) return -1;
+        return mc_emit_a64_insn(&ctx->code, a64_insn_cset_reg(0, A64_COND_NE));
+    }
+    if (to == MC_SC_SINT || to == MC_SC_UINT) {
+        if (from == MC_SC_F32 || from == MC_SC_F64) {
+            int isd = (from == MC_SC_F64);
+            if (mc_emit_a64_insn(&ctx->code,
+                                 isd ? a64_insn_fmov_d_from_x(0, 0) : a64_insn_fmov_s_from_w(0, 0)) != 0)
+                return -1;
+            if (mc_a64_fp_to_int(ctx, 0, isd, to) != 0) return -1;
+        }
+        return mc_emit_a64_extend_acc_for_type(ctx, t, to == MC_SC_SINT);
+    }
+    return 0;
+}
+
+/* Binary arithmetic/logical operation on the AArch64 accumulator convention
+ * (left in X1, right in X0 -> result in X0). */
+static int mc_emit_binary_reg_op_a64(McCtx *ctx, const char *op,
+                                     McScalarClass lc, McScalarClass rc) {
+    int is_signed;
+    int lf, rf;
+    if (!ctx || !op) return -1;
+    lf = (lc == MC_SC_F32 || lc == MC_SC_F64);
+    rf = (rc == MC_SC_F32 || rc == MC_SC_F64);
+    if (lf || rf) {
+        /* The wider floating operand wins; a single plus an integer stays single. */
+        int is_double = (lc == MC_SC_F64 || rc == MC_SC_F64);
+        if (strcmp(op, "+") != 0 && strcmp(op, "-") != 0 &&
+            strcmp(op, "*") != 0 && strcmp(op, "÷") != 0)
+            return -1;  /* bitwise/shift on floats is not a value; caller diagnoses */
+        if (mc_a64_int_to_fp(ctx, 1, lc, is_double, 0) != 0) return -1;
+        if (mc_a64_int_to_fp(ctx, 0, rc, is_double, 1) != 0) return -1;
+        if (strcmp(op, "+") == 0) {
+            if (mc_emit_a64_insn(&ctx->code, a64_insn_fadd(0, 0, 1, is_double)) != 0) return -1;
+        } else if (strcmp(op, "-") == 0) {
+            if (mc_emit_a64_insn(&ctx->code, a64_insn_fsub(0, 0, 1, is_double)) != 0) return -1;
+        } else if (strcmp(op, "*") == 0) {
+            if (mc_emit_a64_insn(&ctx->code, a64_insn_fmul(0, 0, 1, is_double)) != 0) return -1;
+        } else {
+            if (mc_emit_a64_insn(&ctx->code, a64_insn_fdiv(0, 0, 1, is_double)) != 0) return -1;
+        }
+        return mc_emit_a64_insn(&ctx->code,
+                                is_double ? a64_insn_fmov_x_from_d(0, 0)
+                                          : a64_insn_fmov_w_from_s(0, 0));
+    }
+    is_signed = mc_scalar_op_signedness(lc, rc);
+    if (strcmp(op, "+") == 0)
+        return mc_emit_a64_insn(&ctx->code, a64_insn_add_reg(0, 1, 0));
+    if (strcmp(op, "-") == 0)
+        return mc_emit_a64_insn(&ctx->code, a64_insn_sub_reg(0, 1, 0));
+    if (strcmp(op, "*") == 0)
+        return mc_emit_a64_insn(&ctx->code, a64_insn_mul(0, 1, 0));
+    if (strcmp(op, "÷") == 0)
+        return mc_emit_a64_insn(&ctx->code,
+                                is_signed ? a64_insn_sdiv(0, 1, 0)
+                                          : a64_insn_udiv_reg(0, 1, 0));
+    if (strcmp(op, "%") == 0) {
+        /* X9 = left ÷ right; X0 = left - X9 * right */
+        if (mc_emit_a64_insn(&ctx->code,
+                             is_signed ? a64_insn_sdiv(9, 1, 0)
+                                       : a64_insn_udiv_reg(9, 1, 0)) != 0) return -1;
+        return mc_emit_a64_insn(&ctx->code, a64_insn_msub_reg(0, 1, 9, 0));
+    }
+    if (strcmp(op, "&") == 0)
+        return mc_emit_a64_insn(&ctx->code, a64_insn_and_reg(0, 1, 0));
+    if (strcmp(op, "|") == 0)
+        return mc_emit_a64_insn(&ctx->code, a64_insn_orr_reg(0, 1, 0));
+    if (strcmp(op, "^") == 0)
+        return mc_emit_a64_insn(&ctx->code, a64_insn_eor_reg(0, 1, 0));
+    if (strcmp(op, "<<") == 0)
+        return mc_emit_a64_insn(&ctx->code, a64_insn_lslv(0, 1, 0));
+    if (strcmp(op, ">>") == 0)
+        return mc_emit_a64_insn(&ctx->code,
+                                lc == MC_SC_SINT ? a64_insn_asrv(0, 1, 0)
+                                                 : a64_insn_lsrv(0, 1, 0));
+    return -1;
+}
+
 static int mc_emit_expr_a64(McCtx *ctx, ASTNode *expr) {
     const char *op;
     if (!ctx || !expr) return mc_emit_mov_acc_imm(ctx, 0);
 
     switch (expr->type) {
         case AST_LITERAL:
-            if (expr->data.literal.is_float) return mc_emit_mov_acc_imm(ctx, (int64_t)expr->data.literal.value.float_value);
+            if (expr->data.literal.is_float) {
+                /* A float literal's VALUE is its IEEE-754 bit pattern in the
+                 * accumulator (all FP arithmetic here is bit-in/bit-out).  The
+                 * old `(int64_t)float_value` truncated 1.5 to 1 -- silently, and
+                 * the result was then used as an integer by every operator. */
+                union { double d; uint64_t u; } bits;
+                bits.d = expr->data.literal.value.float_value;
+                return mc_emit_mov_acc_imm(ctx, (int64_t)bits.u);
+            }
             if (expr->data.literal.is_string && expr->data.literal.value.str_value) {
                 return mc_emit_cstring_ptr(ctx, expr->data.literal.value.str_value);
             }
@@ -8613,7 +9526,7 @@ static int mc_emit_expr_a64(McCtx *ctx, ASTNode *expr) {
             if (operand->type == AST_ACCESS) {
                 const char *ft = NULL;
                 uint32_t fs = 0;
-                return mc_emit_address_of_access(ctx, operand, &ft, &fs);
+                return mc_emit_a64_address_of_access(ctx, operand, &ft, &fs);
             }
             if (operand->type == AST_IDENT && operand->data.ident.name) {
                 McSymbol *sym = mc_find_symbol(ctx->local_symbols, ctx->local_symbol_count,
@@ -8631,8 +9544,17 @@ static int mc_emit_expr_a64(McCtx *ctx, ASTNode *expr) {
             }
             return mc_emit_mov_acc_imm(ctx, 0);
         }
-        case AST_TYPECAST:
-            return mc_emit_expr(ctx, expr->data.typecast.expr);
+        case AST_TYPECAST: {
+            McScalarClass from = mc_expr_scalar_class(ctx, expr->data.typecast.expr);
+            if (mc_emit_expr(ctx, expr->data.typecast.expr) != 0) return -1;
+            if (expr->data.typecast.target_type &&
+                expr->data.typecast.target_type->type == AST_TYPE &&
+                expr->data.typecast.target_type->data.type.name) {
+                return mc_emit_cast_acc_to_type_a64(
+                    ctx, from, expr->data.typecast.target_type->data.type.name);
+            }
+            return 0;
+        }
         case AST_UNARY_OP:
             op = expr->data.unary_op.op;
             if (strcmp(op, "&") == 0) {
@@ -8645,7 +9567,7 @@ static int mc_emit_expr_a64(McCtx *ctx, ASTNode *expr) {
                 if (operand && operand->type == AST_ACCESS) {
                     const char *ft = NULL;
                     uint32_t fs = 0;
-                    return mc_emit_address_of_access(ctx, operand, &ft, &fs);
+                    return mc_emit_a64_address_of_access(ctx, operand, &ft, &fs);
                 }
                 if (operand && operand->type == AST_IDENT && operand->data.ident.name) {
                     McSymbol *sym = mc_find_symbol(ctx->local_symbols, ctx->local_symbol_count,
@@ -8658,27 +9580,64 @@ static int mc_emit_expr_a64(McCtx *ctx, ASTNode *expr) {
             }
             if (mc_emit_expr(ctx, expr->data.unary_op.operand) != 0) return -1;
             if (strcmp(op, "*") == 0) {
-                /* SD-1: a narrow pointee must load narrow (see mc_emit_deref_load). */
-                return mc_emit_deref_load(ctx, mc_deref_scalar_width(ctx, expr->data.unary_op.operand));
+                /* SD-1: a narrow pointee must load narrow (see mc_emit_deref_load),
+                 * and a *signed* narrow pointee must load sign-extended. */
+                uint32_t dw = mc_deref_scalar_width(ctx, expr->data.unary_op.operand);
+                const char *pt = mc_pointer_pointee_name(ctx, expr->data.unary_op.operand);
+                if (mc_emit_deref_load(ctx, dw) != 0) return -1;
+                if (pt && mc_type_name_is_signed_int(pt))
+                    return mc_emit_a64_extend_acc_for_type(ctx, pt, 1);
+                return 0;
             }
             if (strcmp(op, "-") == 0) {
+                int fwidth = mc_expr_float_width(ctx, expr->data.unary_op.operand);
+                if (fwidth) {
+                    /* Floating negation flips the sign bit (FNEG), never the
+                     * integer two's-complement negation. */
+                    if (mc_emit_a64_insn(&ctx->code,
+                                         fwidth == 8 ? a64_insn_fmov_d_from_x(0, 0)
+                                                     : a64_insn_fmov_s_from_w(0, 0)) != 0) return -1;
+                    if (mc_emit_a64_insn(&ctx->code, a64_insn_fneg(0, 0, fwidth == 8)) != 0) return -1;
+                    return mc_emit_a64_insn(&ctx->code,
+                                            fwidth == 8 ? a64_insn_fmov_x_from_d(0, 0)
+                                                        : a64_insn_fmov_w_from_s(0, 0));
+                }
                 return mc_emit_a64_insn(&ctx->code, a64_insn_sub_reg(0, 31, 0));
             }
             if (strcmp(op, "~") == 0) {
+                if (mc_expr_float_width(ctx, expr->data.unary_op.operand)) {
+                    mc_error(ctx, expr, "operator '~' is not defined for floating point");
+                    return -1;
+                }
                 if (mc_emit_a64_move_reg(ctx, 1, 0) != 0) return -1;
                 if (mc_emit_mov_acc_imm(ctx, -1) != 0) return -1;
                 return mc_emit_a64_insn(&ctx->code, a64_insn_eor_reg(0, 1, 0));
             }
             if (strcmp(op, "!") == 0) {
-                int l_true = mc_new_label(ctx);
-                int l_end = mc_new_label(ctx);
-                if (l_true < 0 || l_end < 0) return -1;
-                if (mc_emit_jz_label(ctx, l_true) != 0) return -1;
-                if (mc_emit_mov_acc_imm(ctx, 0) != 0) return -1;
-                if (mc_emit_jmp_label(ctx, l_end) != 0) return -1;
-                if (mc_bind_label(ctx, l_true) != 0) return -1;
-                if (mc_emit_mov_acc_imm(ctx, 1) != 0) return -1;
-                return mc_bind_label(ctx, l_end);
+                int fwidth = mc_expr_float_width(ctx, expr->data.unary_op.operand);
+                if (fwidth) {
+                    /* Floating truthiness: true iff the value is not 0.0 (and not
+                     * NaN); `!x` => (x == 0.0). */
+                    if (mc_emit_a64_insn(&ctx->code,
+                                         fwidth == 8 ? a64_insn_fmov_d_from_x(0, 0)
+                                                     : a64_insn_fmov_s_from_w(0, 0)) != 0) return -1;
+                    if (mc_emit_a64_insn(&ctx->code, a64_insn_fcmp_zero(0, fwidth == 8)) != 0) return -1;
+                    /* EQ & VC => ordered zero */
+                    if (mc_emit_a64_insn(&ctx->code, a64_insn_cset_reg(0, 0)) != 0) return -1;
+                    if (mc_emit_a64_insn(&ctx->code, a64_insn_cset_reg(1, 7 /*VC*/)) != 0) return -1;
+                    return mc_emit_a64_insn(&ctx->code, a64_insn_and_reg(0, 0, 1));
+                }
+                {
+                    int l_true = mc_new_label(ctx);
+                    int l_end = mc_new_label(ctx);
+                    if (l_true < 0 || l_end < 0) return -1;
+                    if (mc_emit_jz_label(ctx, l_true) != 0) return -1;
+                    if (mc_emit_mov_acc_imm(ctx, 0) != 0) return -1;
+                    if (mc_emit_jmp_label(ctx, l_end) != 0) return -1;
+                    if (mc_bind_label(ctx, l_true) != 0) return -1;
+                    if (mc_emit_mov_acc_imm(ctx, 1) != 0) return -1;
+                    return mc_bind_label(ctx, l_end);
+                }
             }
             return 0;
         case AST_BINARY_OP: {
@@ -8736,26 +9695,51 @@ static int mc_emit_expr_a64(McCtx *ctx, ASTNode *expr) {
                 return 0;
             }
 
-            if (strcmp(op, "+") == 0) return mc_emit_a64_insn(&ctx->code, a64_insn_add_reg(0, 1, 0));
-            if (strcmp(op, "-") == 0) return mc_emit_a64_insn(&ctx->code, a64_insn_sub_reg(0, 1, 0));
-            if (strcmp(op, "*") == 0) return mc_emit_a64_insn(&ctx->code, a64_insn_mul(0, 1, 0));
-            /* R-25：同为无符号语义（见 x86-64 分支的说明）。 */
-            if (strcmp(op, "÷") == 0) return mc_emit_a64_insn(&ctx->code, a64_insn_udiv_reg(0, 1, 0));
-            if (strcmp(op, "%") == 0) {
-                /* ARM64需要多指令求余: X9 = X1 / X0; X0 = X1 - X9 * X0
-                 * a64_insn_msub_reg(rd, ra, rn, rm) 语义为 Rd = Ra - Rn*Rm，
-                 * 故此处必须传 (0, 1, 9, 0)：X0 = X1 - X9*X0。
-                 * 旧调用 (0, 9, 0, 1) 发出 msub x0,x0,x1,x9，算的是
-                 * (X1/X0) - X0*X1 而非 X1 - (X1/X0)*X0（123 % 10 → -1218）。 */
-                if (mc_emit_a64_insn(&ctx->code, a64_insn_udiv_reg(9, 1, 0)) != 0) return -1;
-                return mc_emit_a64_insn(&ctx->code, a64_insn_msub_reg(0, 1, 9, 0));
+            {
+                /* Arithmetic/logical ops: type-directed (signedness + floating
+                 * point).  The helper keeps the X1 = left / X0 = right / result
+                 * in X0 convention. */
+                McScalarClass lc = mc_expr_scalar_class(ctx, expr->data.binary_op.left);
+                McScalarClass rc = mc_expr_scalar_class(ctx, expr->data.binary_op.right);
+                if (strcmp(op, "+") == 0 || strcmp(op, "-") == 0 ||
+                    strcmp(op, "*") == 0 || strcmp(op, "÷") == 0 ||
+                    strcmp(op, "%") == 0 || strcmp(op, "&") == 0 ||
+                    strcmp(op, "|") == 0 || strcmp(op, "^") == 0 ||
+                    strcmp(op, "<<") == 0 || strcmp(op, ">>") == 0) {
+                    int rc2 = mc_emit_binary_reg_op_a64(ctx, op, lc, rc);
+                    if (rc2 != 0) {
+                        if (ctx->err[0] == '\0') {
+                            mc_error(ctx, expr,
+                                     "operator '%s' is not defined for this operand type "
+                                     "(floating point supports +, -, *, ÷ and comparisons)",
+                                     op);
+                        }
+                        return -1;
+                    }
+                    return 0;
+                }
             }
-            if (strcmp(op, "&") == 0) return mc_emit_a64_insn(&ctx->code, a64_insn_and_reg(0, 1, 0));
-            if (strcmp(op, "|") == 0) return mc_emit_a64_insn(&ctx->code, a64_insn_orr_reg(0, 1, 0));
-            if (strcmp(op, "^") == 0) return mc_emit_a64_insn(&ctx->code, a64_insn_eor_reg(0, 1, 0));
-            if (strcmp(op, "<<") == 0) return mc_emit_a64_insn(&ctx->code, a64_insn_lslv(0, 1, 0));
-            if (strcmp(op, ">>") == 0) return mc_emit_a64_insn(&ctx->code, a64_insn_lsrv(0, 1, 0));
             if (strcmp(op, "&&") == 0 || strcmp(op, "||") == 0) {
+                McScalarClass llc = mc_expr_scalar_class(ctx, expr->data.binary_op.left);
+                McScalarClass rrc = mc_expr_scalar_class(ctx, expr->data.binary_op.right);
+                if (llc == MC_SC_F32 || llc == MC_SC_F64 ||
+                    rrc == MC_SC_F32 || rrc == MC_SC_F64) {
+                    /* The Bool cast of the right operand uses X1 as a scratch
+                     * register, so the raw left operand must be saved BEFORE it
+                     * runs (otherwise X1 stops being the left value at all). */
+                    if (mc_emit_a64_push_reg(ctx, 1) != 0) return -1;   /* save raw left */
+                    if (rrc == MC_SC_F32 || rrc == MC_SC_F64) {
+                        if (mc_emit_cast_acc_to_type_a64(ctx, rrc, "Bool") != 0) return -1;
+                    }
+                    if (mc_emit_a64_move_reg(ctx, 2, 0) != 0) return -1; /* X2 = right bool */
+                    if (mc_emit_a64_pop_reg(ctx, 1) != 0) return -1;     /* restore raw left */
+                    if (llc == MC_SC_F32 || llc == MC_SC_F64) {
+                        if (mc_emit_a64_move_reg(ctx, 0, 1) != 0) return -1;
+                        if (mc_emit_cast_acc_to_type_a64(ctx, llc, "Bool") != 0) return -1;
+                        if (mc_emit_a64_move_reg(ctx, 1, 0) != 0) return -1;
+                    }
+                    if (mc_emit_a64_move_reg(ctx, 0, 2) != 0) return -1; /* X0 = right bool */
+                }
                 if (mc_emit_a64_insn(&ctx->code, a64_insn_cmp_imm0(1)) != 0) return -1;
                 if (mc_emit_a64_insn(&ctx->code, a64_insn_cset_reg(1, A64_COND_NE)) != 0) return -1;
                 if (mc_emit_a64_insn(&ctx->code, a64_insn_cmp_imm0(0)) != 0) return -1;
@@ -8776,21 +9760,68 @@ static int mc_emit_expr_a64(McCtx *ctx, ASTNode *expr) {
                 return mc_emit_a64_insn(&ctx->code, a64_insn_csel_reg(0, 1, 0, A64_COND_NE));
             }
 
-            if (strcmp(op, "==") == 0) cond = 0;
-            else if (strcmp(op, "!=") == 0) cond = 1;
-            else if (strcmp(op, "<") == 0) cond = 11;
-            else if (strcmp(op, "<=") == 0) cond = 13;
-            else if (strcmp(op, ">") == 0) cond = 12;
-            else if (strcmp(op, ">=") == 0) cond = 10;
-            if (cond < 0) {
+            /* Relational/equality comparisons: type-directed.  Signed integer
+             * types use LT/LE/GT/GE; unsigned types use LO/LS/HI/HS; floating
+             * point uses FCMP plus an ordered mask so NaN compares false for
+             * <, <=, >, >= and == (and true for !=), as IEEE-754 requires. */
+            if (strcmp(op, "==") == 0 || strcmp(op, "!=") == 0 ||
+                strcmp(op, "<") == 0 || strcmp(op, "<=") == 0 ||
+                strcmp(op, ">") == 0 || strcmp(op, ">=") == 0) {
+                McScalarClass lc = mc_expr_scalar_class(ctx, expr->data.binary_op.left);
+                McScalarClass rc = mc_expr_scalar_class(ctx, expr->data.binary_op.right);
+                if (lc == MC_SC_F32 || lc == MC_SC_F64 ||
+                    rc == MC_SC_F32 || rc == MC_SC_F64) {
+                    int is_double = (lc == MC_SC_F64 || rc == MC_SC_F64);
+                    if (mc_a64_int_to_fp(ctx, 1, lc, is_double, 0) != 0) return -1;
+                    if (mc_a64_int_to_fp(ctx, 0, rc, is_double, 1) != 0) return -1;
+                    if (mc_emit_a64_insn(&ctx->code,
+                                         a64_insn_fcmp(0, 1, is_double)) != 0) return -1;
+                    if (strcmp(op, "==") == 0) {
+                        /* EQ & VC: unordered sets Z=1, so the VC mask is required. */
+                        if (mc_emit_a64_insn(&ctx->code, a64_insn_cset_reg(0, 0)) != 0) return -1;
+                        if (mc_emit_a64_insn(&ctx->code, a64_insn_cset_reg(1, 7 /*VC*/)) != 0) return -1;
+                        return mc_emit_a64_insn(&ctx->code, a64_insn_and_reg(0, 0, 1));
+                    }
+                    if (strcmp(op, "!=") == 0) {
+                        /* NE | VS: NaN is unequal to everything. */
+                        if (mc_emit_a64_insn(&ctx->code, a64_insn_cset_reg(0, 1)) != 0) return -1;
+                        if (mc_emit_a64_insn(&ctx->code, a64_insn_cset_reg(1, 6 /*VS*/)) != 0) return -1;
+                        return mc_emit_a64_insn(&ctx->code, a64_insn_orr_reg(0, 0, 1));
+                    }
+                    if (strcmp(op, "<") == 0) {
+                        /* MI is N=1: true only for ordered "less than". */
+                        return mc_emit_a64_insn(&ctx->code, a64_insn_cset_reg(0, 4 /*MI*/));
+                    }
+                    if (strcmp(op, "<=") == 0) {
+                        /* LE is also true for unordered; mask with VC. */
+                        if (mc_emit_a64_insn(&ctx->code, a64_insn_cset_reg(0, 13 /*LE*/)) != 0) return -1;
+                        if (mc_emit_a64_insn(&ctx->code, a64_insn_cset_reg(1, 7 /*VC*/)) != 0) return -1;
+                        return mc_emit_a64_insn(&ctx->code, a64_insn_and_reg(0, 0, 1));
+                    }
+                    if (strcmp(op, ">") == 0) {
+                        return mc_emit_a64_insn(&ctx->code, a64_insn_cset_reg(0, 12 /*GT*/));
+                    }
+                    return mc_emit_a64_insn(&ctx->code, a64_insn_cset_reg(0, 10 /*GE*/));
+                }
+                {
+                    int is_signed = mc_scalar_op_signedness(lc, rc);
+                    if (strcmp(op, "==") == 0) cond = 0;
+                    else if (strcmp(op, "!=") == 0) cond = 1;
+                    else if (strcmp(op, "<") == 0) cond = is_signed ? 11 : 3;
+                    else if (strcmp(op, "<=") == 0) cond = is_signed ? 13 : 9;
+                    else if (strcmp(op, ">") == 0) cond = is_signed ? 12 : 8;
+                    else cond = is_signed ? 10 : 2;
+                }
+                if (mc_emit_a64_insn(&ctx->code, a64_insn_cmp_reg(1, 0)) != 0) return -1;
+                return mc_emit_a64_bool_from_cond(ctx, cond);
+            }
+            {
                 /* §8.1.4（x86 分派早有此规则）：没有任何分支认领的运算符
                  * 不得静默通过。旧的 `return 0` 把运算符连同左操作数一起
                  * 丢掉、把右操作数当结果留下 —— 无诊断、无缺失字节可寻。 */
                 mc_error(ctx, expr, "Unsupported binary operator '%s'", op);
                 return -1;
             }
-            if (mc_emit_a64_insn(&ctx->code, a64_insn_cmp_reg(1, 0)) != 0) return -1;
-            return mc_emit_a64_bool_from_cond(ctx, cond);
         }
         case AST_ACCESS: {
             char full_path[256];
@@ -8799,8 +9830,12 @@ static int mc_emit_expr_a64(McCtx *ctx, ASTNode *expr) {
             if (expr->data.access.member &&
                 strcmp(expr->data.access.member, "[index]") == 0) {
                 uint32_t width = mc_access_index_elem_size(ctx, expr);
+                const char *etype = mc_access_runtime_type_name(ctx, expr);
                 if (mc_emit_indexed_address(ctx, expr) != 0) return -1;
-                return mc_emit_deref_load(ctx, width);
+                if (mc_emit_deref_load(ctx, width) != 0) return -1;
+                if (mc_type_name_is_signed_int(etype))
+                    return mc_emit_a64_extend_acc_for_type(ctx, etype, 1);
+                return 0;
             }
             if (mc_build_access_path(expr, full_path, sizeof(full_path)) == 0) {
                 const char *tail = strrchr(full_path, '/');
@@ -8813,13 +9848,17 @@ static int mc_emit_expr_a64(McCtx *ctx, ASTNode *expr) {
                 }
             }
             if (mc_resolve_access_layout(ctx, expr, &obj_sym, &field) == 0 && obj_sym && field) {
-                int access_width = (field->size <= 4) ? 4 : 8;
+                int access_width = (int)mc_a64_field_access_width(field->size);
                 if (mc_symbol_type_is_ptr_like(obj_sym)) {
                     if (mc_symbol_pointer_base_to_rax(ctx, obj_sym) != 0) return -1;
                 } else {
                     if (mc_symbol_base_addr_to_rax(ctx, obj_sym) != 0) return -1;
                 }
-                return mc_emit_a64_memop_disp(ctx, 1, 0, 0, (int32_t)field->offset, access_width);
+                if (mc_emit_a64_memop_disp(ctx, 1, 0, 0, (int32_t)field->offset, access_width) != 0)
+                    return -1;
+                if (mc_type_name_is_signed_int(field->type_name))
+                    return mc_emit_a64_extend_acc_for_type(ctx, field->type_name, 1);
+                return 0;
             }
             return mc_emit_mov_acc_imm(ctx, 0);
         }
@@ -8931,9 +9970,19 @@ static int mc_emit_expr_a64(McCtx *ctx, ASTNode *expr) {
                 }
             }
             max_reg_args = 8;
-            for (i = expr->data.call.arg_count - 1; i >= 0; i--) {
-                if (mc_emit_expr(ctx, expr->data.call.args[i]) != 0) return -1;
-                if (mc_emit_a64_push_reg(ctx, 0) != 0) return -1;
+            {
+                const McFuncSig *csig =
+                    (expr->data.call.func && expr->data.call.func->type == AST_IDENT)
+                        ? mc_find_func_sig(ctx, expr->data.call.func->data.ident.name)
+                        : NULL;
+                for (i = expr->data.call.arg_count - 1; i >= 0; i--) {
+                    if (mc_emit_expr(ctx, expr->data.call.args[i]) != 0) return -1;
+                    if (csig && i < csig->param_count &&
+                        mc_emit_coerce_acc_to_type(ctx,
+                                                   mc_expr_scalar_class(ctx, expr->data.call.args[i]),
+                                                   csig->param_types[i]) != 0) return -1;
+                    if (mc_emit_a64_push_reg(ctx, 0) != 0) return -1;
+                }
             }
             for (i = 0; i < expr->data.call.arg_count && i < max_reg_args; i++) {
                 if (mc_emit_pop_argreg(ctx, i) != 0) return -1;
@@ -8954,7 +10003,11 @@ static int mc_emit_expr_a64(McCtx *ctx, ASTNode *expr) {
             return mc_emit_mov_acc_imm(ctx, 0);
         }
         case AST_HW_ISA_CALL:
-            if (!ctx->in_hardware_block) return -1;
+            if (!ctx->in_hardware_block) {
+                mc_error(ctx, expr,
+                         "'hardware\\isa\\...' is only valid inside a hardware { } block");
+                return -1;
+            }
             return mc_emit_hw_isa_param_call_a64(ctx,
                                                  expr->data.hw_isa_call.isa_operation,
                                                  expr->data.hw_isa_call.operands,
@@ -8962,6 +10015,237 @@ static int mc_emit_expr_a64(McCtx *ctx, ASTNode *expr) {
         default:
             return mc_emit_mov_acc_imm(ctx, 0);
     }
+}
+
+/* ============================================================================
+ * `for <name> in <start>..<end> { ... }`  (and the exclusive `..<` form)
+ *
+ * C-style `for(;;)` is not part of the language and its parser support is gone.
+ * The iterator form is lowered to:
+ *
+ *     var_slot  = start          (evaluated once, before the variable is bound)
+ *     limit_slot= end
+ *   head:
+ *     if var (>/>=) limit -> break
+ *     body
+ *   cont:
+ *     var = var + 1
+ *     jmp head
+ *   break:
+ *
+ * The range bounds are integer expressions; the loop variable is Int64 when
+ * either bound is signed and UInt64 otherwise (usual arithmetic conversions),
+ * so `for i in -3..3` really counts through zero.  The loop variable is a fresh
+ * stack slot; it shadows a same-named local only for the body and nested loops
+ * get their own slot (restoring the outer binding on exit).
+ * ========================================================================== */
+static int mc_for_bind_name(McCtx *ctx, const char *name, int32_t off,
+                            const char *type_name, McSymbol *saved, int *index_out) {
+    McSymbol *existing;
+    McSymbol sym;
+    if (!ctx || !name || !saved || !index_out) return -1;
+    existing = mc_find_symbol(ctx->local_symbols, ctx->local_symbol_count, name);
+    if (existing) {
+        *saved = *existing;
+        existing->kind = MC_SYM_STACK;
+        existing->stack_offset = off;
+        /* Borrow the internal symbol's type string: it outlives the loop and is
+         * restored together with the rest of the saved symbol. */
+        existing->type_name = (char *)type_name;
+        *index_out = (int)(existing - ctx->local_symbols);
+        return 0;   /* pre-existing binding, only shadowed */
+    }
+    memset(&sym, 0, sizeof(sym));
+    sym.name = (char *)name;
+    sym.kind = MC_SYM_STACK;
+    sym.stack_offset = off;
+    sym.type_name = (char *)type_name;
+    if (mc_add_local_symbol(ctx, &sym) != 0) return -1;
+    *index_out = (int)ctx->local_symbol_count - 1;
+    return 1;       /* newly created binding (must be removed afterwards) */
+}
+
+static void mc_for_restore_name(McCtx *ctx, int created, int index,
+                                const McSymbol *saved) {
+    if (!ctx || index < 0 || (size_t)index >= ctx->local_symbol_count) return;
+    if (!created) {
+        ctx->local_symbols[index] = *saved;
+        return;
+    }
+    free(ctx->local_symbols[index].name);
+    free(ctx->local_symbols[index].type_name);
+    if ((size_t)index + 1 < ctx->local_symbol_count) {
+        memmove(&ctx->local_symbols[index], &ctx->local_symbols[index + 1],
+                (ctx->local_symbol_count - (size_t)index - 1) * sizeof(McSymbol));
+    }
+    ctx->local_symbol_count--;
+}
+
+static int mc_emit_for_stmt(McCtx *ctx, ASTNode *stmt) {
+    ASTNode *iterable, *start, *end, *body;
+    McSymbol *var_sym;
+    McSymbol saved;
+    int bound_kind, var_index;
+    int32_t var_off, limit_off;
+    McScalarClass sc, ec;
+    int is_signed;
+    int x64;
+    const char *loop_type;
+    char internal[64];
+    int l_head, l_cont, l_break;
+    int saved_break, saved_continue;
+
+    if (!ctx || !stmt || stmt->type != AST_FOR_STMT) return -1;
+    body = stmt->data.for_stmt.body;
+    iterable = stmt->data.for_stmt.iterable;
+    if (!stmt->data.for_stmt.variable || !body || !iterable) {
+        mc_error(ctx, stmt, "malformed for loop (missing variable, range or body)");
+        return -1;
+    }
+    if (iterable->type != AST_RANGE) {
+        mc_error(ctx, stmt,
+                 "'for ... in' supports only an integer range: write "
+                 "`for i in <start>..<end>` (inclusive) or `<start>..<end` "
+                 "(exclusive)");
+        return -1;
+    }
+    start = iterable->data.range.start;
+    end = iterable->data.range.end;
+    if (!start || !end) {
+        mc_error(ctx, stmt, "the for-range is missing a start or end bound");
+        return -1;
+    }
+    sc = mc_expr_scalar_class(ctx, start);
+    ec = mc_expr_scalar_class(ctx, end);
+    if (sc == MC_SC_F32 || sc == MC_SC_F64 || ec == MC_SC_F32 || ec == MC_SC_F64) {
+        mc_error(ctx, stmt, "for-range bounds must be integers, not floating point");
+        return -1;
+    }
+    is_signed = mc_scalar_op_signedness(sc, ec);
+    loop_type = is_signed ? "Int64" : "UInt64";
+    x64 = mc_is_x64(ctx);
+
+    /* The planner reserved an internal slot for the value and one for the
+     * limit (immediately below it). */
+    snprintf(internal, sizeof(internal), "$for$%p", (void *)stmt);
+    var_sym = mc_find_symbol(ctx->local_symbols, ctx->local_symbol_count, internal);
+    if (!var_sym || var_sym->kind != MC_SYM_STACK) {
+        mc_error(ctx, stmt, "internal error: for-loop slot was not planned");
+        return -1;
+    }
+    if (!var_sym->type_name || strcmp(var_sym->type_name, loop_type) != 0) {
+        free(var_sym->type_name);
+        var_sym->type_name = strdup(loop_type);
+        if (!var_sym->type_name) return -1;
+    }
+    var_off = var_sym->stack_offset;
+    limit_off = var_off - 8;
+
+    /* Bounds are evaluated BEFORE the loop variable shadows anything, so
+     * `for i in 0..i` uses the outer `i`. */
+    if (mc_emit_expr(ctx, start) != 0) return -1;
+    if (mc_emit_coerce_acc_to_type(ctx, sc, loop_type) != 0) return -1;
+    if (mc_is_aarch64(ctx)) {
+        if (mc_emit_a64_memop_disp(ctx, 0, 0, 29, var_off, 8) != 0) return -1;
+    } else {
+        if (mc_emit_store_acc_to_stack(ctx, var_off) != 0) return -1;
+    }
+    if (mc_emit_expr(ctx, end) != 0) return -1;
+    if (mc_emit_coerce_acc_to_type(ctx, ec, loop_type) != 0) return -1;
+    if (mc_is_aarch64(ctx)) {
+        if (mc_emit_a64_memop_disp(ctx, 0, 0, 29, limit_off, 8) != 0) return -1;
+    } else {
+        if (mc_emit_store_acc_to_stack(ctx, limit_off) != 0) return -1;
+    }
+
+    bound_kind = mc_for_bind_name(ctx, stmt->data.for_stmt.variable, var_off,
+                                  var_sym->type_name, &saved, &var_index);
+    if (bound_kind < 0) return -1;
+
+    l_head = mc_new_label(ctx);
+    l_cont = mc_new_label(ctx);
+    l_break = mc_new_label(ctx);
+    if (l_head < 0 || l_cont < 0 || l_break < 0) {
+        mc_for_restore_name(ctx, bound_kind, var_index, &saved);
+        return -1;
+    }
+    saved_break = ctx->break_label;
+    saved_continue = ctx->continue_label;
+    ctx->break_label = l_break;
+    ctx->continue_label = l_cont;
+
+    if (mc_bind_label(ctx, l_head) != 0) goto for_fail;
+
+    if (mc_is_aarch64(ctx)) {
+        int cond = iterable->data.range.inclusive
+                       ? (is_signed ? 12 /* GT */ : 8 /* HI */)
+                       : (is_signed ? 10 /* GE */ : 2 /* HS */);
+        if (mc_emit_a64_memop_disp(ctx, 1, 1, 29, var_off, 8) != 0) goto for_fail;
+        if (mc_emit_a64_memop_disp(ctx, 1, 0, 29, limit_off, 8) != 0) goto for_fail;
+        if (mc_emit_a64_insn(&ctx->code, a64_insn_cmp_reg(1, 0)) != 0) goto for_fail;
+        if (mc_emit_a64_bcond_label(ctx, cond, l_break) != 0) goto for_fail;
+    } else {
+        uint8_t cc = iterable->data.range.inclusive
+                         ? (is_signed ? 0x0F /* greater */ : 0x07 /* above */)
+                         : (is_signed ? 0x0D /* ge */ : 0x03 /* ae */);
+        if (mc_emit_load_acc_from_stack(ctx, var_off) != 0) goto for_fail;
+        if (mc_emit_u8(&ctx->code, 0x50) != 0) goto for_fail;            /* push left */
+        if (mc_emit_load_acc_from_stack(ctx, limit_off) != 0) goto for_fail;
+        if (mc_emit_u8(&ctx->code, 0x59) != 0) goto for_fail;            /* pop rcx */
+        if (x64 && mc_emit_u8(&ctx->code, 0x48) != 0) goto for_fail;
+        if (mc_emit_u8(&ctx->code, 0x39) != 0 || mc_emit_u8(&ctx->code, 0xC1) != 0)
+            goto for_fail;                                                /* cmp rcx, rax */
+        if (mc_emit_x86_jcc_label(ctx, cc, l_break) != 0) goto for_fail;
+    }
+
+    if (mc_emit_stmt(ctx, body) != 0) goto for_fail;
+
+    if (mc_bind_label(ctx, l_cont) != 0) goto for_fail;
+    /* For an inclusive range the last value can be the maximum representable
+     * one; incrementing it wraps to 0 and `var <= limit` would stay true
+     * forever.  Exit when the current value IS the limit, before incrementing.
+     * (Exclusive ranges cannot wrap: their last value is limit-1.) */
+    if (iterable->data.range.inclusive) {
+        if (mc_is_aarch64(ctx)) {
+            if (mc_emit_a64_memop_disp(ctx, 1, 1, 29, var_off, 8) != 0) goto for_fail;
+            if (mc_emit_a64_memop_disp(ctx, 1, 0, 29, limit_off, 8) != 0) goto for_fail;
+            if (mc_emit_a64_insn(&ctx->code, a64_insn_cmp_reg(1, 0)) != 0) goto for_fail;
+            if (mc_emit_a64_bcond_label(ctx, 0 /* EQ */, l_break) != 0) goto for_fail;
+        } else {
+            if (mc_emit_load_acc_from_stack(ctx, var_off) != 0) goto for_fail;
+            if (mc_emit_u8(&ctx->code, 0x50) != 0) goto for_fail;
+            if (mc_emit_load_acc_from_stack(ctx, limit_off) != 0) goto for_fail;
+            if (mc_emit_u8(&ctx->code, 0x59) != 0) goto for_fail;
+            if (x64 && mc_emit_u8(&ctx->code, 0x48) != 0) goto for_fail;
+            if (mc_emit_u8(&ctx->code, 0x39) != 0 || mc_emit_u8(&ctx->code, 0xC1) != 0)
+                goto for_fail;
+            if (mc_emit_x86_jcc_label(ctx, 0x04 /* E */, l_break) != 0) goto for_fail;
+        }
+    }
+    if (mc_is_aarch64(ctx)) {
+        if (mc_emit_a64_memop_disp(ctx, 1, 0, 29, var_off, 8) != 0) goto for_fail;
+        if (mc_emit_a64_insn(&ctx->code, a64_insn_add_imm(0, 0, 1)) != 0) goto for_fail;
+        if (mc_emit_a64_memop_disp(ctx, 0, 0, 29, var_off, 8) != 0) goto for_fail;
+    } else {
+        if (mc_emit_load_acc_from_stack(ctx, var_off) != 0) goto for_fail;
+        if (x64 && mc_emit_u8(&ctx->code, 0x48) != 0) goto for_fail;
+        if (mc_emit_u8(&ctx->code, 0x83) != 0 || mc_emit_u8(&ctx->code, 0xC0) != 0 ||
+            mc_emit_u8(&ctx->code, 0x01) != 0) goto for_fail;             /* add rax/ax/eax,1 */
+        if (mc_emit_store_acc_to_stack(ctx, var_off) != 0) goto for_fail;
+    }
+    if (mc_emit_jmp_label(ctx, l_head) != 0) goto for_fail;
+    if (mc_bind_label(ctx, l_break) != 0) goto for_fail;
+
+    ctx->break_label = saved_break;
+    ctx->continue_label = saved_continue;
+    mc_for_restore_name(ctx, bound_kind, var_index, &saved);
+    return 0;
+
+for_fail:
+    ctx->break_label = saved_break;
+    ctx->continue_label = saved_continue;
+    mc_for_restore_name(ctx, bound_kind, var_index, &saved);
+    return -1;
 }
 
 static int mc_emit_stmt_a64(McCtx *ctx, ASTNode *stmt) {
@@ -8978,6 +10262,10 @@ static int mc_emit_stmt_a64(McCtx *ctx, ASTNode *stmt) {
             } else {
                 if (mc_emit_mov_acc_imm(ctx, 0) != 0) return -1;
             }
+            if (stmt->data.return_stmt.value &&
+                mc_emit_coerce_acc_to_type(ctx,
+                                           mc_expr_scalar_class(ctx, stmt->data.return_stmt.value),
+                                           ctx->current_func_return_type) != 0) return -1;
             /* SD-1: hand back exactly the declared width, never a neighbour's
              * bytes.  A no-op for 64-bit returns and for AArch64 (see
              * mc_emit_truncate_acc_to_type). */
@@ -9005,7 +10293,17 @@ static int mc_emit_stmt_a64(McCtx *ctx, ASTNode *stmt) {
                 } else if (stmt->data.var_decl.init->type == AST_CALL &&
                            stmt->data.var_decl.init->data.call.func &&
                            stmt->data.var_decl.init->data.call.func->type == AST_IDENT) {
-                    inferred_type = stmt->data.var_decl.init->data.call.func->data.ident.name;
+                    {
+                        /* The declared type of `var x = f()` is f's return type --
+                         * not f's own name.  Using the name made every inferred
+                         * local from a call untyped (the old print() fallback
+                         * even documented "types that became a function name"). */
+                        const McFuncSig *vsig =
+                            mc_find_func_sig(ctx, stmt->data.var_decl.init->data.call.func->data.ident.name);
+                        inferred_type = (vsig && vsig->return_type)
+                                            ? vsig->return_type
+                                            : stmt->data.var_decl.init->data.call.func->data.ident.name;
+                    }
                 } else if (stmt->data.var_decl.init->type == AST_REFERENCE) {
                     /* SD-3: keep the type of `&x` (local OR global).  Losing it
                      * made `p\field` take the silent offset-0 path. */
@@ -9045,11 +10343,19 @@ static int mc_emit_stmt_a64(McCtx *ctx, ASTNode *stmt) {
                 McSymbol *existing = mc_find_symbol(ctx->local_symbols, ctx->local_symbol_count, name);
                 if (!existing || existing->kind != MC_SYM_STACK) return -1;
                 if (mc_emit_expr(ctx, stmt->data.var_decl.init) != 0) return -1;
+                if (mc_emit_coerce_acc_to_type(ctx,
+                                               mc_expr_scalar_class(ctx, stmt->data.var_decl.init),
+                                               existing->type_name) != 0) return -1;
                 return mc_emit_store_acc_to_stack(ctx, existing->stack_offset);
             }
             return 0;
         }
         case AST_ASSIGNMENT: {
+            /* Compound assignment is a genuine read-modify-write; it must be
+             * intercepted before any plain-store path. */
+            if (mc_assignment_op_is_compound(stmt)) {
+                return mc_emit_compound_assignment(ctx, stmt);
+            }
             if (stmt->data.assignment.left && stmt->data.assignment.left->type == AST_PBIT_SLICE) {
                 return -1;
             }
@@ -9081,6 +10387,9 @@ static int mc_emit_stmt_a64(McCtx *ctx, ASTNode *stmt) {
                 strcmp(stmt->data.assignment.left->data.access.member, "[index]") == 0) {
                 uint32_t width = mc_access_index_elem_size(ctx, stmt->data.assignment.left);
                 if (mc_emit_expr(ctx, stmt->data.assignment.right) != 0) return -1;
+                if (mc_emit_coerce_acc_to_type(ctx,
+                                               mc_expr_scalar_class(ctx, stmt->data.assignment.right),
+                                               mc_access_runtime_type_name(ctx, stmt->data.assignment.left)) != 0) return -1;
                 if (mc_emit_a64_push_reg(ctx, 0) != 0) return -1;
                 if (mc_emit_indexed_address(ctx, stmt->data.assignment.left) != 0) return -1;
                 if (mc_emit_a64_pop_reg(ctx, 1) != 0) return -1;
@@ -9091,8 +10400,11 @@ static int mc_emit_stmt_a64(McCtx *ctx, ASTNode *stmt) {
                 McSymbol *obj_sym = NULL;
                 McStructField *field = NULL;
                 if (mc_resolve_access_layout(ctx, stmt->data.assignment.left, &obj_sym, &field) == 0 && obj_sym && field) {
-                    int access_width = (field->size <= 4) ? 4 : 8;
+                    int access_width = (int)mc_a64_field_access_width(field->size);
                     if (stmt->data.assignment.right && mc_emit_expr(ctx, stmt->data.assignment.right) != 0) return -1;
+                    if (mc_emit_coerce_acc_to_type(ctx,
+                                                   mc_expr_scalar_class(ctx, stmt->data.assignment.right),
+                                                   field->type_name) != 0) return -1;
                     if (mc_emit_a64_move_reg(ctx, 1, 0) != 0) return -1;
                     if (mc_symbol_type_is_ptr_like(obj_sym)) {
                         if (mc_symbol_pointer_base_to_rax(ctx, obj_sym) != 0) return -1;
@@ -9111,6 +10423,13 @@ static int mc_emit_stmt_a64(McCtx *ctx, ASTNode *stmt) {
                 if (mc_emit_expr(ctx, stmt->data.assignment.right) != 0) return -1;
                 if (!left_name) return 0;
                 sym = mc_find_symbol(ctx->local_symbols, ctx->local_symbol_count, left_name);
+                {
+                    McSymbol *tsym = sym ? sym : mc_find_symbol(ctx->global_symbols, ctx->global_symbol_count, left_name);
+                    if (tsym && tsym->type_name &&
+                        mc_emit_coerce_acc_to_type(ctx,
+                                                   mc_expr_scalar_class(ctx, stmt->data.assignment.right),
+                                                   tsym->type_name) != 0) return -1;
+                }
                 if (sym) {
                     if (sym->kind == MC_SYM_STACK) return mc_emit_store_acc_to_stack(ctx, sym->stack_offset);
                     if (sym->kind == MC_SYM_REG_ALIAS) return mc_emit_mov_reg_id_from_acc(ctx, sym->reg_id);
@@ -9148,7 +10467,7 @@ static int mc_emit_stmt_a64(McCtx *ctx, ASTNode *stmt) {
             l_else = mc_new_label(ctx);
             l_end = mc_new_label(ctx);
             if (l_else < 0 || l_end < 0) return -1;
-            if (mc_emit_expr(ctx, stmt->data.if_stmt.condition) != 0) return -1;
+            if (mc_emit_condition(ctx, stmt->data.if_stmt.condition) != 0) return -1;
             if (mc_emit_jz_label(ctx, l_else) != 0) return -1;
             if (mc_emit_stmt(ctx, stmt->data.if_stmt.then_branch) != 0) return -1;
             if (mc_emit_jmp_label(ctx, l_end) != 0) return -1;
@@ -9168,7 +10487,7 @@ static int mc_emit_stmt_a64(McCtx *ctx, ASTNode *stmt) {
             ctx->continue_label = l_loop;
 
             if (mc_bind_label(ctx, l_loop) != 0) { ctx->break_label = saved_break; ctx->continue_label = saved_continue; return -1; }
-            if (mc_emit_expr(ctx, stmt->data.while_stmt.condition) != 0) { ctx->break_label = saved_break; ctx->continue_label = saved_continue; return -1; }
+            if (mc_emit_condition(ctx, stmt->data.while_stmt.condition) != 0) { ctx->break_label = saved_break; ctx->continue_label = saved_continue; return -1; }
             if (mc_emit_jz_label(ctx, l_break) != 0) { ctx->break_label = saved_break; ctx->continue_label = saved_continue; return -1; }
             
             /* 编译循环体：此时内部若有 break/continue，将直接访问本层的 label */
@@ -9222,7 +10541,11 @@ static int mc_emit_stmt_a64(McCtx *ctx, ASTNode *stmt) {
             return 0;
         }
         case AST_HW_ISA_CALL:
-            if (!ctx->in_hardware_block) return -1;
+            if (!ctx->in_hardware_block) {
+                mc_error(ctx, stmt,
+                         "'hardware\\isa\\...' is only valid inside a hardware { } block");
+                return -1;
+            }
             return mc_emit_hw_isa_param_call_a64(ctx,
                                                  stmt->data.hw_isa_call.isa_operation,
                                                  stmt->data.hw_isa_call.operands,
@@ -9289,9 +10612,7 @@ static int mc_emit_stmt_a64(McCtx *ctx, ASTNode *stmt) {
          * （`asm{}`/`bytes{}` 只有旧文本汇编路径发射；本后端不产生它们。）
          * ===================================================================== */
         case AST_FOR_STMT:
-            mc_error(ctx, stmt, "'for' loops are not implemented by this backend (SD-8: "
-                                "the loop would be silently dropped); use `while`");
-            return -1;
+            return mc_emit_for_stmt(ctx, stmt);
         case AST_SWITCH_STMT:
         case AST_SWITCH_CASE:
             mc_error(ctx, stmt, "'switch' is not implemented by this backend (SD-8: the "
@@ -10105,12 +11426,1580 @@ static int mc_emit_simd_intrinsic(McCtx *ctx, ASTNode *call) {
     return mc_emit_mov_acc_imm(ctx, 0);
 }
 
+/* ============================================================================
+ * x86-64 type-directed scalar / floating-point operations.
+ *
+ * Value convention: a scalar's value lives in RAX (floating point values are
+ * their raw IEEE-754 bits).  The binary helper expects the left operand in RCX
+ * and the right in RAX and leaves the result in RAX, matching the existing
+ * `pop rcx` protocol of mc_emit_expr.  RAX/RCX/RDX/XMM0/XMM1 are scratch; no
+ * ICC extended register (RBX/RBP/R8-R15) is ever touched.
+ * ========================================================================== */
+
+/* 0F 8x rel32 conditional branch to a label.  cc uses the standard x86 codes
+ * (2 = B/C, 3 = AE, 4 = E, 5 = NE, 8 = S, 0xA = P, 0xB = NP, ...). */
+static int mc_emit_x86_jcc_label(McCtx *ctx, uint8_t cc, int label_id) {
+    size_t off;
+    if (!ctx) return -1;
+    if (mc_emit_u8(&ctx->code, 0x0F) != 0) return -1;
+    if (mc_emit_u8(&ctx->code, (uint8_t)(0x80 | (cc & 0x0F))) != 0) return -1;
+    off = ctx->code.size;
+    if (ctx->machine_bits == 16) {
+        if (mc_emit_u16(&ctx->code, 0) != 0) return -1;
+        return mc_add_branch_fixup(ctx, label_id, off, 2);
+    }
+    if (mc_emit_u32(&ctx->code, 0) != 0) return -1;
+    return mc_add_branch_fixup(ctx, label_id, off, 4);
+}
+
+/* test r64, r64 (REX.W 85 /r) */
+static int mc_x86_test_gpr_self(McCtx *ctx, int gpr) {
+    if (mc_emit_u8(&ctx->code, 0x48) != 0) return -1;
+    if (mc_emit_u8(&ctx->code, 0x85) != 0) return -1;
+    return mc_emit_u8(&ctx->code, (uint8_t)(0xC0 | ((gpr & 7) << 3) | (gpr & 7)));
+}
+
+/* MOVQ xmm, r64 (to_xmm) / MOVQ r64, xmm (!to_xmm) -- 66 REX.W 0F 6E/7E /r */
+static int mc_x86_movq_xmm_gpr(McCtx *ctx, int xmm, int gpr, int to_xmm) {
+    uint8_t rex = 0x48;
+    if (xmm >= 8) rex |= 0x04;
+    if (gpr >= 8) rex |= 0x01;
+    if (mc_emit_u8(&ctx->code, 0x66) != 0) return -1;
+    if (mc_emit_u8(&ctx->code, rex) != 0) return -1;
+    if (mc_emit_u8(&ctx->code, 0x0F) != 0) return -1;
+    if (mc_emit_u8(&ctx->code, (uint8_t)(to_xmm ? 0x6E : 0x7E)) != 0) return -1;
+    return mc_emit_u8(&ctx->code,
+                      (uint8_t)(0xC0 | ((xmm & 7) << 3) | (gpr & 7)));
+}
+
+/* MOVD xmm, r32 (to_xmm) / MOVD r32, xmm (!to_xmm) -- 66 0F 6E/7E /r */
+static int mc_x86_movd_xmm_gpr(McCtx *ctx, int xmm, int gpr, int to_xmm) {
+    uint8_t rex = 0;
+    if (xmm >= 8) rex |= 0x04;
+    if (gpr >= 8) rex |= 0x01;
+    if (mc_emit_u8(&ctx->code, 0x66) != 0) return -1;
+    if (rex && mc_emit_u8(&ctx->code, rex) != 0) return -1;
+    if (mc_emit_u8(&ctx->code, 0x0F) != 0) return -1;
+    if (mc_emit_u8(&ctx->code, (uint8_t)(to_xmm ? 0x6E : 0x7E)) != 0) return -1;
+    return mc_emit_u8(&ctx->code,
+                      (uint8_t)(0xC0 | ((xmm & 7) << 3) | (gpr & 7)));
+}
+
+/* FADD/FSUB/FMUL/FDIV xmm_dst, xmm_src (scalar double/single) */
+static int mc_x86_fp_binop(McCtx *ctx, const char *op, int is_double, int dst, int src) {
+    uint8_t opcode;
+    if (!ctx || !op) return -1;
+    if (strcmp(op, "+") == 0) opcode = 0x58;
+    else if (strcmp(op, "-") == 0) opcode = 0x5C;
+    else if (strcmp(op, "*") == 0) opcode = 0x59;
+    else if (strcmp(op, "÷") == 0) opcode = 0x5E;
+    else return -1;
+    if (mc_emit_u8(&ctx->code, is_double ? 0xF2 : 0xF3) != 0) return -1;
+    if (mc_emit_u8(&ctx->code, 0x0F) != 0) return -1;
+    if (mc_emit_u8(&ctx->code, opcode) != 0) return -1;
+    return mc_emit_u8(&ctx->code,
+                      (uint8_t)(0xC0 | ((dst & 7) << 3) | (src & 7)));
+}
+
+/* UCOMISD/UCOMISS xmm_l, xmm_r (sets ZF/PF/CF; unordered sets all three) */
+static int mc_x86_ucomis(McCtx *ctx, int is_double, int l, int r) {
+    if (is_double && mc_emit_u8(&ctx->code, 0x66) != 0) return -1;
+    if (mc_emit_u8(&ctx->code, 0x0F) != 0) return -1;
+    if (mc_emit_u8(&ctx->code, 0x2E) != 0) return -1;
+    return mc_emit_u8(&ctx->code,
+                      (uint8_t)(0xC0 | ((l & 7) << 3) | (r & 7)));
+}
+
+/* CVTSI2SD/CVTSI2SS xmm, r64 */
+static int mc_x86_cvtsi2fp(McCtx *ctx, int is_double, int xmm, int gpr) {
+    uint8_t rex = 0x48;
+    if (xmm >= 8) rex |= 0x04;
+    if (gpr >= 8) rex |= 0x01;
+    if (mc_emit_u8(&ctx->code, is_double ? 0xF2 : 0xF3) != 0) return -1;
+    if (mc_emit_u8(&ctx->code, rex) != 0) return -1;
+    if (mc_emit_u8(&ctx->code, 0x0F) != 0) return -1;
+    if (mc_emit_u8(&ctx->code, 0x2A) != 0) return -1;
+    return mc_emit_u8(&ctx->code,
+                      (uint8_t)(0xC0 | ((xmm & 7) << 3) | (gpr & 7)));
+}
+
+/* CVTTSD2SI/CVTTSS2SI r64, xmm (round toward zero) */
+static int mc_x86_cvttp2si(McCtx *ctx, int is_double, int gpr, int xmm) {
+    uint8_t rex = 0x48;
+    if (xmm >= 8) rex |= 0x04;
+    if (gpr >= 8) rex |= 0x01;
+    if (mc_emit_u8(&ctx->code, is_double ? 0xF2 : 0xF3) != 0) return -1;
+    if (mc_emit_u8(&ctx->code, rex) != 0) return -1;
+    if (mc_emit_u8(&ctx->code, 0x0F) != 0) return -1;
+    if (mc_emit_u8(&ctx->code, 0x2C) != 0) return -1;
+    return mc_emit_u8(&ctx->code,
+                      (uint8_t)(0xC0 | ((gpr & 7) << 3) | (xmm & 7)));
+}
+
+/* CVTSS2SD / CVTSD2SS xmm_dst, xmm_src */
+static int mc_x86_fp_convert(McCtx *ctx, int to_double, int dst, int src) {
+    if (mc_emit_u8(&ctx->code, to_double ? 0xF3 : 0xF2) != 0) return -1;
+    if (mc_emit_u8(&ctx->code, 0x0F) != 0) return -1;
+    if (mc_emit_u8(&ctx->code, 0x5A) != 0) return -1;
+    return mc_emit_u8(&ctx->code,
+                      (uint8_t)(0xC0 | ((dst & 7) << 3) | (src & 7)));
+}
+
+/* Convert the integer/float value in `gpr` into XMM `xmm` as a double
+ * (is_double) or single.  Clobbers `gpr` and RDX only on the unsigned path. */
+static int mc_x86_int_to_fp(McCtx *ctx, int gpr, McScalarClass cls, int is_double, int xmm) {
+    int l_high, l_done;
+    if (!ctx) return -1;
+    if (cls == MC_SC_F64) {
+        if (mc_x86_movq_xmm_gpr(ctx, xmm, gpr, 1) != 0) return -1;
+        if (!is_double) return mc_x86_fp_convert(ctx, 0, xmm, xmm);
+        return 0;
+    }
+    if (cls == MC_SC_F32) {
+        if (mc_x86_movd_xmm_gpr(ctx, xmm, gpr, 1) != 0) return -1;
+        if (is_double) return mc_x86_fp_convert(ctx, 1, xmm, xmm);
+        return 0;
+    }
+    if (cls == MC_SC_SINT) {
+        return mc_x86_cvtsi2fp(ctx, is_double, xmm, gpr);
+    }
+    if (!is_double) {
+        /* go through double, then narrow; the unsigned fix-up is exact there */
+        if (mc_x86_int_to_fp(ctx, gpr, cls, 1, xmm) != 0) return -1;
+        return mc_x86_fp_convert(ctx, 0, xmm, xmm);
+    }
+    /* Unsigned / Bool / Unknown: CVTSI2SD is signed, so values with bit 63 set
+     * are halved (preserving the low bit) and the result is doubled. */
+    l_high = mc_new_label(ctx);
+    l_done = mc_new_label(ctx);
+    if (l_high < 0 || l_done < 0) return -1;
+    if (mc_x86_test_gpr_self(ctx, gpr) != 0) return -1;
+    if (mc_emit_x86_jcc_label(ctx, 0x08 /* JS */, l_high) != 0) return -1;
+    if (mc_x86_cvtsi2fp(ctx, 1, xmm, gpr) != 0) return -1;
+    if (mc_emit_jmp_label(ctx, l_done) != 0) return -1;
+    if (mc_bind_label(ctx, l_high) != 0) return -1;
+    /* RDX = (gpr >> 1) | (gpr & 1); gpr itself is scratch at this point. */
+    if (mc_emit_u8(&ctx->code, 0x48) != 0 || mc_emit_u8(&ctx->code, 0x89) != 0 ||
+        mc_emit_u8(&ctx->code, (uint8_t)(0xC0 | (2 << 3) | (gpr & 7))) != 0) return -1;
+    if (mc_emit_u8(&ctx->code, 0x48) != 0 || mc_emit_u8(&ctx->code, 0xD1) != 0 ||
+        mc_emit_u8(&ctx->code, 0xEA) != 0) return -1;                       /* shr rdx, 1 */
+    if (mc_emit_u8(&ctx->code, 0x48) != 0 || mc_emit_u8(&ctx->code, 0x83) != 0 ||
+        mc_emit_u8(&ctx->code, (uint8_t)(0xE0 | (gpr & 7))) != 0 ||
+        mc_emit_u8(&ctx->code, 0x01) != 0) return -1;                      /* and gpr, 1 */
+    if (mc_emit_u8(&ctx->code, 0x48) != 0 || mc_emit_u8(&ctx->code, 0x09) != 0 ||
+        mc_emit_u8(&ctx->code, (uint8_t)(0xC0 | (2 << 3) | (gpr & 7))) != 0) return -1; /* or rdx, gpr */
+    if (mc_x86_cvtsi2fp(ctx, 1, xmm, 2) != 0) return -1;
+    if (mc_x86_fp_binop(ctx, "+", 1, xmm, xmm) != 0) return -1;           /* x + x */
+    return mc_bind_label(ctx, l_done);
+}
+
+/* Convert the float in XMM `xmm` to an integer in RAX, honouring target
+ * signedness.  Values >= 2^63 take the unsigned offset path. */
+static int mc_x86_fp_to_int(McCtx *ctx, int xmm, int is_double, McScalarClass cls) {
+    int l_high, l_done;
+    if (!ctx) return -1;
+    if (cls == MC_SC_SINT) {
+        return mc_x86_cvttp2si(ctx, is_double, 0, xmm);
+    }
+    if (cls != MC_SC_UINT && cls != MC_SC_BOOL && cls != MC_SC_UNKNOWN) return -1;
+    l_high = mc_new_label(ctx);
+    l_done = mc_new_label(ctx);
+    if (l_high < 0 || l_done < 0) return -1;
+    /* XMM1 = 2^63 (double 0x43E0000000000000, float 0x5F000000) */
+    if (is_double) {
+        if (mc_emit_u8(&ctx->code, 0x48) != 0 || mc_emit_u8(&ctx->code, 0xBA) != 0 ||
+            mc_emit_u32(&ctx->code, 0x00000000u) != 0 ||
+            mc_emit_u32(&ctx->code, 0x43E00000u) != 0) return -1;   /* mov rdx, imm64 */
+        if (mc_x86_movq_xmm_gpr(ctx, 1, 2, 1) != 0) return -1;
+    } else {
+        if (mc_emit_u8(&ctx->code, 0xBA) != 0 ||
+            mc_emit_u32(&ctx->code, 0x5F000000u) != 0) return -1;   /* mov edx, 0x5F000000 */
+        if (mc_x86_movd_xmm_gpr(ctx, 1, 2, 1) != 0) return -1;
+    }
+    if (mc_x86_ucomis(ctx, is_double, xmm, 1) != 0) return -1;
+    if (mc_emit_x86_jcc_label(ctx, 0x02 /* B/C: value < 2^63 (unordered too) */, l_high) != 0) return -1;
+    /* value >= 2^63: (value - 2^63) + 0x8000... */
+    if (is_double) {
+        if (mc_x86_movq_xmm_gpr(ctx, 2, 0, 1) != 0) return -1;
+        if (mc_emit_u8(&ctx->code, 0xF2) != 0 || mc_emit_u8(&ctx->code, 0x0F) != 0 ||
+            mc_emit_u8(&ctx->code, 0x5C) != 0 ||
+            mc_emit_u8(&ctx->code, (uint8_t)(0xC0 | (2 << 3) | 1)) != 0) return -1; /* subsd xmm2,xmm1 */
+    } else {
+        if (mc_x86_movd_xmm_gpr(ctx, 2, 0, 1) != 0) return -1;
+        if (mc_emit_u8(&ctx->code, 0xF3) != 0 || mc_emit_u8(&ctx->code, 0x0F) != 0 ||
+            mc_emit_u8(&ctx->code, 0x5C) != 0 ||
+            mc_emit_u8(&ctx->code, (uint8_t)(0xC0 | (2 << 3) | 1)) != 0) return -1; /* subss xmm2,xmm1 */
+    }
+    if (mc_x86_cvttp2si(ctx, is_double, 0, 2) != 0) return -1;
+    if (mc_emit_u8(&ctx->code, 0x48) != 0 || mc_emit_u8(&ctx->code, 0xBA) != 0 ||
+        mc_emit_u32(&ctx->code, 0x00000000u) != 0 ||
+        mc_emit_u32(&ctx->code, 0x80000000u) != 0) return -1;    /* mov rdx, 0x8000000000000000 */
+    if (mc_emit_u8(&ctx->code, 0x48) != 0 || mc_emit_u8(&ctx->code, 0x01) != 0 ||
+        mc_emit_u8(&ctx->code, 0xD0) != 0) return -1;            /* add rax, rdx */
+    if (mc_emit_jmp_label(ctx, l_done) != 0) return -1;
+    if (mc_bind_label(ctx, l_high) != 0) return -1;
+    if (mc_x86_cvttp2si(ctx, is_double, 0, xmm) != 0) return -1;
+    return mc_bind_label(ctx, l_done);
+}
+
+/* Narrow (or sign/zero-extend) RAX to the width named by `type_name`. */
+static int mc_emit_x86_extend_acc_for_type(McCtx *ctx, const char *type_name, int sign) {
+    char buf[128];
+    const char *t;
+    if (!ctx || !type_name) return 0;
+    t = mc_unwrap_type_text(type_name, buf, sizeof(buf));
+    if (!t) return 0;
+    if (!mc_is_x64(ctx)) {
+        /* 16/32-bit: extend AL/AX into AX/EAX without a REX.W prefix (REX.W is
+         * an invalid prefix in 32-bit mode and would change the operand size). */
+        if (strcmp(t, "Int8") == 0 || strcmp(t, "UInt8") == 0 ||
+            strcmp(t, "i8") == 0 || strcmp(t, "u8") == 0 ||
+            strcmp(t, "Bool") == 0 || strcmp(t, "bool") == 0) {
+            return (mc_emit_u8(&ctx->code, 0x0F) ||
+                    mc_emit_u8(&ctx->code, sign ? 0xBE : 0xB6) ||
+                    mc_emit_u8(&ctx->code, 0xC0)) ? -1 : 0;
+        }
+        if (ctx->machine_bits == 32 &&
+            (strcmp(t, "Int16") == 0 || strcmp(t, "UInt16") == 0 ||
+             strcmp(t, "i16") == 0 || strcmp(t, "u16") == 0)) {
+            return (mc_emit_u8(&ctx->code, 0x0F) ||
+                    mc_emit_u8(&ctx->code, sign ? 0xBF : 0xB7) ||
+                    mc_emit_u8(&ctx->code, 0xC0)) ? -1 : 0;
+        }
+        return 0;
+    }
+    if (strcmp(t, "Int8") == 0 || strcmp(t, "UInt8") == 0 ||
+        strcmp(t, "i8") == 0 || strcmp(t, "u8") == 0 ||
+        strcmp(t, "Bool") == 0 || strcmp(t, "bool") == 0) {
+        if (sign) {
+            if (mc_emit_u8(&ctx->code, 0x48) != 0 || mc_emit_u8(&ctx->code, 0x0F) != 0 ||
+                mc_emit_u8(&ctx->code, 0xBE) != 0 || mc_emit_u8(&ctx->code, 0xC0) != 0) return -1;
+            return 0;
+        }
+        if (mc_emit_u8(&ctx->code, 0x0F) != 0 || mc_emit_u8(&ctx->code, 0xB6) != 0 ||
+            mc_emit_u8(&ctx->code, 0xC0) != 0) return -1;
+        return 0;
+    }
+    if (strcmp(t, "Int16") == 0 || strcmp(t, "UInt16") == 0 ||
+        strcmp(t, "i16") == 0 || strcmp(t, "u16") == 0) {
+        if (sign) {
+            if (mc_emit_u8(&ctx->code, 0x48) != 0 || mc_emit_u8(&ctx->code, 0x0F) != 0 ||
+                mc_emit_u8(&ctx->code, 0xBF) != 0 || mc_emit_u8(&ctx->code, 0xC0) != 0) return -1;
+            return 0;
+        }
+        if (mc_emit_u8(&ctx->code, 0x0F) != 0 || mc_emit_u8(&ctx->code, 0xB7) != 0 ||
+            mc_emit_u8(&ctx->code, 0xC0) != 0) return -1;
+        return 0;
+    }
+    if (strcmp(t, "Int32") == 0 || strcmp(t, "i32") == 0) {
+        if (mc_emit_u8(&ctx->code, 0x48) != 0 || mc_emit_u8(&ctx->code, 0x63) != 0 ||
+            mc_emit_u8(&ctx->code, 0xC0) != 0) return -1;    /* movsxd rax, eax */
+        return 0;
+    }
+    if (strcmp(t, "UInt32") == 0 || strcmp(t, "u32") == 0) {
+        if (mc_emit_u8(&ctx->code, 0x89) != 0 || mc_emit_u8(&ctx->code, 0xC0) != 0) return -1;
+        return 0;
+    }
+    return 0;
+}
+
+/* Convert the accumulator (RAX) to the named scalar type: `as` casts, typed
+ * stores and compound-assignment result coercion all funnel through here. */
+static int mc_emit_cast_acc_to_type_x86(McCtx *ctx, McScalarClass from, const char *target_type_name) {
+    char buf[128];
+    const char *t;
+    McScalarClass to;
+    if (!ctx || !target_type_name) return 0;
+    t = mc_unwrap_type_text(target_type_name, buf, sizeof(buf));
+    if (!t) return 0;
+    to = mc_scalar_class_from_type_name(t);
+    if (!mc_is_x64(ctx)) {
+        /* 16/32-bit targets: no floating point, but integer `as` casts must keep
+         * working.  Sign/zero extension into AX/EAX uses the same ModRM forms as
+         * the x64 path minus the REX.W prefix; 32/64-bit names are identity. */
+        if (to == MC_SC_F32 || to == MC_SC_F64) return -1;
+        if (to == MC_SC_BOOL) {
+            if (mc_emit_u8(&ctx->code, 0x85) != 0 || mc_emit_u8(&ctx->code, 0xC0) != 0) return -1;
+            if (mc_emit_u8(&ctx->code, 0x0F) != 0 || mc_emit_u8(&ctx->code, 0x95) != 0 ||
+                mc_emit_u8(&ctx->code, 0xC0) != 0) return -1;
+            return (mc_emit_u8(&ctx->code, 0x0F) || mc_emit_u8(&ctx->code, 0xB6) ||
+                    mc_emit_u8(&ctx->code, 0xC0)) ? -1 : 0;
+        }
+        if (to == MC_SC_SINT || to == MC_SC_UINT) {
+            int sign = (to == MC_SC_SINT);
+            if (strcmp(t, "Int8") == 0 || strcmp(t, "UInt8") == 0 ||
+                strcmp(t, "i8") == 0 || strcmp(t, "u8") == 0) {
+                if (mc_emit_u8(&ctx->code, 0x0F) != 0 ||
+                    mc_emit_u8(&ctx->code, sign ? 0xBE : 0xB6) != 0 ||
+                    mc_emit_u8(&ctx->code, 0xC0) != 0) return -1;
+                return 0;
+            }
+            if (ctx->machine_bits != 16 &&
+                (strcmp(t, "Int16") == 0 || strcmp(t, "UInt16") == 0 ||
+                 strcmp(t, "i16") == 0 || strcmp(t, "u16") == 0)) {
+                if (mc_emit_u8(&ctx->code, 0x0F) != 0 ||
+                    mc_emit_u8(&ctx->code, sign ? 0xBF : 0xB7) != 0 ||
+                    mc_emit_u8(&ctx->code, 0xC0) != 0) return -1;
+                return 0;
+            }
+            return 0;
+        }
+        return 0;
+    }
+    if (to == MC_SC_F64) {
+        if (from == MC_SC_F32) {
+            if (mc_x86_movd_xmm_gpr(ctx, 0, 0, 1) != 0) return -1;
+            if (mc_x86_fp_convert(ctx, 1, 0, 0) != 0) return -1;
+            return mc_x86_movq_xmm_gpr(ctx, 0, 0, 0);
+        }
+        if (from == MC_SC_F64) return 0;
+        if (mc_x86_int_to_fp(ctx, 0, from, 1, 0) != 0) return -1;
+        return mc_x86_movq_xmm_gpr(ctx, 0, 0, 0);
+    }
+    if (to == MC_SC_F32) {
+        if (from == MC_SC_F64) {
+            if (mc_x86_movq_xmm_gpr(ctx, 0, 0, 1) != 0) return -1;
+            if (mc_x86_fp_convert(ctx, 0, 0, 0) != 0) return -1;
+            return mc_x86_movd_xmm_gpr(ctx, 0, 0, 0);
+        }
+        if (from == MC_SC_F32) return 0;
+        if (mc_x86_int_to_fp(ctx, 0, from, 0, 0) != 0) return -1;
+        return mc_x86_movd_xmm_gpr(ctx, 0, 0, 0);
+    }
+    if (to == MC_SC_BOOL) {
+        if (from == MC_SC_F32 || from == MC_SC_F64) {
+            /* The value bits are in RAX; fp_to_int reads XMM0, so move them
+             * there first (the SINT/UINT branch below already did this). */
+            if (from == MC_SC_F64) {
+                if (mc_x86_movq_xmm_gpr(ctx, 0, 0, 1) != 0) return -1;
+            } else {
+                if (mc_x86_movd_xmm_gpr(ctx, 0, 0, 1) != 0) return -1;
+            }
+            if (mc_x86_fp_to_int(ctx, 0, from == MC_SC_F64, MC_SC_SINT) != 0) return -1;
+        }
+        if (mc_emit_u8(&ctx->code, 0x48) != 0 || mc_emit_u8(&ctx->code, 0x85) != 0 ||
+            mc_emit_u8(&ctx->code, 0xC0) != 0) return -1;    /* test rax, rax */
+        if (mc_emit_u8(&ctx->code, 0x0F) != 0 || mc_emit_u8(&ctx->code, 0x95) != 0 ||
+            mc_emit_u8(&ctx->code, 0xC0) != 0) return -1;    /* setne al */
+        if (mc_emit_u8(&ctx->code, 0x0F) != 0 || mc_emit_u8(&ctx->code, 0xB6) != 0 ||
+            mc_emit_u8(&ctx->code, 0xC0) != 0) return -1;    /* movzx eax, al */
+        return 0;
+    }
+    if (to == MC_SC_SINT || to == MC_SC_UINT) {
+        if (from == MC_SC_F32 || from == MC_SC_F64) {
+            if (mc_x86_movq_xmm_gpr(ctx, 0, 0, 1) != 0) return -1;   /* RRX.W movq works for both */
+            if (mc_x86_fp_to_int(ctx, 0, from == MC_SC_F64, to) != 0) return -1;
+        }
+        return mc_emit_x86_extend_acc_for_type(ctx, t, to == MC_SC_SINT);
+    }
+    return 0;
+}
+
+/* Binary arithmetic/logical operation on the x86 accumulator convention
+ * (left in RCX, right in RAX -> result in RAX). */
+static int mc_emit_binary_reg_op_x86(McCtx *ctx, const char *op,
+                                     McScalarClass lc, McScalarClass rc) {
+    int is_signed;
+    int lf, rf;
+    int x64;
+    if (!ctx || !op) return -1;
+    x64 = mc_is_x64(ctx);
+    lf = (lc == MC_SC_F32 || lc == MC_SC_F64);
+    rf = (rc == MC_SC_F32 || rc == MC_SC_F64);
+    if (lf || rf) {
+        int is_double = (lc == MC_SC_F64 || rc == MC_SC_F64);
+        if (!x64) return -1;   /* floating point is only implemented for x86-64 */
+        if (strcmp(op, "+") != 0 && strcmp(op, "-") != 0 &&
+            strcmp(op, "*") != 0 && strcmp(op, "÷") != 0)
+            return -1;
+        if (mc_x86_int_to_fp(ctx, 1, lc, is_double, 0) != 0) return -1;  /* left -> XMM0 */
+        if (mc_x86_int_to_fp(ctx, 0, rc, is_double, 1) != 0) return -1;  /* right -> XMM1 */
+        if (mc_x86_fp_binop(ctx, op, is_double, 0, 1) != 0) return -1;
+        return is_double ? mc_x86_movq_xmm_gpr(ctx, 0, 0, 0)
+                         : mc_x86_movd_xmm_gpr(ctx, 0, 0, 0);
+    }
+    is_signed = mc_scalar_op_signedness(lc, rc);
+    if (strcmp(op, "+") == 0) {
+        if ((x64 && mc_emit_u8(&ctx->code, 0x48) != 0) ||
+            mc_emit_u8(&ctx->code, 0x01) != 0 || mc_emit_u8(&ctx->code, 0xC1) != 0) return -1;
+        if ((x64 && mc_emit_u8(&ctx->code, 0x48) != 0) ||
+            mc_emit_u8(&ctx->code, 0x89) != 0 || mc_emit_u8(&ctx->code, 0xC8) != 0) return -1;
+        return 0;
+    }
+    if (strcmp(op, "-") == 0) {
+        if ((x64 && mc_emit_u8(&ctx->code, 0x48) != 0) ||
+            mc_emit_u8(&ctx->code, 0x29) != 0 || mc_emit_u8(&ctx->code, 0xC1) != 0) return -1;
+        if ((x64 && mc_emit_u8(&ctx->code, 0x48) != 0) ||
+            mc_emit_u8(&ctx->code, 0x89) != 0 || mc_emit_u8(&ctx->code, 0xC8) != 0) return -1;
+        return 0;
+    }
+    if (strcmp(op, "*") == 0) {
+        if ((x64 && mc_emit_u8(&ctx->code, 0x48) != 0) ||
+            mc_emit_u8(&ctx->code, 0x0F) != 0 || mc_emit_u8(&ctx->code, 0xAF) != 0 ||
+            mc_emit_u8(&ctx->code, 0xC8) != 0) return -1;
+        if ((x64 && mc_emit_u8(&ctx->code, 0x48) != 0) ||
+            mc_emit_u8(&ctx->code, 0x89) != 0 || mc_emit_u8(&ctx->code, 0xC8) != 0) return -1;
+        return 0;
+    }
+    if (strcmp(op, "÷") == 0 || strcmp(op, "%") == 0) {
+        if (x64) {
+            if (mc_emit_u8(&ctx->code, 0x50) != 0) return -1;                 /* push rax (divisor) */
+            if (mc_emit_u8(&ctx->code, 0x48) != 0 || mc_emit_u8(&ctx->code, 0x89) != 0 ||
+                mc_emit_u8(&ctx->code, 0xC8) != 0) return -1;                 /* mov rax, rcx */
+            if (is_signed) {
+                if (mc_emit_u8(&ctx->code, 0x48) != 0 || mc_emit_u8(&ctx->code, 0x99) != 0) return -1; /* cqo */
+                if (mc_emit_u8(&ctx->code, 0x48) != 0 || mc_emit_u8(&ctx->code, 0xF7) != 0 ||
+                    mc_emit_u8(&ctx->code, 0x3C) != 0 || mc_emit_u8(&ctx->code, 0x24) != 0) return -1; /* idiv [rsp] */
+            } else {
+                if (mc_emit_u8(&ctx->code, 0x31) != 0 || mc_emit_u8(&ctx->code, 0xD2) != 0) return -1; /* xor edx,edx */
+                if (mc_emit_u8(&ctx->code, 0x48) != 0 || mc_emit_u8(&ctx->code, 0xF7) != 0 ||
+                    mc_emit_u8(&ctx->code, 0x34) != 0 || mc_emit_u8(&ctx->code, 0x24) != 0) return -1; /* div [rsp] */
+            }
+            if (mc_emit_u8(&ctx->code, 0x48) != 0 || mc_emit_u8(&ctx->code, 0x83) != 0 ||
+                mc_emit_u8(&ctx->code, 0xC4) != 0 || mc_emit_u8(&ctx->code, 0x08) != 0) return -1;     /* add rsp,8 */
+            if (strcmp(op, "%") == 0) {
+                if (mc_emit_u8(&ctx->code, 0x48) != 0 || mc_emit_u8(&ctx->code, 0x89) != 0 ||
+                    mc_emit_u8(&ctx->code, 0xD0) != 0) return -1;             /* mov rax, rdx */
+            }
+            return 0;
+        }
+        /* 16/32-bit: divisor in BX/EBX, dividend in AX/EAX (see the historical
+         * sequence).  Signedness is still type-directed. */
+        if (mc_emit_u8(&ctx->code, 0x89) != 0 || mc_emit_u8(&ctx->code, 0xC3) != 0) return -1; /* mov bx/ebx, ax/eax */
+        if (mc_emit_u8(&ctx->code, 0x89) != 0 || mc_emit_u8(&ctx->code, 0xC8) != 0) return -1; /* mov ax/eax, cx/ecx */
+        if (is_signed) {
+            if (mc_emit_u8(&ctx->code, 0x99) != 0) return -1;                 /* cwd/cdq */
+        } else {
+            if (mc_emit_u8(&ctx->code, 0x31) != 0 || mc_emit_u8(&ctx->code, 0xD2) != 0) return -1; /* xor dx/edx,dx/edx */
+        }
+        if (mc_emit_u8(&ctx->code, 0xF7) != 0 ||
+            mc_emit_u8(&ctx->code, is_signed ? 0xFB : 0xF3) != 0) return -1;  /* idiv/div bx/ebx */
+        if (strcmp(op, "%") == 0) {
+            if (mc_emit_u8(&ctx->code, 0x89) != 0 ||
+                mc_emit_u8(&ctx->code, 0xD0) != 0) return -1;                 /* mov ax/eax, dx/edx */
+        }
+        return 0;
+    }
+    if (strcmp(op, "&") == 0 || strcmp(op, "|") == 0 || strcmp(op, "^") == 0) {
+        uint8_t opcode = (strcmp(op, "&") == 0) ? 0x21 : (strcmp(op, "|") == 0 ? 0x09 : 0x31);
+        if ((x64 && mc_emit_u8(&ctx->code, 0x48) != 0) ||
+            mc_emit_u8(&ctx->code, opcode) != 0 || mc_emit_u8(&ctx->code, 0xC1) != 0) return -1;
+        if ((x64 && mc_emit_u8(&ctx->code, 0x48) != 0) ||
+            mc_emit_u8(&ctx->code, 0x89) != 0 || mc_emit_u8(&ctx->code, 0xC8) != 0) return -1;
+        return 0;
+    }
+    if (strcmp(op, "<<") == 0 || strcmp(op, ">>") == 0) {
+        /* xchg ax/eax/rax, cx/ecx/rcx -> AX = left, CL = count */
+        if ((x64 && mc_emit_u8(&ctx->code, 0x48) != 0) ||
+            mc_emit_u8(&ctx->code, 0x91) != 0) return -1;
+        if ((x64 && mc_emit_u8(&ctx->code, 0x48) != 0) ||
+            mc_emit_u8(&ctx->code, 0xD3) != 0) return -1;
+        if (strcmp(op, "<<") == 0) return mc_emit_u8(&ctx->code, 0xE0);       /* shl */
+        if (lc == MC_SC_SINT) return mc_emit_u8(&ctx->code, 0xF8);            /* sar */
+        return mc_emit_u8(&ctx->code, 0xE8);                                  /* shr */
+    }
+    return -1;
+}
+
+/* ============================================================================
+ * Runtime floating-point printing (x86-64).
+ *
+ * A float value is printed with a deterministic, locale-free format shared with
+ * the compile-time formatter (`mc_format_double_c`):
+ *
+ *   0 / -0                       zero, with the sign of negative zero
+ *   nan / -nan, inf / -inf       IEEE-754 specials
+ *   1.5, 0.25, 123456.789        fixed point, 6 fraction digits, trailing zeros
+ *                                trimmed, for 1e-6 <= |x| < 1e18
+ *   1.234568e+18, 1e-07          scientific otherwise (normalised mantissa,
+ *                                at least two exponent digits)
+ *
+ * Input: RAX = the IEEE-754 bit pattern of a binary64.  The string is built in a
+ * 96-byte stack frame (buffer [0,64), ip at 64, frac at 72, exp at 80, sci flag
+ * at 88) and handed to the active print mode.  Only RAX/RCX/RDX/RSI/RDI/XMM0-2
+ * are touched -- never an ICC extended register.
+ * ========================================================================== */
+static int mc_emit_print_cstr_x86(McCtx *ctx, McPrintMode mode) {
+    if (!ctx) return -1;
+    if (mode == MC_PRINT_MODE_UEFI) return -1;
+    if (mc_emit_strlen_rdi_to_rsi(ctx) != 0) return -1;
+    if (mode == MC_PRINT_MODE_EXE_PORTAL) return mc_emit_exe_portal_print_call(ctx);
+    if (mode == MC_PRINT_MODE_WSYS_DBGPRINT) {
+        if (mc_emit_u8(&ctx->code, 0x48) != 0 || mc_emit_u8(&ctx->code, 0x89) != 0 ||
+            mc_emit_u8(&ctx->code, 0xF1) != 0) return -1;   /* mov rcx, rsi */
+        if (mc_emit_u8(&ctx->code, 0x48) != 0 || mc_emit_u8(&ctx->code, 0x83) != 0 ||
+            mc_emit_u8(&ctx->code, 0xEC) != 0 || mc_emit_u8(&ctx->code, 0x20) != 0) return -1;
+        if (mc_emit_u8(&ctx->code, 0x48) != 0 || mc_emit_u8(&ctx->code, 0x8B) != 0 ||
+            mc_emit_u8(&ctx->code, 0x05) != 0 ||
+            mc_emit_u32(&ctx->code, WSYS_IAT_MARK_DBGPRINT) != 0) return -1;
+        if (mc_emit_u8(&ctx->code, 0xFF) != 0 || mc_emit_u8(&ctx->code, 0xD0) != 0) return -1;
+        return mc_emit_u8(&ctx->code, 0x48) || mc_emit_u8(&ctx->code, 0x83) ||
+               mc_emit_u8(&ctx->code, 0xC4) || mc_emit_u8(&ctx->code, 0x20) ? -1 : 0;
+    }
+    if (mode == MC_PRINT_MODE_RAW) return mc_emit_raw_print_call(ctx);
+    return mc_emit_syscall_print_call(ctx);
+}
+
+static int mc_emit_print_double_x86(McCtx *ctx, McPrintMode mode) {
+    int l_special, l_zero, l_finite, l_abs_done, l_sci, l_loop_big, l_check_small;
+    int l_sci_ready, l_do_fixed, l_find_div, l_write_ip, l_ip_done, l_frac_loop, l_no_carry;
+    int l_trim, l_trim_done, l_trim_dot, l_exp_pos, l_exp_abs, l_exp_loop;
+    int l_exp_copy, l_exp_copy_loop, l_exp_done, l_nul, l_done, l_inf, l_inf_neg, l_nan;
+    if (!ctx || !mc_is_x64(ctx)) return -1;
+    if (mode == MC_PRINT_MODE_UEFI) return -1;
+    l_special = mc_new_label(ctx); l_zero = mc_new_label(ctx); l_finite = mc_new_label(ctx);
+    l_abs_done = mc_new_label(ctx); l_sci = mc_new_label(ctx); l_loop_big = mc_new_label(ctx);
+    l_check_small = mc_new_label(ctx); l_sci_ready = mc_new_label(ctx); l_do_fixed = mc_new_label(ctx);
+    l_find_div = mc_new_label(ctx); l_write_ip = mc_new_label(ctx); l_ip_done = mc_new_label(ctx);
+    l_frac_loop = mc_new_label(ctx); l_no_carry = mc_new_label(ctx); l_trim = mc_new_label(ctx);
+    l_trim_done = mc_new_label(ctx); l_trim_dot = mc_new_label(ctx);
+    l_exp_pos = mc_new_label(ctx); l_exp_abs = mc_new_label(ctx); l_exp_loop = mc_new_label(ctx);
+    l_exp_copy = mc_new_label(ctx); l_exp_copy_loop = mc_new_label(ctx); l_exp_done = mc_new_label(ctx);
+    l_nul = mc_new_label(ctx); l_done = mc_new_label(ctx); l_inf = mc_new_label(ctx);
+    l_inf_neg = mc_new_label(ctx); l_nan = mc_new_label(ctx);
+    if (l_nan < 0 || l_inf_neg < 0 || l_done < 0) return -1;
+
+    /* exponent field == 0x7FF ? */
+    if (mc_emit_u8(&ctx->code, 0x48) != 0 || mc_emit_u8(&ctx->code, 0x89) != 0 ||
+        mc_emit_u8(&ctx->code, 0xC1) != 0) return -1;                 /* mov rcx, rax */
+    if (mc_emit_u8(&ctx->code, 0x48) != 0 || mc_emit_u8(&ctx->code, 0xC1) != 0 ||
+        mc_emit_u8(&ctx->code, 0xE9) != 0 || mc_emit_u8(&ctx->code, 52) != 0) return -1;
+    if (mc_emit_u8(&ctx->code, 0x81) != 0 || mc_emit_u8(&ctx->code, 0xE1) != 0 ||
+        mc_emit_u32(&ctx->code, 0x7FF) != 0) return -1;               /* and ecx, 0x7FF */
+    if (mc_emit_u8(&ctx->code, 0x81) != 0 || mc_emit_u8(&ctx->code, 0xF9) != 0 ||
+        mc_emit_u32(&ctx->code, 0x7FF) != 0) return -1;               /* cmp ecx, 0x7FF */
+    if (mc_emit_x86_jcc_label(ctx, 0x04 /* JE */, l_special) != 0) return -1;
+    /* |bits| == 0 ? */
+    if (mc_emit_u8(&ctx->code, 0x48) != 0 || mc_emit_u8(&ctx->code, 0xB9) != 0 ||
+        mc_emit_u32(&ctx->code, 0xFFFFFFFFu) != 0 ||
+        mc_emit_u32(&ctx->code, 0x7FFFFFFFu) != 0) return -1;         /* mov rcx, 0x7FFF... */
+    if (mc_emit_u8(&ctx->code, 0x48) != 0 || mc_emit_u8(&ctx->code, 0x85) != 0 ||
+        mc_emit_u8(&ctx->code, 0xC1) != 0) return -1;                 /* test rcx, rax */
+    if (mc_emit_x86_jcc_label(ctx, 0x04 /* JE */, l_zero) != 0) return -1;
+    if (mc_emit_jmp_label(ctx, l_finite) != 0) return -1;
+
+    /* --- specials ------------------------------------------------------- */
+    if (mc_bind_label(ctx, l_special) != 0) return -1;
+    if (mc_emit_u8(&ctx->code, 0x48) != 0 || mc_emit_u8(&ctx->code, 0x89) != 0 ||
+        mc_emit_u8(&ctx->code, 0xC1) != 0) return -1;                 /* mov rcx, rax */
+    if (mc_emit_u8(&ctx->code, 0x48) != 0 || mc_emit_u8(&ctx->code, 0xC1) != 0 ||
+        mc_emit_u8(&ctx->code, 0xE1) != 0 || mc_emit_u8(&ctx->code, 12) != 0) return -1; /* shl rcx,12 */
+    if (mc_emit_u8(&ctx->code, 0x48) != 0 || mc_emit_u8(&ctx->code, 0x85) != 0 ||
+        mc_emit_u8(&ctx->code, 0xC9) != 0) return -1;                 /* test rcx, rcx */
+    if (mc_emit_x86_jcc_label(ctx, 0x04 /* JE */, l_inf) != 0) return -1;
+    /* NaN: sign ? "-nan" : "nan" */
+    if (mc_emit_u8(&ctx->code, 0x48) != 0 || mc_emit_u8(&ctx->code, 0x85) != 0 ||
+        mc_emit_u8(&ctx->code, 0xC0) != 0) return -1;                 /* test rax, rax */
+    if (mc_emit_x86_jcc_label(ctx, 0x08 /* JS */, l_nan) != 0) return -1;
+    if (mc_emit_print_text(ctx, mode, "nan") != 0) return -1;
+    if (mc_emit_jmp_label(ctx, l_done) != 0) return -1;
+    if (mc_bind_label(ctx, l_nan) != 0) return -1;
+    if (mc_emit_print_text(ctx, mode, "-nan") != 0) return -1;
+    if (mc_emit_jmp_label(ctx, l_done) != 0) return -1;
+    /* inf */
+    if (mc_bind_label(ctx, l_inf) != 0) return -1;
+    if (mc_emit_u8(&ctx->code, 0x48) != 0 || mc_emit_u8(&ctx->code, 0x85) != 0 ||
+        mc_emit_u8(&ctx->code, 0xC0) != 0) return -1;
+    if (mc_emit_x86_jcc_label(ctx, 0x08 /* JS */, l_inf_neg) != 0) return -1;
+    if (mc_emit_print_text(ctx, mode, "inf") != 0) return -1;
+    if (mc_emit_jmp_label(ctx, l_done) != 0) return -1;
+    if (mc_bind_label(ctx, l_inf_neg) != 0) return -1;
+    if (mc_emit_print_text(ctx, mode, "-inf") != 0) return -1;
+    if (mc_emit_jmp_label(ctx, l_done) != 0) return -1;
+
+    /* --- zero ----------------------------------------------------------- */
+    if (mc_bind_label(ctx, l_zero) != 0) return -1;
+    if (mc_emit_u8(&ctx->code, 0x48) != 0 || mc_emit_u8(&ctx->code, 0x85) != 0 ||
+        mc_emit_u8(&ctx->code, 0xC0) != 0) return -1;
+    {
+        int l_negzero = mc_new_label(ctx);
+        if (l_negzero < 0) return -1;
+        if (mc_emit_x86_jcc_label(ctx, 0x08 /* JS */, l_negzero) != 0) return -1;
+        if (mc_emit_print_text(ctx, mode, "0") != 0) return -1;
+        if (mc_emit_jmp_label(ctx, l_done) != 0) return -1;
+        if (mc_bind_label(ctx, l_negzero) != 0) return -1;
+        if (mc_emit_print_text(ctx, mode, "-0") != 0) return -1;
+        if (mc_emit_jmp_label(ctx, l_done) != 0) return -1;
+    }
+
+    /* --- finite, non-zero ---------------------------------------------- */
+    if (mc_bind_label(ctx, l_finite) != 0) return -1;
+    if (mc_emit_u8(&ctx->code, 0x48) != 0 || mc_emit_u8(&ctx->code, 0x83) != 0 ||
+        mc_emit_u8(&ctx->code, 0xEC) != 0 || mc_emit_u8(&ctx->code, 0x60) != 0) return -1; /* sub rsp,96 */
+    if (mc_emit_u8(&ctx->code, 0x48) != 0 || mc_emit_u8(&ctx->code, 0x89) != 0 ||
+        mc_emit_u8(&ctx->code, 0xE7) != 0) return -1;                 /* mov rdi, rsp */
+    /* sign */
+    if (mc_emit_u8(&ctx->code, 0x48) != 0 || mc_emit_u8(&ctx->code, 0x85) != 0 ||
+        mc_emit_u8(&ctx->code, 0xC0) != 0) return -1;                 /* test rax, rax */
+    if (mc_emit_x86_jcc_label(ctx, 0x09 /* JNS */, l_abs_done) != 0) return -1;
+    if (mc_emit_u8(&ctx->code, 0xC6) != 0 || mc_emit_u8(&ctx->code, 0x07) != 0 ||
+        mc_emit_u8(&ctx->code, '-') != 0) return -1;                  /* mov byte [rdi], '-' */
+    if (mc_emit_u8(&ctx->code, 0x48) != 0 || mc_emit_u8(&ctx->code, 0xFF) != 0 ||
+        mc_emit_u8(&ctx->code, 0xC7) != 0) return -1;                 /* inc rdi */
+    if (mc_bind_label(ctx, l_abs_done) != 0) return -1;
+    /* XMM0 = |bits| */
+    if (mc_emit_u8(&ctx->code, 0x48) != 0 || mc_emit_u8(&ctx->code, 0xB9) != 0 ||
+        mc_emit_u32(&ctx->code, 0xFFFFFFFFu) != 0 ||
+        mc_emit_u32(&ctx->code, 0x7FFFFFFFu) != 0) return -1;         /* mov rcx, 0x7FFF... */
+    if (mc_emit_u8(&ctx->code, 0x48) != 0 || mc_emit_u8(&ctx->code, 0x21) != 0 ||
+        mc_emit_u8(&ctx->code, 0xC1) != 0) return -1;                 /* and rcx, rax */
+    if (mc_x86_movq_xmm_gpr(ctx, 0, 1, 1) != 0) return -1;
+    /* |x| < 1e-6 ? */
+    if (mc_emit_u8(&ctx->code, 0x48) != 0 || mc_emit_u8(&ctx->code, 0xB8) != 0 ||
+        mc_emit_u32(&ctx->code, 0xA0B5ED8Du) != 0 ||
+        mc_emit_u32(&ctx->code, 0x3EB0C6F7u) != 0) return -1;
+    if (mc_x86_movq_xmm_gpr(ctx, 1, 0, 1) != 0) return -1;
+    if (mc_x86_ucomis(ctx, 1, 0, 1) != 0) return -1;
+    if (mc_emit_x86_jcc_label(ctx, 0x02 /* JB */, l_sci) != 0) return -1;
+    /* |x| >= 1e18 ? */
+    if (mc_emit_u8(&ctx->code, 0x48) != 0 || mc_emit_u8(&ctx->code, 0xB8) != 0 ||
+        mc_emit_u32(&ctx->code, 0x674EC800u) != 0 ||
+        mc_emit_u32(&ctx->code, 0x43ABC16Du) != 0) return -1;
+    if (mc_x86_movq_xmm_gpr(ctx, 1, 0, 1) != 0) return -1;
+    if (mc_x86_ucomis(ctx, 1, 0, 1) != 0) return -1;
+    if (mc_emit_x86_jcc_label(ctx, 0x03 /* JAE */, l_sci) != 0) return -1;
+    /* fixed: sci flag = 0 */
+    if (mc_emit_u8(&ctx->code, 0x48) != 0 || mc_emit_u8(&ctx->code, 0xC7) != 0 ||
+        mc_emit_u8(&ctx->code, 0x44) != 0 || mc_emit_u8(&ctx->code, 0x24) != 0 ||
+        mc_emit_u8(&ctx->code, 88) != 0 || mc_emit_u32(&ctx->code, 0) != 0) return -1;
+    if (mc_emit_jmp_label(ctx, l_do_fixed) != 0) return -1;
+
+    /* scientific: normalise to [1,10) and record the exponent in RSI */
+    if (mc_bind_label(ctx, l_sci) != 0) return -1;
+    if (mc_emit_u8(&ctx->code, 0x31) != 0 || mc_emit_u8(&ctx->code, 0xF6) != 0) return -1; /* xor esi,esi */
+    if (mc_bind_label(ctx, l_loop_big) != 0) return -1;
+    if (mc_emit_u8(&ctx->code, 0x48) != 0 || mc_emit_u8(&ctx->code, 0xB8) != 0 ||
+        mc_emit_u32(&ctx->code, 0x00000000u) != 0 ||
+        mc_emit_u32(&ctx->code, 0x40240000u) != 0) return -1;         /* mov rax, 10.0 */
+    if (mc_x86_movq_xmm_gpr(ctx, 1, 0, 1) != 0) return -1;
+    if (mc_x86_ucomis(ctx, 1, 0, 1) != 0) return -1;
+    if (mc_emit_x86_jcc_label(ctx, 0x02 /* JB */, l_check_small) != 0) return -1;
+    if (mc_emit_u8(&ctx->code, 0xF2) != 0 || mc_emit_u8(&ctx->code, 0x0F) != 0 ||
+        mc_emit_u8(&ctx->code, 0x5E) != 0 || mc_emit_u8(&ctx->code, 0xC1) != 0) return -1; /* divsd */
+    if (mc_emit_u8(&ctx->code, 0x48) != 0 || mc_emit_u8(&ctx->code, 0xFF) != 0 ||
+        mc_emit_u8(&ctx->code, 0xC6) != 0) return -1;                 /* inc rsi */
+    if (mc_emit_jmp_label(ctx, l_loop_big) != 0) return -1;
+    if (mc_bind_label(ctx, l_check_small) != 0) return -1;
+    if (mc_emit_u8(&ctx->code, 0x48) != 0 || mc_emit_u8(&ctx->code, 0xB8) != 0 ||
+        mc_emit_u32(&ctx->code, 0x00000000u) != 0 ||
+        mc_emit_u32(&ctx->code, 0x3FF00000u) != 0) return -1;         /* mov rax, 1.0 */
+    if (mc_x86_movq_xmm_gpr(ctx, 1, 0, 1) != 0) return -1;
+    if (mc_x86_ucomis(ctx, 1, 0, 1) != 0) return -1;
+    if (mc_emit_x86_jcc_label(ctx, 0x03 /* JAE */, l_sci_ready) != 0) return -1;
+    if (mc_emit_u8(&ctx->code, 0xF2) != 0 || mc_emit_u8(&ctx->code, 0x0F) != 0 ||
+        mc_emit_u8(&ctx->code, 0x59) != 0 || mc_emit_u8(&ctx->code, 0xC1) != 0) return -1; /* mulsd */
+    if (mc_emit_u8(&ctx->code, 0x48) != 0 || mc_emit_u8(&ctx->code, 0xFF) != 0 ||
+        mc_emit_u8(&ctx->code, 0xCE) != 0) return -1;                 /* dec rsi */
+    if (mc_emit_jmp_label(ctx, l_check_small) != 0) return -1;
+    if (mc_bind_label(ctx, l_sci_ready) != 0) return -1;
+    if (mc_emit_u8(&ctx->code, 0x48) != 0 || mc_emit_u8(&ctx->code, 0x89) != 0 ||
+        mc_emit_u8(&ctx->code, 0x74) != 0 || mc_emit_u8(&ctx->code, 0x24) != 0 ||
+        mc_emit_u8(&ctx->code, 80) != 0) return -1;                   /* mov [rsp+80], rsi */
+    if (mc_emit_u8(&ctx->code, 0x48) != 0 || mc_emit_u8(&ctx->code, 0xC7) != 0 ||
+        mc_emit_u8(&ctx->code, 0x44) != 0 || mc_emit_u8(&ctx->code, 0x24) != 0 ||
+        mc_emit_u8(&ctx->code, 88) != 0 || mc_emit_u32(&ctx->code, 1) != 0) return -1;
+
+    /* --- fixed formatting of XMM0 (< 1e18, >= 1e-6 or normalised) ------- */
+    if (mc_bind_label(ctx, l_do_fixed) != 0) return -1;
+    if (mc_emit_u8(&ctx->code, 0xF2) != 0 || mc_emit_u8(&ctx->code, 0x48) != 0 ||
+        mc_emit_u8(&ctx->code, 0x0F) != 0 || mc_emit_u8(&ctx->code, 0x2C) != 0 ||
+        mc_emit_u8(&ctx->code, 0xC0) != 0) return -1;                 /* cvttsd2si rax,xmm0 */
+    if (mc_emit_u8(&ctx->code, 0x48) != 0 || mc_emit_u8(&ctx->code, 0x89) != 0 ||
+        mc_emit_u8(&ctx->code, 0x44) != 0 || mc_emit_u8(&ctx->code, 0x24) != 0 ||
+        mc_emit_u8(&ctx->code, 64) != 0) return -1;                   /* mov [rsp+64], rax */
+    if (mc_emit_u8(&ctx->code, 0xF2) != 0 || mc_emit_u8(&ctx->code, 0x48) != 0 ||
+        mc_emit_u8(&ctx->code, 0x0F) != 0 || mc_emit_u8(&ctx->code, 0x2A) != 0 ||
+        mc_emit_u8(&ctx->code, 0xC8) != 0) return -1;                 /* cvtsi2sd xmm1,rax */
+    if (mc_emit_u8(&ctx->code, 0xF2) != 0 || mc_emit_u8(&ctx->code, 0x0F) != 0 ||
+        mc_emit_u8(&ctx->code, 0x5C) != 0 || mc_emit_u8(&ctx->code, 0xC1) != 0) return -1; /* subsd */
+    if (mc_emit_u8(&ctx->code, 0x48) != 0 || mc_emit_u8(&ctx->code, 0xBA) != 0 ||
+        mc_emit_u32(&ctx->code, 0x00000000u) != 0 ||
+        mc_emit_u32(&ctx->code, 0x412E8480u) != 0) return -1;         /* mov rdx, 1e6 */
+    if (mc_x86_movq_xmm_gpr(ctx, 2, 2, 1) != 0) return -1;
+    /* the multiply must scale the FRACTION in XMM0 by 1e6 */
+    if (mc_emit_u8(&ctx->code, 0xF2) != 0 || mc_emit_u8(&ctx->code, 0x0F) != 0 ||
+        mc_emit_u8(&ctx->code, 0x59) != 0 || mc_emit_u8(&ctx->code, 0xC2) != 0) return -1; /* mulsd xmm0,xmm2 */
+    if (mc_emit_u8(&ctx->code, 0xF2) != 0 || mc_emit_u8(&ctx->code, 0x48) != 0 ||
+        mc_emit_u8(&ctx->code, 0x0F) != 0 || mc_emit_u8(&ctx->code, 0x2D) != 0 ||
+        mc_emit_u8(&ctx->code, 0xC0) != 0) return -1;                 /* cvtsd2si rax,xmm0 */
+    if (mc_emit_u8(&ctx->code, 0x48) != 0 || mc_emit_u8(&ctx->code, 0x3D) != 0 ||
+        mc_emit_u32(&ctx->code, 1000000) != 0) return -1;             /* cmp rax, 1000000 */
+    if (mc_emit_x86_jcc_label(ctx, 0x02 /* JB */, l_no_carry) != 0) return -1;
+    if (mc_emit_u8(&ctx->code, 0x48) != 0 || mc_emit_u8(&ctx->code, 0x2D) != 0 ||
+        mc_emit_u32(&ctx->code, 1000000) != 0) return -1;             /* sub rax, 1000000 */
+    if (mc_emit_u8(&ctx->code, 0x48) != 0 || mc_emit_u8(&ctx->code, 0x83) != 0 ||
+        mc_emit_u8(&ctx->code, 0x44) != 0 || mc_emit_u8(&ctx->code, 0x24) != 0 ||
+        mc_emit_u8(&ctx->code, 64) != 0 || mc_emit_u8(&ctx->code, 0x01) != 0) return -1;
+    if (mc_bind_label(ctx, l_no_carry) != 0) return -1;
+    if (mc_emit_u8(&ctx->code, 0x48) != 0 || mc_emit_u8(&ctx->code, 0x89) != 0 ||
+        mc_emit_u8(&ctx->code, 0x44) != 0 || mc_emit_u8(&ctx->code, 0x24) != 0 ||
+        mc_emit_u8(&ctx->code, 72) != 0) return -1;                   /* mov [rsp+72], rax */
+
+    /* integer part: find the highest power of ten, then write digits forward */
+    if (mc_emit_u8(&ctx->code, 0x48) != 0 || mc_emit_u8(&ctx->code, 0xC7) != 0 ||
+        mc_emit_u8(&ctx->code, 0xC1) != 0 || mc_emit_u32(&ctx->code, 1) != 0) return -1; /* mov rcx,1 */
+    if (mc_bind_label(ctx, l_find_div) != 0) return -1;
+    if (mc_emit_u8(&ctx->code, 0x48) != 0 || mc_emit_u8(&ctx->code, 0x8B) != 0 ||
+        mc_emit_u8(&ctx->code, 0x44) != 0 || mc_emit_u8(&ctx->code, 0x24) != 0 ||
+        mc_emit_u8(&ctx->code, 64) != 0) return -1;                   /* mov rax,[rsp+64] */
+    if (mc_emit_u8(&ctx->code, 0x31) != 0 || mc_emit_u8(&ctx->code, 0xD2) != 0) return -1;
+    if (mc_emit_u8(&ctx->code, 0x48) != 0 || mc_emit_u8(&ctx->code, 0xF7) != 0 ||
+        mc_emit_u8(&ctx->code, 0xF1) != 0) return -1;                 /* div rcx */
+    if (mc_emit_u8(&ctx->code, 0x48) != 0 || mc_emit_u8(&ctx->code, 0x83) != 0 ||
+        mc_emit_u8(&ctx->code, 0xF8) != 0 || mc_emit_u8(&ctx->code, 10) != 0) return -1; /* cmp rax,10 */
+    if (mc_emit_x86_jcc_label(ctx, 0x02 /* JB */, l_write_ip) != 0) return -1;
+    if (mc_emit_u8(&ctx->code, 0x48) != 0 || mc_emit_u8(&ctx->code, 0x6B) != 0 ||
+        mc_emit_u8(&ctx->code, 0xC9) != 0 || mc_emit_u8(&ctx->code, 10) != 0) return -1; /* imul rcx,rcx,10 */
+    if (mc_emit_jmp_label(ctx, l_find_div) != 0) return -1;
+    if (mc_bind_label(ctx, l_write_ip) != 0) return -1;
+    if (mc_emit_u8(&ctx->code, 0x48) != 0 || mc_emit_u8(&ctx->code, 0x8B) != 0 ||
+        mc_emit_u8(&ctx->code, 0x44) != 0 || mc_emit_u8(&ctx->code, 0x24) != 0 ||
+        mc_emit_u8(&ctx->code, 64) != 0) return -1;
+    if (mc_emit_u8(&ctx->code, 0x31) != 0 || mc_emit_u8(&ctx->code, 0xD2) != 0) return -1;
+    if (mc_emit_u8(&ctx->code, 0x48) != 0 || mc_emit_u8(&ctx->code, 0xF7) != 0 ||
+        mc_emit_u8(&ctx->code, 0xF1) != 0) return -1;                 /* div rcx -> digit in rax */
+    if (mc_emit_u8(&ctx->code, 0x04) != 0 || mc_emit_u8(&ctx->code, '0') != 0) return -1; /* add al,'0' */
+    if (mc_emit_u8(&ctx->code, 0x88) != 0 || mc_emit_u8(&ctx->code, 0x07) != 0) return -1; /* mov [rdi],al */
+    if (mc_emit_u8(&ctx->code, 0x48) != 0 || mc_emit_u8(&ctx->code, 0xFF) != 0 ||
+        mc_emit_u8(&ctx->code, 0xC7) != 0) return -1;                 /* inc rdi */
+    if (mc_emit_u8(&ctx->code, 0x48) != 0 || mc_emit_u8(&ctx->code, 0x89) != 0 ||
+        mc_emit_u8(&ctx->code, 0x54) != 0 || mc_emit_u8(&ctx->code, 0x24) != 0 ||
+        mc_emit_u8(&ctx->code, 64) != 0) return -1;                   /* mov [rsp+64], rdx */
+    if (mc_emit_u8(&ctx->code, 0x48) != 0 || mc_emit_u8(&ctx->code, 0x83) != 0 ||
+        mc_emit_u8(&ctx->code, 0xF9) != 0 || mc_emit_u8(&ctx->code, 1) != 0) return -1; /* cmp rcx,1 */
+    if (mc_emit_x86_jcc_label(ctx, 0x04 /* JE */, l_ip_done) != 0) return -1;
+    if (mc_emit_u8(&ctx->code, 0x48) != 0 || mc_emit_u8(&ctx->code, 0x89) != 0 ||
+        mc_emit_u8(&ctx->code, 0xC8) != 0) return -1;                 /* mov rax, rcx */
+    if (mc_emit_u8(&ctx->code, 0x31) != 0 || mc_emit_u8(&ctx->code, 0xD2) != 0) return -1;
+    if (mc_emit_u8(&ctx->code, 0xB9) != 0 || mc_emit_u32(&ctx->code, 10) != 0) return -1; /* mov ecx,10 */
+    if (mc_emit_u8(&ctx->code, 0x48) != 0 || mc_emit_u8(&ctx->code, 0xF7) != 0 ||
+        mc_emit_u8(&ctx->code, 0xF1) != 0) return -1;                 /* div rcx */
+    if (mc_emit_u8(&ctx->code, 0x48) != 0 || mc_emit_u8(&ctx->code, 0x89) != 0 ||
+        mc_emit_u8(&ctx->code, 0xC1) != 0) return -1;                 /* mov rcx, rax */
+    if (mc_emit_jmp_label(ctx, l_write_ip) != 0) return -1;
+
+    if (mc_bind_label(ctx, l_ip_done) != 0) return -1;
+    if (mc_emit_u8(&ctx->code, 0xC6) != 0 || mc_emit_u8(&ctx->code, 0x07) != 0 ||
+        mc_emit_u8(&ctx->code, '.') != 0) return -1;
+    if (mc_emit_u8(&ctx->code, 0x48) != 0 || mc_emit_u8(&ctx->code, 0xFF) != 0 ||
+        mc_emit_u8(&ctx->code, 0xC7) != 0) return -1;
+    if (mc_emit_u8(&ctx->code, 0xBE) != 0 || mc_emit_u32(&ctx->code, 6) != 0) return -1;   /* mov esi,6 */
+    if (mc_emit_u8(&ctx->code, 0xB9) != 0 || mc_emit_u32(&ctx->code, 100000) != 0) return -1;
+    if (mc_bind_label(ctx, l_frac_loop) != 0) return -1;
+    if (mc_emit_u8(&ctx->code, 0x48) != 0 || mc_emit_u8(&ctx->code, 0x8B) != 0 ||
+        mc_emit_u8(&ctx->code, 0x44) != 0 || mc_emit_u8(&ctx->code, 0x24) != 0 ||
+        mc_emit_u8(&ctx->code, 72) != 0) return -1;
+    if (mc_emit_u8(&ctx->code, 0x31) != 0 || mc_emit_u8(&ctx->code, 0xD2) != 0) return -1;
+    if (mc_emit_u8(&ctx->code, 0x48) != 0 || mc_emit_u8(&ctx->code, 0xF7) != 0 ||
+        mc_emit_u8(&ctx->code, 0xF1) != 0) return -1;
+    if (mc_emit_u8(&ctx->code, 0x04) != 0 || mc_emit_u8(&ctx->code, '0') != 0) return -1;
+    if (mc_emit_u8(&ctx->code, 0x88) != 0 || mc_emit_u8(&ctx->code, 0x07) != 0) return -1;
+    if (mc_emit_u8(&ctx->code, 0x48) != 0 || mc_emit_u8(&ctx->code, 0xFF) != 0 ||
+        mc_emit_u8(&ctx->code, 0xC7) != 0) return -1;
+    if (mc_emit_u8(&ctx->code, 0x48) != 0 || mc_emit_u8(&ctx->code, 0x89) != 0 ||
+        mc_emit_u8(&ctx->code, 0x54) != 0 || mc_emit_u8(&ctx->code, 0x24) != 0 ||
+        mc_emit_u8(&ctx->code, 72) != 0) return -1;
+    if (mc_emit_u8(&ctx->code, 0x48) != 0 || mc_emit_u8(&ctx->code, 0x89) != 0 ||
+        mc_emit_u8(&ctx->code, 0xC8) != 0) return -1;
+    if (mc_emit_u8(&ctx->code, 0x31) != 0 || mc_emit_u8(&ctx->code, 0xD2) != 0) return -1;
+    if (mc_emit_u8(&ctx->code, 0xB9) != 0 || mc_emit_u32(&ctx->code, 10) != 0) return -1;
+    if (mc_emit_u8(&ctx->code, 0x48) != 0 || mc_emit_u8(&ctx->code, 0xF7) != 0 ||
+        mc_emit_u8(&ctx->code, 0xF1) != 0) return -1;
+    if (mc_emit_u8(&ctx->code, 0x48) != 0 || mc_emit_u8(&ctx->code, 0x89) != 0 ||
+        mc_emit_u8(&ctx->code, 0xC1) != 0) return -1;
+    if (mc_emit_u8(&ctx->code, 0x48) != 0 || mc_emit_u8(&ctx->code, 0xFF) != 0 ||
+        mc_emit_u8(&ctx->code, 0xCE) != 0) return -1;                 /* dec rsi */
+    if (mc_emit_x86_jcc_label(ctx, 0x05 /* JNE */, l_frac_loop) != 0) return -1;
+
+    /* trim trailing zeros, then a now-trailing decimal point */
+    if (mc_bind_label(ctx, l_trim) != 0) return -1;
+    if (mc_emit_u8(&ctx->code, 0x80) != 0 || mc_emit_u8(&ctx->code, 0x7F) != 0 ||
+        mc_emit_u8(&ctx->code, 0xFF) != 0 || mc_emit_u8(&ctx->code, '0') != 0) return -1;
+    if (mc_emit_x86_jcc_label(ctx, 0x05 /* JNE */, l_trim_done) != 0) return -1;
+    if (mc_emit_u8(&ctx->code, 0x48) != 0 || mc_emit_u8(&ctx->code, 0xFF) != 0 ||
+        mc_emit_u8(&ctx->code, 0xCF) != 0) return -1;                 /* dec rdi */
+    if (mc_emit_jmp_label(ctx, l_trim) != 0) return -1;
+    if (mc_bind_label(ctx, l_trim_done) != 0) return -1;
+    if (mc_emit_u8(&ctx->code, 0x80) != 0 || mc_emit_u8(&ctx->code, 0x7F) != 0 ||
+        mc_emit_u8(&ctx->code, 0xFF) != 0 || mc_emit_u8(&ctx->code, '.') != 0) return -1;
+    if (mc_emit_x86_jcc_label(ctx, 0x05 /* JNE */, l_trim_dot) != 0) return -1;
+    if (mc_emit_u8(&ctx->code, 0x48) != 0 || mc_emit_u8(&ctx->code, 0xFF) != 0 ||
+        mc_emit_u8(&ctx->code, 0xCF) != 0) return -1;
+    if (mc_bind_label(ctx, l_trim_dot) != 0) return -1;
+    /* scientific exponent suffix? */
+    if (mc_emit_u8(&ctx->code, 0x48) != 0 || mc_emit_u8(&ctx->code, 0x83) != 0 ||
+        mc_emit_u8(&ctx->code, 0x7C) != 0 || mc_emit_u8(&ctx->code, 0x24) != 0 ||
+        mc_emit_u8(&ctx->code, 88) != 0 || mc_emit_u8(&ctx->code, 0x00) != 0) return -1;
+    if (mc_emit_x86_jcc_label(ctx, 0x04 /* JE */, l_nul) != 0) return -1;
+    if (mc_emit_u8(&ctx->code, 0x48) != 0 || mc_emit_u8(&ctx->code, 0x8B) != 0 ||
+        mc_emit_u8(&ctx->code, 0x44) != 0 || mc_emit_u8(&ctx->code, 0x24) != 0 ||
+        mc_emit_u8(&ctx->code, 80) != 0) return -1;                   /* mov rax,[rsp+80] */
+    if (mc_emit_u8(&ctx->code, 0xC6) != 0 || mc_emit_u8(&ctx->code, 0x07) != 0 ||
+        mc_emit_u8(&ctx->code, 'e') != 0) return -1;
+    if (mc_emit_u8(&ctx->code, 0x48) != 0 || mc_emit_u8(&ctx->code, 0xFF) != 0 ||
+        mc_emit_u8(&ctx->code, 0xC7) != 0) return -1;
+    if (mc_emit_u8(&ctx->code, 0x48) != 0 || mc_emit_u8(&ctx->code, 0x85) != 0 ||
+        mc_emit_u8(&ctx->code, 0xC0) != 0) return -1;
+    if (mc_emit_x86_jcc_label(ctx, 0x09 /* JNS */, l_exp_pos) != 0) return -1;
+    if (mc_emit_u8(&ctx->code, 0xC6) != 0 || mc_emit_u8(&ctx->code, 0x07) != 0 ||
+        mc_emit_u8(&ctx->code, '-') != 0) return -1;
+    if (mc_emit_u8(&ctx->code, 0x48) != 0 || mc_emit_u8(&ctx->code, 0xFF) != 0 ||
+        mc_emit_u8(&ctx->code, 0xC7) != 0) return -1;
+    if (mc_emit_u8(&ctx->code, 0x48) != 0 || mc_emit_u8(&ctx->code, 0xF7) != 0 ||
+        mc_emit_u8(&ctx->code, 0xD8) != 0) return -1;                 /* neg rax */
+    if (mc_emit_jmp_label(ctx, l_exp_abs) != 0) return -1;
+    if (mc_bind_label(ctx, l_exp_pos) != 0) return -1;
+    if (mc_emit_u8(&ctx->code, 0xC6) != 0 || mc_emit_u8(&ctx->code, 0x07) != 0 ||
+        mc_emit_u8(&ctx->code, '+') != 0) return -1;
+    if (mc_emit_u8(&ctx->code, 0x48) != 0 || mc_emit_u8(&ctx->code, 0xFF) != 0 ||
+        mc_emit_u8(&ctx->code, 0xC7) != 0) return -1;
+    if (mc_bind_label(ctx, l_exp_abs) != 0) return -1;
+    /* digits backwards into [rsp+32, rsp+48) */
+    if (mc_emit_u8(&ctx->code, 0x48) != 0 || mc_emit_u8(&ctx->code, 0x8D) != 0 ||
+        mc_emit_u8(&ctx->code, 0x74) != 0 || mc_emit_u8(&ctx->code, 0x24) != 0 ||
+        mc_emit_u8(&ctx->code, 48) != 0) return -1;                   /* lea rsi,[rsp+48] */
+    if (mc_emit_u8(&ctx->code, 0xB9) != 0 || mc_emit_u32(&ctx->code, 10) != 0) return -1;
+    if (mc_bind_label(ctx, l_exp_loop) != 0) return -1;
+    if (mc_emit_u8(&ctx->code, 0x31) != 0 || mc_emit_u8(&ctx->code, 0xD2) != 0) return -1;
+    if (mc_emit_u8(&ctx->code, 0x48) != 0 || mc_emit_u8(&ctx->code, 0xF7) != 0 ||
+        mc_emit_u8(&ctx->code, 0xF1) != 0) return -1;
+    if (mc_emit_u8(&ctx->code, 0x80) != 0 || mc_emit_u8(&ctx->code, 0xC2) != 0 ||
+        mc_emit_u8(&ctx->code, '0') != 0) return -1;
+    if (mc_emit_u8(&ctx->code, 0x48) != 0 || mc_emit_u8(&ctx->code, 0xFF) != 0 ||
+        mc_emit_u8(&ctx->code, 0xCE) != 0) return -1;                 /* dec rsi */
+    if (mc_emit_u8(&ctx->code, 0x88) != 0 || mc_emit_u8(&ctx->code, 0x16) != 0) return -1;
+    if (mc_emit_u8(&ctx->code, 0x48) != 0 || mc_emit_u8(&ctx->code, 0x85) != 0 ||
+        mc_emit_u8(&ctx->code, 0xC0) != 0) return -1;
+    if (mc_emit_x86_jcc_label(ctx, 0x05 /* JNE */, l_exp_loop) != 0) return -1;
+    /* at least two digits */
+    if (mc_emit_u8(&ctx->code, 0x48) != 0 || mc_emit_u8(&ctx->code, 0x8D) != 0 ||
+        mc_emit_u8(&ctx->code, 0x44) != 0 || mc_emit_u8(&ctx->code, 0x24) != 0 ||
+        mc_emit_u8(&ctx->code, 48) != 0) return -1;                   /* lea rax,[rsp+48] */
+    if (mc_emit_u8(&ctx->code, 0x48) != 0 || mc_emit_u8(&ctx->code, 0x29) != 0 ||
+        mc_emit_u8(&ctx->code, 0xF0) != 0) return -1;                 /* sub rax, rsi */
+    if (mc_emit_u8(&ctx->code, 0x48) != 0 || mc_emit_u8(&ctx->code, 0x83) != 0 ||
+        mc_emit_u8(&ctx->code, 0xF8) != 0 || mc_emit_u8(&ctx->code, 2) != 0) return -1;
+    if (mc_emit_x86_jcc_label(ctx, 0x03 /* JAE */, l_exp_copy) != 0) return -1;
+    if (mc_emit_u8(&ctx->code, 0x48) != 0 || mc_emit_u8(&ctx->code, 0xFF) != 0 ||
+        mc_emit_u8(&ctx->code, 0xCE) != 0) return -1;
+    if (mc_emit_u8(&ctx->code, 0xC6) != 0 || mc_emit_u8(&ctx->code, 0x06) != 0 ||
+        mc_emit_u8(&ctx->code, '0') != 0) return -1;
+    if (mc_bind_label(ctx, l_exp_copy) != 0) return -1;
+    if (mc_emit_u8(&ctx->code, 0x48) != 0 || mc_emit_u8(&ctx->code, 0x8D) != 0 ||
+        mc_emit_u8(&ctx->code, 0x54) != 0 || mc_emit_u8(&ctx->code, 0x24) != 0 ||
+        mc_emit_u8(&ctx->code, 48) != 0) return -1;                   /* lea rdx,[rsp+48] */
+    if (mc_bind_label(ctx, l_exp_copy_loop) != 0) return -1;
+    if (mc_emit_u8(&ctx->code, 0x48) != 0 || mc_emit_u8(&ctx->code, 0x39) != 0 ||
+        mc_emit_u8(&ctx->code, 0xD6) != 0) return -1;                 /* cmp rsi, rdx */
+    if (mc_emit_x86_jcc_label(ctx, 0x03 /* JAE */, l_exp_done) != 0) return -1;
+    if (mc_emit_u8(&ctx->code, 0x8A) != 0 || mc_emit_u8(&ctx->code, 0x06) != 0) return -1; /* mov al,[rsi] */
+    if (mc_emit_u8(&ctx->code, 0x88) != 0 || mc_emit_u8(&ctx->code, 0x07) != 0) return -1; /* mov [rdi],al */
+    if (mc_emit_u8(&ctx->code, 0x48) != 0 || mc_emit_u8(&ctx->code, 0xFF) != 0 ||
+        mc_emit_u8(&ctx->code, 0xC6) != 0) return -1;
+    if (mc_emit_u8(&ctx->code, 0x48) != 0 || mc_emit_u8(&ctx->code, 0xFF) != 0 ||
+        mc_emit_u8(&ctx->code, 0xC7) != 0) return -1;
+    if (mc_emit_jmp_label(ctx, l_exp_copy_loop) != 0) return -1;
+    if (mc_bind_label(ctx, l_exp_done) != 0) return -1;
+
+    if (mc_bind_label(ctx, l_nul) != 0) return -1;
+    if (mc_emit_u8(&ctx->code, 0xC6) != 0 || mc_emit_u8(&ctx->code, 0x07) != 0 ||
+        mc_emit_u8(&ctx->code, 0) != 0) return -1;                     /* NUL */
+    if (mc_emit_u8(&ctx->code, 0x48) != 0 || mc_emit_u8(&ctx->code, 0x89) != 0 ||
+        mc_emit_u8(&ctx->code, 0xE7) != 0) return -1;                 /* mov rdi, rsp */
+    if (mc_emit_print_cstr_x86(ctx, mode) != 0) return -1;
+    if (mc_emit_u8(&ctx->code, 0x48) != 0 || mc_emit_u8(&ctx->code, 0x83) != 0 ||
+        mc_emit_u8(&ctx->code, 0xC4) != 0 || mc_emit_u8(&ctx->code, 0x60) != 0) return -1; /* add rsp,96 */
+
+    if (mc_bind_label(ctx, l_done) != 0) return -1;
+    return 0;
+}
+
+/* ============================================================================
+ * Runtime floating-point printing (AArch64).  Same format and algorithm as the
+ * x86-64 emitter (`mc_emit_print_double_x86`); the value bits arrive in X0 and
+ * the finished NUL-terminated string is printed through mc_emit_print_buffer.
+ * ========================================================================== */
+static int mc_emit_print_double_a64(McCtx *ctx, McPrintMode mode) {
+    int l_special, l_zero, l_finite, l_abs_done, l_sci, l_loop_big, l_check_small;
+    int l_sci_ready, l_do_fixed, l_find_div, l_write_ip, l_ip_done, l_frac_loop, l_no_carry;
+    int l_trim, l_trim_done, l_trim_dot, l_exp_pos, l_exp_abs, l_exp_loop;
+    int l_exp_copy, l_exp_copy_loop, l_exp_done, l_nul, l_done, l_inf, l_inf_neg, l_nan;
+    int l_negzero;
+    if (!ctx || !mc_is_aarch64(ctx)) return -1;
+    l_special = mc_new_label(ctx); l_zero = mc_new_label(ctx); l_finite = mc_new_label(ctx);
+    l_abs_done = mc_new_label(ctx); l_sci = mc_new_label(ctx); l_loop_big = mc_new_label(ctx);
+    l_check_small = mc_new_label(ctx); l_sci_ready = mc_new_label(ctx); l_do_fixed = mc_new_label(ctx);
+    l_find_div = mc_new_label(ctx); l_write_ip = mc_new_label(ctx); l_ip_done = mc_new_label(ctx);
+    l_frac_loop = mc_new_label(ctx); l_no_carry = mc_new_label(ctx); l_trim = mc_new_label(ctx);
+    l_trim_done = mc_new_label(ctx); l_trim_dot = mc_new_label(ctx);
+    l_exp_pos = mc_new_label(ctx); l_exp_abs = mc_new_label(ctx); l_exp_loop = mc_new_label(ctx);
+    l_exp_copy = mc_new_label(ctx); l_exp_copy_loop = mc_new_label(ctx); l_exp_done = mc_new_label(ctx);
+    l_nul = mc_new_label(ctx); l_done = mc_new_label(ctx); l_inf = mc_new_label(ctx);
+    l_inf_neg = mc_new_label(ctx); l_nan = mc_new_label(ctx);
+    l_negzero = mc_new_label(ctx);
+    if (l_nan < 0 || l_inf_neg < 0 || l_done < 0) return -1;
+
+    /* X6 = raw bits; exponent field == 0x7FF ? */
+    if (mc_emit_a64_insn(&ctx->code, a64_insn_mov_reg(6, 0)) != 0) return -1;
+    if (mc_emit_a64_insn(&ctx->code, a64_insn_ubfx_reg(1, 6, 52, 11)) != 0) return -1;
+    if (mc_emit_a64_load_imm_reg(ctx, 2, 0x7FF) != 0) return -1;
+    if (mc_emit_a64_insn(&ctx->code, a64_insn_cmp_reg(1, 2)) != 0) return -1;
+    if (mc_emit_a64_bcond_label(ctx, 0 /* EQ */, l_special) != 0) return -1;
+    /* |bits| == 0 ?  (shift the sign bit out) */
+    if (mc_emit_a64_insn(&ctx->code, a64_insn_lsl_imm(1, 6, 1)) != 0) return -1;
+    if (mc_emit_a64_insn(&ctx->code, a64_insn_cmp_imm0(1)) != 0) return -1;
+    if (mc_emit_a64_bcond_label(ctx, 0 /* EQ */, l_zero) != 0) return -1;
+    if (mc_emit_jmp_label(ctx, l_finite) != 0) return -1;
+
+    /* --- specials ------------------------------------------------------- */
+    if (mc_bind_label(ctx, l_special) != 0) return -1;
+    if (mc_emit_a64_insn(&ctx->code, a64_insn_lsl_imm(1, 6, 12)) != 0) return -1;
+    if (mc_emit_a64_insn(&ctx->code, a64_insn_cmp_imm0(1)) != 0) return -1;
+    if (mc_emit_a64_bcond_label(ctx, 0 /* EQ */, l_inf) != 0) return -1;
+    if (mc_emit_a64_insn(&ctx->code, a64_insn_cmp_imm0(6)) != 0) return -1;
+    if (mc_emit_a64_bcond_label(ctx, 4 /* MI: sign bit set */, l_nan) != 0) return -1;
+    if (mc_emit_print_text(ctx, mode, "nan") != 0) return -1;
+    if (mc_emit_jmp_label(ctx, l_done) != 0) return -1;
+    if (mc_bind_label(ctx, l_nan) != 0) return -1;
+    if (mc_emit_print_text(ctx, mode, "-nan") != 0) return -1;
+    if (mc_emit_jmp_label(ctx, l_done) != 0) return -1;
+    if (mc_bind_label(ctx, l_inf) != 0) return -1;
+    if (mc_emit_a64_insn(&ctx->code, a64_insn_cmp_imm0(6)) != 0) return -1;
+    if (mc_emit_a64_bcond_label(ctx, 4 /* MI */, l_inf_neg) != 0) return -1;
+    if (mc_emit_print_text(ctx, mode, "inf") != 0) return -1;
+    if (mc_emit_jmp_label(ctx, l_done) != 0) return -1;
+    if (mc_bind_label(ctx, l_inf_neg) != 0) return -1;
+    if (mc_emit_print_text(ctx, mode, "-inf") != 0) return -1;
+    if (mc_emit_jmp_label(ctx, l_done) != 0) return -1;
+
+    /* --- zero ----------------------------------------------------------- */
+    if (mc_bind_label(ctx, l_zero) != 0) return -1;
+    if (mc_emit_a64_insn(&ctx->code, a64_insn_cmp_imm0(6)) != 0) return -1;
+    if (mc_emit_a64_bcond_label(ctx, 4 /* MI */, l_negzero) != 0) return -1;
+    if (mc_emit_print_text(ctx, mode, "0") != 0) return -1;
+    if (mc_emit_jmp_label(ctx, l_done) != 0) return -1;
+    if (mc_bind_label(ctx, l_negzero) != 0) return -1;
+    if (mc_emit_print_text(ctx, mode, "-0") != 0) return -1;
+    if (mc_emit_jmp_label(ctx, l_done) != 0) return -1;
+
+    /* --- finite, non-zero ---------------------------------------------- */
+    if (mc_bind_label(ctx, l_finite) != 0) return -1;
+    if (mc_emit_a64_insn(&ctx->code, a64_insn_sub_imm(31, 31, 96)) != 0) return -1;
+    if (mc_emit_a64_insn(&ctx->code, a64_insn_add_imm(5, 31, 0)) != 0) return -1;  /* X5 = SP */
+    if (mc_emit_a64_insn(&ctx->code, a64_insn_cmp_imm0(6)) != 0) return -1;
+    if (mc_emit_a64_bcond_label(ctx, 5 /* PL */, l_abs_done) != 0) return -1;
+    if (mc_emit_a64_load_imm_reg(ctx, 9, '-') != 0) return -1;
+    if (mc_emit_a64_insn(&ctx->code, a64_insn_strb_imm(9, 5, 0)) != 0) return -1;
+    if (mc_emit_a64_insn(&ctx->code, a64_insn_add_imm(5, 5, 1)) != 0) return -1;
+    if (mc_bind_label(ctx, l_abs_done) != 0) return -1;
+    /* D0 = |value| */
+    if (mc_emit_a64_insn(&ctx->code, a64_insn_lsl_imm(1, 6, 1)) != 0) return -1;
+    if (mc_emit_a64_insn(&ctx->code, a64_insn_lsr_imm(1, 1, 1)) != 0) return -1;
+    if (mc_emit_a64_insn(&ctx->code, a64_insn_fmov_d_from_x(0, 1)) != 0) return -1;
+    /* |x| < 1e-6 ? */
+    if (mc_emit_a64_load_imm_reg(ctx, 9, 0x3EB0C6F7A0B5ED8DULL) != 0) return -1;
+    if (mc_emit_a64_insn(&ctx->code, a64_insn_fmov_d_from_x(1, 9)) != 0) return -1;
+    if (mc_emit_a64_insn(&ctx->code, a64_insn_fcmp(0, 1, 1)) != 0) return -1;
+    if (mc_emit_a64_bcond_label(ctx, 4 /* MI */, l_sci) != 0) return -1;
+    /* |x| >= 1e18 ? */
+    if (mc_emit_a64_load_imm_reg(ctx, 9, 0x43ABC16D674EC800ULL) != 0) return -1;
+    if (mc_emit_a64_insn(&ctx->code, a64_insn_fmov_d_from_x(1, 9)) != 0) return -1;
+    if (mc_emit_a64_insn(&ctx->code, a64_insn_fcmp(0, 1, 1)) != 0) return -1;
+    if (mc_emit_a64_bcond_label(ctx, 10 /* GE */, l_sci) != 0) return -1;
+    if (mc_emit_a64_insn(&ctx->code, a64_insn_str_imm(31, 31, 88, 8)) != 0) return -1;  /* fixed flag */
+    if (mc_emit_jmp_label(ctx, l_do_fixed) != 0) return -1;
+
+    /* scientific: normalise to [1,10), exponent in X7 */
+    if (mc_bind_label(ctx, l_sci) != 0) return -1;
+    if (mc_emit_a64_load_imm_reg(ctx, 7, 0) != 0) return -1;
+    if (mc_bind_label(ctx, l_loop_big) != 0) return -1;
+    if (mc_emit_a64_load_imm_reg(ctx, 9, 0x4024000000000000ULL) != 0) return -1;  /* 10.0 */
+    if (mc_emit_a64_insn(&ctx->code, a64_insn_fmov_d_from_x(1, 9)) != 0) return -1;
+    if (mc_emit_a64_insn(&ctx->code, a64_insn_fcmp(0, 1, 1)) != 0) return -1;
+    if (mc_emit_a64_bcond_label(ctx, 4 /* MI */, l_check_small) != 0) return -1;
+    if (mc_emit_a64_insn(&ctx->code, a64_insn_fdiv(0, 0, 1, 1)) != 0) return -1;
+    if (mc_emit_a64_insn(&ctx->code, a64_insn_add_imm(7, 7, 1)) != 0) return -1;
+    if (mc_emit_jmp_label(ctx, l_loop_big) != 0) return -1;
+    if (mc_bind_label(ctx, l_check_small) != 0) return -1;
+    if (mc_emit_a64_load_imm_reg(ctx, 9, 0x3FF0000000000000ULL) != 0) return -1;  /* 1.0 */
+    if (mc_emit_a64_insn(&ctx->code, a64_insn_fmov_d_from_x(1, 9)) != 0) return -1;
+    if (mc_emit_a64_insn(&ctx->code, a64_insn_fcmp(0, 1, 1)) != 0) return -1;
+    if (mc_emit_a64_bcond_label(ctx, 10 /* GE */, l_sci_ready) != 0) return -1;
+    if (mc_emit_a64_insn(&ctx->code, a64_insn_fmul(0, 0, 1, 1)) != 0) return -1;
+    if (mc_emit_a64_insn(&ctx->code, a64_insn_sub_imm(7, 7, 1)) != 0) return -1;
+    if (mc_emit_jmp_label(ctx, l_check_small) != 0) return -1;
+    if (mc_bind_label(ctx, l_sci_ready) != 0) return -1;
+    if (mc_emit_a64_insn(&ctx->code, a64_insn_str_imm(7, 31, 80, 8)) != 0) return -1;
+    if (mc_emit_a64_load_imm_reg(ctx, 1, 1) != 0) return -1;
+    if (mc_emit_a64_insn(&ctx->code, a64_insn_str_imm(1, 31, 88, 8)) != 0) return -1;
+
+    /* --- fixed formatting ---------------------------------------------- */
+    if (mc_bind_label(ctx, l_do_fixed) != 0) return -1;
+    if (mc_emit_a64_insn(&ctx->code, a64_insn_fcvtzs(3, 0, 1, 1)) != 0) return -1;   /* X3 = ip */
+    if (mc_emit_a64_insn(&ctx->code, a64_insn_str_imm(3, 31, 64, 8)) != 0) return -1;
+    if (mc_emit_a64_insn(&ctx->code, a64_insn_scvtf(1, 3, 1, 1)) != 0) return -1;
+    if (mc_emit_a64_insn(&ctx->code, a64_insn_fsub(0, 0, 1, 1)) != 0) return -1;
+    if (mc_emit_a64_load_imm_reg(ctx, 9, 0x412E848000000000ULL) != 0) return -1;     /* 1e6 */
+    if (mc_emit_a64_insn(&ctx->code, a64_insn_fmov_d_from_x(1, 9)) != 0) return -1;
+    if (mc_emit_a64_insn(&ctx->code, a64_insn_fmul(0, 0, 1, 1)) != 0) return -1;
+    if (mc_emit_a64_insn(&ctx->code, a64_insn_fcvtns(4, 0, 1, 1)) != 0) return -1;   /* round-nearest */
+    if (mc_emit_a64_load_imm_reg(ctx, 1, 1000000) != 0) return -1;
+    if (mc_emit_a64_insn(&ctx->code, a64_insn_cmp_reg(4, 1)) != 0) return -1;
+    if (mc_emit_a64_bcond_label(ctx, 11 /* LT */, l_no_carry) != 0) return -1;
+    if (mc_emit_a64_insn(&ctx->code, a64_insn_sub_reg(4, 4, 1)) != 0) return -1;
+    if (mc_emit_a64_insn(&ctx->code, a64_insn_ldr_imm(1, 31, 64, 8)) != 0) return -1;
+    if (mc_emit_a64_insn(&ctx->code, a64_insn_add_imm(1, 1, 1)) != 0) return -1;
+    if (mc_emit_a64_insn(&ctx->code, a64_insn_str_imm(1, 31, 64, 8)) != 0) return -1;
+    if (mc_bind_label(ctx, l_no_carry) != 0) return -1;
+    if (mc_emit_a64_insn(&ctx->code, a64_insn_str_imm(4, 31, 72, 8)) != 0) return -1;
+
+    /* integer digits */
+    if (mc_emit_a64_load_imm_reg(ctx, 1, 1) != 0) return -1;                          /* divisor */
+    if (mc_bind_label(ctx, l_find_div) != 0) return -1;
+    if (mc_emit_a64_insn(&ctx->code, a64_insn_ldr_imm(3, 31, 64, 8)) != 0) return -1;
+    if (mc_emit_a64_insn(&ctx->code, a64_insn_udiv_reg(2, 3, 1)) != 0) return -1;
+    if (mc_emit_a64_load_imm_reg(ctx, 9, 10) != 0) return -1;
+    if (mc_emit_a64_insn(&ctx->code, a64_insn_cmp_reg(2, 9)) != 0) return -1;
+    if (mc_emit_a64_bcond_label(ctx, 3 /* LO */, l_write_ip) != 0) return -1;
+    if (mc_emit_a64_load_imm_reg(ctx, 2, 10) != 0) return -1;
+    if (mc_emit_a64_insn(&ctx->code, a64_insn_mul(1, 1, 2)) != 0) return -1;
+    if (mc_emit_jmp_label(ctx, l_find_div) != 0) return -1;
+    if (mc_bind_label(ctx, l_write_ip) != 0) return -1;
+    if (mc_emit_a64_insn(&ctx->code, a64_insn_ldr_imm(3, 31, 64, 8)) != 0) return -1;
+    if (mc_emit_a64_insn(&ctx->code, a64_insn_udiv_reg(2, 3, 1)) != 0) return -1;
+    if (mc_emit_a64_insn(&ctx->code, a64_insn_msub_reg(4, 3, 2, 1)) != 0) return -1;   /* X4 = rem */
+    if (mc_emit_a64_insn(&ctx->code, a64_insn_add_imm(2, 2, 48)) != 0) return -1;
+    if (mc_emit_a64_insn(&ctx->code, a64_insn_strb_imm(2, 5, 0)) != 0) return -1;
+    if (mc_emit_a64_insn(&ctx->code, a64_insn_add_imm(5, 5, 1)) != 0) return -1;
+    if (mc_emit_a64_insn(&ctx->code, a64_insn_str_imm(4, 31, 64, 8)) != 0) return -1;
+    if (mc_emit_a64_load_imm_reg(ctx, 9, 1) != 0) return -1;
+    if (mc_emit_a64_insn(&ctx->code, a64_insn_cmp_reg(1, 9)) != 0) return -1;
+    if (mc_emit_a64_bcond_label(ctx, 0 /* EQ */, l_ip_done) != 0) return -1;
+    if (mc_emit_a64_load_imm_reg(ctx, 2, 10) != 0) return -1;
+    if (mc_emit_a64_insn(&ctx->code, a64_insn_udiv_reg(1, 1, 2)) != 0) return -1;
+    if (mc_emit_jmp_label(ctx, l_write_ip) != 0) return -1;
+
+    if (mc_bind_label(ctx, l_ip_done) != 0) return -1;
+    if (mc_emit_a64_load_imm_reg(ctx, 9, '.') != 0) return -1;
+    if (mc_emit_a64_insn(&ctx->code, a64_insn_strb_imm(9, 5, 0)) != 0) return -1;
+    if (mc_emit_a64_insn(&ctx->code, a64_insn_add_imm(5, 5, 1)) != 0) return -1;
+    if (mc_emit_a64_load_imm_reg(ctx, 6, 6) != 0) return -1;                          /* counter */
+    if (mc_emit_a64_load_imm_reg(ctx, 1, 100000) != 0) return -1;
+    if (mc_bind_label(ctx, l_frac_loop) != 0) return -1;
+    if (mc_emit_a64_insn(&ctx->code, a64_insn_ldr_imm(4, 31, 72, 8)) != 0) return -1;
+    if (mc_emit_a64_insn(&ctx->code, a64_insn_udiv_reg(2, 4, 1)) != 0) return -1;
+    if (mc_emit_a64_insn(&ctx->code, a64_insn_msub_reg(3, 4, 2, 1)) != 0) return -1;
+    if (mc_emit_a64_insn(&ctx->code, a64_insn_add_imm(2, 2, 48)) != 0) return -1;
+    if (mc_emit_a64_insn(&ctx->code, a64_insn_strb_imm(2, 5, 0)) != 0) return -1;
+    if (mc_emit_a64_insn(&ctx->code, a64_insn_add_imm(5, 5, 1)) != 0) return -1;
+    if (mc_emit_a64_insn(&ctx->code, a64_insn_str_imm(3, 31, 72, 8)) != 0) return -1;
+    if (mc_emit_a64_load_imm_reg(ctx, 2, 10) != 0) return -1;
+    if (mc_emit_a64_insn(&ctx->code, a64_insn_udiv_reg(1, 1, 2)) != 0) return -1;
+    if (mc_emit_a64_insn(&ctx->code, a64_insn_sub_imm(6, 6, 1)) != 0) return -1;
+    if (mc_emit_a64_insn(&ctx->code, a64_insn_cmp_imm0(6)) != 0) return -1;
+    if (mc_emit_a64_bcond_label(ctx, 1 /* NE */, l_frac_loop) != 0) return -1;
+
+    /* trim trailing zeros */
+    if (mc_bind_label(ctx, l_trim) != 0) return -1;
+    if (mc_emit_a64_insn(&ctx->code, a64_insn_sub_imm(1, 5, 1)) != 0) return -1;
+    if (mc_emit_a64_insn(&ctx->code, a64_insn_ldrb_imm(9, 1, 0)) != 0) return -1;
+    if (mc_emit_a64_load_imm_reg(ctx, 2, '0') != 0) return -1;
+    if (mc_emit_a64_insn(&ctx->code, a64_insn_cmp_reg(9, 2)) != 0) return -1;
+    if (mc_emit_a64_bcond_label(ctx, 1 /* NE */, l_trim_done) != 0) return -1;
+    if (mc_emit_a64_insn(&ctx->code, a64_insn_sub_imm(5, 5, 1)) != 0) return -1;
+    if (mc_emit_jmp_label(ctx, l_trim) != 0) return -1;
+    if (mc_bind_label(ctx, l_trim_done) != 0) return -1;
+    if (mc_emit_a64_insn(&ctx->code, a64_insn_sub_imm(1, 5, 1)) != 0) return -1;
+    if (mc_emit_a64_insn(&ctx->code, a64_insn_ldrb_imm(9, 1, 0)) != 0) return -1;
+    if (mc_emit_a64_load_imm_reg(ctx, 2, '.') != 0) return -1;
+    if (mc_emit_a64_insn(&ctx->code, a64_insn_cmp_reg(9, 2)) != 0) return -1;
+    if (mc_emit_a64_bcond_label(ctx, 1 /* NE */, l_trim_dot) != 0) return -1;
+    if (mc_emit_a64_insn(&ctx->code, a64_insn_sub_imm(5, 5, 1)) != 0) return -1;
+    if (mc_bind_label(ctx, l_trim_dot) != 0) return -1;
+    /* scientific suffix? */
+    if (mc_emit_a64_insn(&ctx->code, a64_insn_ldr_imm(1, 31, 88, 8)) != 0) return -1;
+    if (mc_emit_a64_insn(&ctx->code, a64_insn_cmp_imm0(1)) != 0) return -1;
+    if (mc_emit_a64_bcond_label(ctx, 0 /* EQ */, l_nul) != 0) return -1;
+    if (mc_emit_a64_insn(&ctx->code, a64_insn_ldr_imm(7, 31, 80, 8)) != 0) return -1;
+    if (mc_emit_a64_load_imm_reg(ctx, 9, 'e') != 0) return -1;
+    if (mc_emit_a64_insn(&ctx->code, a64_insn_strb_imm(9, 5, 0)) != 0) return -1;
+    if (mc_emit_a64_insn(&ctx->code, a64_insn_add_imm(5, 5, 1)) != 0) return -1;
+    if (mc_emit_a64_insn(&ctx->code, a64_insn_cmp_imm0(7)) != 0) return -1;
+    if (mc_emit_a64_bcond_label(ctx, 10 /* GE */, l_exp_pos) != 0) return -1;
+    if (mc_emit_a64_load_imm_reg(ctx, 9, '-') != 0) return -1;
+    if (mc_emit_a64_insn(&ctx->code, a64_insn_strb_imm(9, 5, 0)) != 0) return -1;
+    if (mc_emit_a64_insn(&ctx->code, a64_insn_add_imm(5, 5, 1)) != 0) return -1;
+    if (mc_emit_a64_insn(&ctx->code, a64_insn_neg_reg(7, 7)) != 0) return -1;
+    if (mc_emit_jmp_label(ctx, l_exp_abs) != 0) return -1;
+    if (mc_bind_label(ctx, l_exp_pos) != 0) return -1;
+    if (mc_emit_a64_load_imm_reg(ctx, 9, '+') != 0) return -1;
+    if (mc_emit_a64_insn(&ctx->code, a64_insn_strb_imm(9, 5, 0)) != 0) return -1;
+    if (mc_emit_a64_insn(&ctx->code, a64_insn_add_imm(5, 5, 1)) != 0) return -1;
+    if (mc_bind_label(ctx, l_exp_abs) != 0) return -1;
+    /* exponent digits backwards into [SP+32, SP+48) */
+    if (mc_emit_a64_insn(&ctx->code, a64_insn_add_imm(6, 31, 48)) != 0) return -1;
+    if (mc_emit_a64_load_imm_reg(ctx, 1, 10) != 0) return -1;
+    if (mc_bind_label(ctx, l_exp_loop) != 0) return -1;
+    if (mc_emit_a64_insn(&ctx->code, a64_insn_udiv_reg(2, 7, 1)) != 0) return -1;
+    if (mc_emit_a64_insn(&ctx->code, a64_insn_msub_reg(3, 7, 2, 1)) != 0) return -1;
+    if (mc_emit_a64_insn(&ctx->code, a64_insn_add_imm(3, 3, 48)) != 0) return -1;
+    if (mc_emit_a64_insn(&ctx->code, a64_insn_sub_imm(6, 6, 1)) != 0) return -1;
+    if (mc_emit_a64_insn(&ctx->code, a64_insn_strb_imm(3, 6, 0)) != 0) return -1;
+    if (mc_emit_a64_insn(&ctx->code, a64_insn_mov_reg(7, 2)) != 0) return -1;
+    if (mc_emit_a64_insn(&ctx->code, a64_insn_cmp_imm0(7)) != 0) return -1;
+    if (mc_emit_a64_bcond_label(ctx, 1 /* NE */, l_exp_loop) != 0) return -1;
+    /* at least two digits */
+    if (mc_emit_a64_insn(&ctx->code, a64_insn_add_imm(1, 31, 48)) != 0) return -1;
+    if (mc_emit_a64_insn(&ctx->code, a64_insn_sub_reg(1, 1, 6)) != 0) return -1;
+    if (mc_emit_a64_load_imm_reg(ctx, 2, 2) != 0) return -1;
+    if (mc_emit_a64_insn(&ctx->code, a64_insn_cmp_reg(1, 2)) != 0) return -1;
+    if (mc_emit_a64_bcond_label(ctx, 10 /* GE */, l_exp_copy) != 0) return -1;
+    if (mc_emit_a64_insn(&ctx->code, a64_insn_sub_imm(6, 6, 1)) != 0) return -1;
+    if (mc_emit_a64_load_imm_reg(ctx, 9, '0') != 0) return -1;
+    if (mc_emit_a64_insn(&ctx->code, a64_insn_strb_imm(9, 6, 0)) != 0) return -1;
+    if (mc_bind_label(ctx, l_exp_copy) != 0) return -1;
+    if (mc_emit_a64_insn(&ctx->code, a64_insn_add_imm(2, 31, 48)) != 0) return -1;   /* limit */
+    if (mc_bind_label(ctx, l_exp_copy_loop) != 0) return -1;
+    if (mc_emit_a64_insn(&ctx->code, a64_insn_cmp_reg(6, 2)) != 0) return -1;
+    if (mc_emit_a64_bcond_label(ctx, 10 /* GE */, l_exp_done) != 0) return -1;
+    if (mc_emit_a64_insn(&ctx->code, a64_insn_ldrb_imm(9, 6, 0)) != 0) return -1;
+    if (mc_emit_a64_insn(&ctx->code, a64_insn_strb_imm(9, 5, 0)) != 0) return -1;
+    if (mc_emit_a64_insn(&ctx->code, a64_insn_add_imm(6, 6, 1)) != 0) return -1;
+    if (mc_emit_a64_insn(&ctx->code, a64_insn_add_imm(5, 5, 1)) != 0) return -1;
+    if (mc_emit_jmp_label(ctx, l_exp_copy_loop) != 0) return -1;
+    if (mc_bind_label(ctx, l_exp_done) != 0) return -1;
+
+    if (mc_bind_label(ctx, l_nul) != 0) return -1;
+    if (mc_emit_a64_insn(&ctx->code, a64_insn_strb_imm(31, 5, 0)) != 0) return -1;
+    if (mc_emit_a64_insn(&ctx->code, a64_insn_add_imm(0, 31, 0)) != 0) return -1;    /* X0 = SP */
+    if (mc_emit_print_buffer(ctx, mode, NULL, 0) != 0) return -1;
+    if (mc_emit_a64_insn(&ctx->code, a64_insn_add_imm(31, 31, 96)) != 0) return -1;
+
+    if (mc_bind_label(ctx, l_done) != 0) return -1;
+    return 0;
+}
+
+static int mc_emit_print_double_runtime(McCtx *ctx, McPrintMode mode) {
+    if (!ctx) return -1;
+    if (mc_is_aarch64(ctx)) return mc_emit_print_double_a64(ctx, mode);
+    if (mc_is_x64(ctx)) return mc_emit_print_double_x86(ctx, mode);
+    mc_error(ctx, NULL, "floating-point printing requires a 64-bit target");
+    return -1;
+}
+
+/* Type of a symbol's scalar value.  `reg<"rax", UInt64>` denotes a UInt64
+ * binding; the register name is not a type. */
+static const char *mc_symbol_scalar_type_name(const McSymbol *sym, char *buf, size_t n) {
+    const char *t;
+    if (!sym || !sym->type_name || !buf || n == 0) return NULL;
+    t = mc_trim_type_prefixes(sym->type_name);
+    if (strncmp(t, "reg<", 4) == 0) {
+        const char *comma = strchr(t, ',');
+        const char *gt = mc_matching_gt(t + 4);
+        const char *begin, *end;
+        size_t len;
+        if (!comma) return NULL;
+        begin = comma + 1;
+        while (*begin == ' ' || *begin == '\t') begin++;
+        end = gt ? gt : t + strlen(t);
+        while (end > begin && (end[-1] == ' ' || end[-1] == '\t')) end--;
+        len = (size_t)(end - begin);
+        if (len == 0 || len >= n) return NULL;
+        memcpy(buf, begin, len);
+        buf[len] = '\0';
+        return buf;
+    }
+    return t;
+}
+
+/* Coerce the accumulator value to `target_type_name` when the target's declared
+ * type is known.  This is the single place where implicit int<->float and
+ * narrow-integer conversions happen for assignments, declarations and returns. */
+static int mc_emit_coerce_acc_to_type(McCtx *ctx, McScalarClass from, const char *target_type_name) {
+    McScalarClass to;
+    if (!ctx || !target_type_name) return 0;
+    to = mc_scalar_class_from_type_name(target_type_name);
+    if (to == MC_SC_UNKNOWN) return 0;
+    if (from == to) return 0;
+    if (mc_is_aarch64(ctx)) return mc_emit_cast_acc_to_type_a64(ctx, from, target_type_name);
+    if (!mc_is_x64(ctx)) return 0;   /* 16/32-bit targets: integer conversions only */
+    return mc_emit_cast_acc_to_type_x86(ctx, from, target_type_name);
+}
+
+/* Emit a condition expression and normalise it to a 0/1 integer in the
+ * accumulator.  Non-float conditions already are; a float condition means
+ * "value != 0.0" (so -0.0 is false and NaN is true), never "the bits are
+ * non-zero". */
+static int mc_emit_condition(McCtx *ctx, ASTNode *expr) {
+    McScalarClass cls;
+    if (!ctx || !expr) return -1;
+    if (mc_emit_expr(ctx, expr) != 0) return -1;
+    if (!mc_expr_float_width(ctx, expr)) return 0;
+    cls = mc_expr_scalar_class(ctx, expr);
+    return mc_emit_coerce_acc_to_type(ctx, cls, "Bool");
+}
+
+/* Result class of a compound (= binary) operation. */
+static McScalarClass mc_compound_result_class(McScalarClass tcls, McScalarClass rcls) {
+    if (tcls == MC_SC_F32 || tcls == MC_SC_F64 || rcls == MC_SC_F32 || rcls == MC_SC_F64)
+        return (tcls == MC_SC_F64 || rcls == MC_SC_F64) ? MC_SC_F64 : MC_SC_F32;
+    return mc_scalar_op_signedness(tcls, rcls) ? MC_SC_SINT : MC_SC_UINT;
+}
+
+/* ============================================================================
+ * Compound assignment: <lvalue> op= <rhs>.
+ *
+ * The lvalue is evaluated EXACTLY ONCE (its address is materialised once and
+ * kept on the machine stack while the right-hand side runs), so forms with side
+ * effects -- `p\field += f()`, `a[i()] <<= n` -- are correct.  The old parser
+ * dropped the operator entirely, which compiled `x += 3` as `x = 3`; a textual
+ * `x = x + 3` rewrite would instead have evaluated `x` twice.
+ * ========================================================================== */
+
+static int mc_x86_load_rcx_from_rcx_ptr(McCtx *ctx, uint32_t width, const char *type_name) {
+    int sign;
+    if (!ctx) return -1;
+    switch (width) {
+        case 1:
+            if (mc_emit_u8(&ctx->code, 0x0F) != 0 || mc_emit_u8(&ctx->code, 0xB6) != 0 ||
+                mc_emit_u8(&ctx->code, 0x09) != 0) return -1;
+            break;
+        case 2:
+            if (mc_emit_u8(&ctx->code, 0x0F) != 0 || mc_emit_u8(&ctx->code, 0xB7) != 0 ||
+                mc_emit_u8(&ctx->code, 0x09) != 0) return -1;
+            break;
+        case 4:
+            if (mc_emit_u8(&ctx->code, 0x8B) != 0 || mc_emit_u8(&ctx->code, 0x09) != 0) return -1;
+            break;
+        default:
+            if (mc_emit_u8(&ctx->code, 0x48) != 0 || mc_emit_u8(&ctx->code, 0x8B) != 0 ||
+                mc_emit_u8(&ctx->code, 0x09) != 0) return -1;
+            break;
+    }
+    sign = mc_type_name_is_signed_int(type_name);
+    if (sign) {
+        if (width == 1) {
+            if (mc_emit_u8(&ctx->code, 0x48) != 0 || mc_emit_u8(&ctx->code, 0x0F) != 0 ||
+                mc_emit_u8(&ctx->code, 0xBE) != 0 || mc_emit_u8(&ctx->code, 0xC9) != 0) return -1;
+        } else if (width == 2) {
+            if (mc_emit_u8(&ctx->code, 0x48) != 0 || mc_emit_u8(&ctx->code, 0x0F) != 0 ||
+                mc_emit_u8(&ctx->code, 0xBF) != 0 || mc_emit_u8(&ctx->code, 0xC9) != 0) return -1;
+        } else if (width == 4) {
+            if (mc_emit_u8(&ctx->code, 0x48) != 0 || mc_emit_u8(&ctx->code, 0x63) != 0 ||
+                mc_emit_u8(&ctx->code, 0xC9) != 0) return -1;
+        }
+    }
+    return 0;
+}
+
+static int mc_emit_compound_assignment_x86(McCtx *ctx, ASTNode *stmt) {
+    ASTNode *target = stmt->data.assignment.left;
+    ASTNode *rhs = stmt->data.assignment.right;
+    const char *op = stmt->data.assignment.op;
+    McScalarClass tcls = MC_SC_UNKNOWN;
+    McScalarClass rcls;
+    McScalarClass rescls;
+    char typebuf[256];
+    const char *target_type = NULL;
+    uint32_t width = 8;
+    int target_is_reg = 0;
+    int reg_id = -1;
+    int have_addr = 0;
+    McSymbol *sym = NULL;
+
+    if (!ctx || !target || !rhs || !op[0]) return -1;
+    if (target->type == AST_PBIT_SLICE) {
+        mc_error(ctx, stmt,
+                 "compound assignment to a pbit slice is not supported: the read-modify-"
+                 "write of a bit-field block has no defined value; assign the block");
+        return -1;
+    }
+    rcls = mc_expr_scalar_class(ctx, rhs);
+
+    if (target->type == AST_IDENT) {
+        const char *name = target->data.ident.name;
+        char reg_name[64];
+        if (!name) return -1;
+        sym = mc_find_symbol(ctx->local_symbols, ctx->local_symbol_count, name);
+        if (!sym) sym = mc_find_symbol(ctx->global_symbols, ctx->global_symbol_count, name);
+        if (sym) {
+            if (sym->kind == MC_SYM_CONST) {
+                mc_error(ctx, stmt, "cannot assign to constant '%s'", name);
+                return -1;
+            }
+            if (sym->kind == MC_SYM_VEC_ALIAS) {
+                mc_error(ctx, stmt, "compound assignment to vector '%s' is not supported", name);
+                return -1;
+            }
+            target_type = mc_symbol_scalar_type_name(sym, typebuf, sizeof(typebuf));
+            if (!target_type) target_type = sym->type_name;
+            tcls = mc_scalar_class_from_type_name(target_type);
+            width = mc_type_size_from_name(ctx, sym->type_name);
+            if (width == 0 || width > 8) width = 8;
+            if (sym->kind == MC_SYM_REG_ALIAS) {
+                target_is_reg = 1;
+                reg_id = sym->reg_id;
+                width = 8;
+            } else if (sym->kind == MC_SYM_STACK || sym->kind == MC_SYM_PARAM ||
+                       sym->kind == MC_SYM_GLOBAL || sym->kind == MC_SYM_PULSE_MEM) {
+                if (mc_symbol_base_addr_to_rax(ctx, sym) != 0) return -1;
+                have_addr = 1;
+            } else {
+                mc_error(ctx, stmt, "unsupported compound-assignment target '%s'", name);
+                return -1;
+            }
+        } else {
+            if (mc_reg_id_from_name(name) >= 0) {
+                reg_id = mc_reg_id_from_name(name);
+            } else if (mc_parse_reg_pseudo_any(name, reg_name, sizeof(reg_name)) == 0 &&
+                       mc_reg_id_from_name(reg_name) >= 0) {
+                reg_id = mc_reg_id_from_name(reg_name);
+            }
+            if (reg_id < 0) {
+                mc_error(ctx, stmt, "undeclared compound-assignment target '%s'", name);
+                return -1;
+            }
+            target_is_reg = 1;
+            width = 8;
+        }
+    } else if (target->type == AST_ACCESS) {
+        if (target->data.access.member &&
+            strcmp(target->data.access.member, "[index]") == 0) {
+            width = mc_access_index_elem_size(ctx, target);
+            target_type = mc_access_runtime_type_name(ctx, target);
+            if (mc_emit_indexed_address(ctx, target) != 0) return -1;
+            have_addr = 1;
+        } else {
+            const char *ft = NULL;
+            uint32_t fs = 0;
+            if (mc_emit_address_of_access(ctx, target, &ft, &fs) != 0) return -1;
+            target_type = ft;
+            width = fs;
+            have_addr = 1;
+        }
+        tcls = mc_scalar_class_from_type_name(target_type);
+    } else {
+        mc_error(ctx, stmt, "unsupported compound-assignment target (not a variable, field or element)");
+        return -1;
+    }
+    if (width > 8) {
+        mc_error(ctx, stmt,
+                 "compound assignment requires a scalar target (the member is %u bytes)",
+                 width);
+        return -1;
+    }
+    if (width == 0) width = 8;
+    rescls = mc_compound_result_class(tcls, rcls);
+
+    if (target_is_reg) {
+        if (mc_emit_mov_acc_from_reg_id(ctx, reg_id) != 0) return -1;
+        if (mc_emit_u8(&ctx->code, 0x50) != 0) return -1;          /* push old value */
+        if (mc_emit_expr(ctx, rhs) != 0) return -1;
+        if (mc_emit_u8(&ctx->code, 0x59) != 0) return -1;          /* pop rcx = old */
+        if (mc_emit_binary_reg_op_x86(ctx, op, tcls, rcls) != 0) {
+            if (ctx->err[0] == '\0')
+                mc_error(ctx, stmt, "operator '%s=' is not defined for this operand type", op);
+            return -1;
+        }
+        if (mc_emit_coerce_acc_to_type(ctx, rescls, target_type) != 0) return -1;
+        return mc_emit_mov_reg_id_from_acc(ctx, reg_id);
+    }
+    if (!have_addr) return -1;
+
+    /* [rsp] = address; the RHS runs with the address parked on the stack. */
+    if (mc_emit_u8(&ctx->code, 0x50) != 0) return -1;              /* push address */
+    if (mc_emit_expr(ctx, rhs) != 0) return -1;
+    if (mc_emit_u8(&ctx->code, 0x50) != 0) return -1;              /* push right */
+    /* mov rcx, [rsp+8] ; load left at its declared width ; mov rax, [rsp] */
+    if (mc_emit_u8(&ctx->code, 0x48) != 0 || mc_emit_u8(&ctx->code, 0x8B) != 0 ||
+        mc_emit_u8(&ctx->code, 0x4C) != 0 || mc_emit_u8(&ctx->code, 0x24) != 0 ||
+        mc_emit_u8(&ctx->code, 0x08) != 0) return -1;
+    if (mc_x86_load_rcx_from_rcx_ptr(ctx, width, target_type) != 0) return -1;
+    if (mc_emit_u8(&ctx->code, 0x48) != 0 || mc_emit_u8(&ctx->code, 0x8B) != 0 ||
+        mc_emit_u8(&ctx->code, 0x04) != 0 || mc_emit_u8(&ctx->code, 0x24) != 0) return -1; /* mov rax,[rsp] */
+    if (mc_emit_binary_reg_op_x86(ctx, op, tcls, rcls) != 0) {
+        if (ctx->err[0] == '\0')
+            mc_error(ctx, stmt, "operator '%s=' is not defined for this operand type", op);
+        return -1;
+    }
+    if (mc_emit_u8(&ctx->code, 0x48) != 0 || mc_emit_u8(&ctx->code, 0x83) != 0 ||
+        mc_emit_u8(&ctx->code, 0xC4) != 0 || mc_emit_u8(&ctx->code, 0x08) != 0) return -1; /* add rsp,8 */
+    if (mc_emit_coerce_acc_to_type(ctx, rescls, target_type) != 0) return -1;
+    if (mc_emit_u8(&ctx->code, 0x59) != 0) return -1;              /* pop rcx = address */
+    return mc_emit_store_acc_to_base_disp_width(ctx, 1, 0, width);
+}
+
+static int mc_emit_compound_assignment_a64(McCtx *ctx, ASTNode *stmt) {
+    ASTNode *target = stmt->data.assignment.left;
+    ASTNode *rhs = stmt->data.assignment.right;
+    const char *op = stmt->data.assignment.op;
+    McScalarClass tcls = MC_SC_UNKNOWN;
+    McScalarClass rcls;
+    McScalarClass rescls;
+    char typebuf[256];
+    const char *target_type = NULL;
+    uint32_t width = 8;
+    int target_is_reg = 0;
+    int reg_id = -1;
+    int have_addr = 0;
+    McSymbol *sym = NULL;
+
+    if (!ctx || !target || !rhs || !op[0]) return -1;
+    if (target->type == AST_PBIT_SLICE) {
+        mc_error(ctx, stmt, "compound assignment to a pbit slice is not supported");
+        return -1;
+    }
+    rcls = mc_expr_scalar_class(ctx, rhs);
+    if (target->type == AST_IDENT) {
+        const char *name = target->data.ident.name;
+        char reg_name[64];
+        if (!name) return -1;
+        sym = mc_find_symbol(ctx->local_symbols, ctx->local_symbol_count, name);
+        if (!sym) sym = mc_find_symbol(ctx->global_symbols, ctx->global_symbol_count, name);
+        if (sym) {
+            if (sym->kind == MC_SYM_CONST) {
+                mc_error(ctx, stmt, "cannot assign to constant '%s'", name);
+                return -1;
+            }
+            target_type = mc_symbol_scalar_type_name(sym, typebuf, sizeof(typebuf));
+            if (!target_type) target_type = sym->type_name;
+            tcls = mc_scalar_class_from_type_name(target_type);
+            width = mc_type_size_from_name(ctx, sym->type_name);
+            if (width == 0 || width > 8) width = 8;
+            if (sym->kind == MC_SYM_REG_ALIAS) {
+                target_is_reg = 1;
+                reg_id = sym->reg_id;
+                width = 8;
+            } else if (sym->kind == MC_SYM_STACK || sym->kind == MC_SYM_PARAM ||
+                       sym->kind == MC_SYM_GLOBAL || sym->kind == MC_SYM_PULSE_MEM) {
+                if (sym->kind == MC_SYM_STACK) {
+                    if (mc_emit_a64_stack_addr(ctx, 0, sym->stack_offset) != 0) return -1;
+                } else if (mc_symbol_base_addr_to_rax(ctx, sym) != 0) {
+                    return -1;
+                }
+                have_addr = 1;
+            } else {
+                mc_error(ctx, stmt, "unsupported compound-assignment target '%s'", name);
+                return -1;
+            }
+        } else {
+            reg_id = mc_a64_reg_id_from_name(name);
+            if (reg_id < 0 && mc_parse_reg_pseudo_any(name, reg_name, sizeof(reg_name)) == 0)
+                reg_id = mc_a64_reg_id_from_name(reg_name);
+            if (reg_id < 0) {
+                mc_error(ctx, stmt, "undeclared compound-assignment target '%s'", name);
+                return -1;
+            }
+            target_is_reg = 1;
+            width = 8;
+        }
+    } else if (target->type == AST_ACCESS) {
+        if (target->data.access.member &&
+            strcmp(target->data.access.member, "[index]") == 0) {
+            width = mc_access_index_elem_size(ctx, target);
+            target_type = mc_access_runtime_type_name(ctx, target);
+            if (mc_emit_indexed_address(ctx, target) != 0) return -1;
+            have_addr = 1;
+        } else {
+            McSymbol *obj_sym = NULL;
+            McStructField *field = NULL;
+            if (mc_resolve_access_layout(ctx, target, &obj_sym, &field) != 0 ||
+                !obj_sym || !field) {
+                mc_error(ctx, stmt,
+                         "Cannot resolve field access '%s' for compound assignment on "
+                         "AArch64 (the base must be a variable whose struct layout is "
+                         "known)",
+                         target->data.access.member ? target->data.access.member : "?");
+                return -1;
+            }
+            if (mc_symbol_type_is_ptr_like(obj_sym)) {
+                if (mc_symbol_pointer_base_to_rax(ctx, obj_sym) != 0) return -1;
+            } else {
+                if (mc_symbol_base_addr_to_rax(ctx, obj_sym) != 0) return -1;
+            }
+            if (field->offset != 0) {
+                if (mc_emit_a64_adjust_reg_imm(ctx, 0, 0, (int32_t)field->offset) != 0)
+                    return -1;
+            }
+            target_type = field->type_name;
+            width = field->size;
+            have_addr = 1;
+        }
+        tcls = mc_scalar_class_from_type_name(target_type);
+    } else {
+        mc_error(ctx, stmt, "unsupported compound-assignment target");
+        return -1;
+    }
+    if (width > 8) {
+        mc_error(ctx, stmt,
+                 "compound assignment requires a scalar target (the member is %u bytes)",
+                 width);
+        return -1;
+    }
+    if (width == 0) width = 8;
+    rescls = mc_compound_result_class(tcls, rcls);
+
+    if (target_is_reg) {
+        if (mc_emit_mov_acc_from_reg_id(ctx, reg_id) != 0) return -1;
+        if (mc_emit_a64_push_reg(ctx, 0) != 0) return -1;
+        if (mc_emit_expr(ctx, rhs) != 0) return -1;
+        if (mc_emit_a64_pop_reg(ctx, 1) != 0) return -1;
+        if (mc_emit_binary_reg_op_a64(ctx, op, tcls, rcls) != 0) {
+            if (ctx->err[0] == '\0')
+                mc_error(ctx, stmt, "operator '%s=' is not defined for this operand type", op);
+            return -1;
+        }
+        if (mc_emit_coerce_acc_to_type(ctx, rescls, target_type) != 0) return -1;
+        return mc_emit_mov_reg_id_from_acc(ctx, reg_id);
+    }
+    if (!have_addr) return -1;
+    if (mc_emit_a64_push_reg(ctx, 0) != 0) return -1;              /* push address */
+    if (mc_emit_expr(ctx, rhs) != 0) return -1;
+    if (mc_emit_a64_push_reg(ctx, 0) != 0) return -1;              /* push right */
+    if (mc_emit_a64_insn(&ctx->code, a64_insn_ldr_imm(1, 31, 16, 8)) != 0) return -1; /* X1 = address */
+    if (mc_emit_a64_memop_disp(ctx, 1, 1, 1, 0, (int)width) != 0) return -1;          /* X1 = left */
+    if (mc_type_name_is_signed_int(target_type)) {
+        if (width == 1) {
+            if (mc_emit_a64_insn(&ctx->code, a64_insn_sxtb_reg(1, 1)) != 0) return -1;
+        } else if (width == 2) {
+            if (mc_emit_a64_insn(&ctx->code, a64_insn_sxth_reg(1, 1)) != 0) return -1;
+        } else if (width == 4) {
+            if (mc_emit_a64_insn(&ctx->code, a64_insn_sxtw_reg(1, 1)) != 0) return -1;
+        }
+    }
+    if (mc_emit_a64_insn(&ctx->code, a64_insn_ldr_imm(0, 31, 0, 8)) != 0) return -1;  /* X0 = right */
+    if (mc_emit_a64_insn(&ctx->code, a64_insn_add_imm(31, 31, 16)) != 0) return -1;     /* drop right slot */
+    if (mc_emit_binary_reg_op_a64(ctx, op, tcls, rcls) != 0) {
+        if (ctx->err[0] == '\0')
+            mc_error(ctx, stmt, "operator '%s=' is not defined for this operand type", op);
+        return -1;
+    }
+    if (mc_emit_coerce_acc_to_type(ctx, rescls, target_type) != 0) return -1;
+    if (mc_emit_a64_pop_reg(ctx, 1) != 0) return -1;               /* X1 = address */
+    return mc_emit_a64_memop_disp(ctx, 0, 0, 1, 0, (int)width);
+}
+
+static int mc_emit_compound_assignment(McCtx *ctx, ASTNode *stmt) {
+    if (!ctx || !stmt || stmt->type != AST_ASSIGNMENT) return -1;
+    if (mc_is_aarch64(ctx)) return mc_emit_compound_assignment_a64(ctx, stmt);
+    if (!mc_is_x64(ctx)) {
+        mc_error(ctx, stmt, "compound assignment requires a 64-bit target");
+        return -1;
+    }
+    return mc_emit_compound_assignment_x86(ctx, stmt);
+}
+
 static int mc_emit_expr(McCtx *ctx, ASTNode *expr) {
     const char *op;
     int i;
     if (expr->type == AST_PBIT_SLICE) {
         // Evaluate start offset of the slice
-        McSymbol *sym = mc_find_symbol(ctx->local_symbols, ctx->local_symbol_count, expr->data.pbit_slice.object->data.ident.name);
+        McSymbol *sym;
+        if (mc_is_aarch64(ctx)) {
+            mc_error(ctx, expr, "pbit slices are not supported on AArch64");
+            return -1;
+        }
+        sym = mc_find_symbol(ctx->local_symbols, ctx->local_symbol_count, expr->data.pbit_slice.object->data.ident.name);
         if (!sym) return -1;
         if (expr->data.pbit_slice.is_full_block) {
             return mc_emit_load_acc_from_stack(ctx, sym->stack_offset);
@@ -10130,7 +13019,10 @@ static int mc_emit_expr(McCtx *ctx, ASTNode *expr) {
     switch (expr->type) {
         case AST_LITERAL:
             if (expr->data.literal.is_float) {
-                return mc_emit_mov_acc_imm(ctx, (int64_t)expr->data.literal.value.float_value);
+                /* Keep the IEEE-754 bits (see mc_emit_expr_a64). */
+                union { double d; uint64_t u; } bits;
+                bits.d = expr->data.literal.value.float_value;
+                return mc_emit_mov_acc_imm(ctx, (int64_t)bits.u);
             }
             if (expr->data.literal.is_string && expr->data.literal.value.str_value) {
                 return mc_emit_cstring_ptr(ctx, expr->data.literal.value.str_value);
@@ -10307,24 +13199,14 @@ static int mc_emit_expr(McCtx *ctx, ASTNode *expr) {
             return -1;
         }
         case AST_TYPECAST: {
+            McScalarClass from = mc_expr_scalar_class(ctx, expr->data.typecast.expr);
             if (mc_emit_expr(ctx, expr->data.typecast.expr) != 0) return -1;
-            if (!mc_is_aarch64(ctx) &&
-                expr->data.typecast.target_type &&
+            if (expr->data.typecast.target_type &&
                 expr->data.typecast.target_type->type == AST_TYPE &&
                 expr->data.typecast.target_type->data.type.name) {
-                const char *tgt = expr->data.typecast.target_type->data.type.name;
-                if (strcmp(tgt, "UInt8") == 0 || strcmp(tgt, "Int8") == 0) {
-                    if (mc_emit_u8(&ctx->code, 0x0F) != 0 ||
-                        mc_emit_u8(&ctx->code, 0xB6) != 0 ||
-                        mc_emit_u8(&ctx->code, 0xC0) != 0) return -1; /* movzx eax, al */
-                } else if (strcmp(tgt, "UInt16") == 0 || strcmp(tgt, "Int16") == 0) {
-                    if (mc_emit_u8(&ctx->code, 0x0F) != 0 ||
-                        mc_emit_u8(&ctx->code, 0xB7) != 0 ||
-                        mc_emit_u8(&ctx->code, 0xC0) != 0) return -1; /* movzx eax, ax */
-                } else if (strcmp(tgt, "UInt32") == 0 || strcmp(tgt, "Int32") == 0) {
-                    if (mc_emit_u8(&ctx->code, 0x89) != 0 ||
-                        mc_emit_u8(&ctx->code, 0xC0) != 0) return -1; /* mov eax, eax (清空 rax 高 32 位) */
-                }
+                if (mc_emit_cast_acc_to_type_x86(ctx, from,
+                                                 expr->data.typecast.target_type->data.type.name) != 0)
+                    return -1;
             }
             return 0;
         }
@@ -10359,16 +13241,66 @@ static int mc_emit_expr(McCtx *ctx, ASTNode *expr) {
                  * `Mem/LoadU32(mt + 0x08)` read `version || count` and Find/Module
                  * returned 2 ("the module table has no Entry.aki") for a table that
                  * contained it. */
-                return mc_emit_deref_load(ctx, mc_deref_scalar_width(ctx, expr->data.unary_op.operand));
+                {
+                    uint32_t dw = mc_deref_scalar_width(ctx, expr->data.unary_op.operand);
+                    const char *pt = mc_pointer_pointee_name(ctx, expr->data.unary_op.operand);
+                    if (mc_emit_deref_load(ctx, dw) != 0) return -1;
+                    if (pt && mc_type_name_is_signed_int(pt))
+                        return mc_emit_x86_extend_acc_for_type(ctx, pt, 1);
+                    return 0;
+                }
             } else if (strcmp(op, "-") == 0) {
+                int fw = mc_expr_float_width(ctx, expr->data.unary_op.operand);
+                if (fw) {
+                    /* Flip the IEEE-754 sign bit; two's-complement NEG would
+                     * scramble the exponent/mantissa of a float. */
+                    if (fw == 8) {
+                        if (mc_x86_movq_xmm_gpr(ctx, 0, 0, 1) != 0) return -1;
+                        if (mc_emit_u8(&ctx->code, 0x48) != 0 || mc_emit_u8(&ctx->code, 0xB9) != 0 ||
+                            mc_emit_u32(&ctx->code, 0x00000000u) != 0 ||
+                            mc_emit_u32(&ctx->code, 0x80000000u) != 0) return -1;   /* mov rcx, 1<<63 */
+                        if (mc_x86_movq_xmm_gpr(ctx, 1, 1, 1) != 0) return -1;
+                        if (mc_emit_u8(&ctx->code, 0x66) != 0 || mc_emit_u8(&ctx->code, 0x0F) != 0 ||
+                            mc_emit_u8(&ctx->code, 0x57) != 0 || mc_emit_u8(&ctx->code, 0xC1) != 0) return -1; /* xorpd */
+                        return mc_x86_movq_xmm_gpr(ctx, 0, 0, 0);
+                    }
+                    if (mc_x86_movd_xmm_gpr(ctx, 0, 0, 1) != 0) return -1;
+                    if (mc_emit_u8(&ctx->code, 0xB9) != 0 ||
+                        mc_emit_u32(&ctx->code, 0x80000000u) != 0) return -1;       /* mov ecx, 1<<31 */
+                    if (mc_x86_movd_xmm_gpr(ctx, 1, 1, 1) != 0) return -1;
+                    if (mc_emit_u8(&ctx->code, 0x0F) != 0 || mc_emit_u8(&ctx->code, 0x57) != 0 ||
+                        mc_emit_u8(&ctx->code, 0xC1) != 0) return -1;               /* xorps */
+                    return mc_x86_movd_xmm_gpr(ctx, 0, 0, 0);
+                }
                 if (mc_is_x64(ctx) && mc_emit_u8(&ctx->code, 0x48) != 0) return -1;
                 return (mc_emit_u8(&ctx->code, 0xF7) || mc_emit_u8(&ctx->code, 0xD8)) ? -1 : 0;
             } else if (strcmp(op, "!") == 0) {
+                int fw = mc_expr_float_width(ctx, expr->data.unary_op.operand);
+                if (fw) {
+                    /* `!f` is (f == 0.0); NaN is truthy (converts to a non-zero
+                     * integer sentinel), -0.0 is falsy. */
+                    if (fw == 8) {
+                        if (mc_x86_movq_xmm_gpr(ctx, 0, 0, 1) != 0) return -1;
+                    } else {
+                        if (mc_x86_movd_xmm_gpr(ctx, 0, 0, 1) != 0) return -1;
+                    }
+                    if (mc_x86_fp_to_int(ctx, 0, fw == 8, MC_SC_SINT) != 0) return -1;
+                    if (mc_emit_u8(&ctx->code, 0x48) != 0 || mc_emit_u8(&ctx->code, 0x85) != 0 ||
+                        mc_emit_u8(&ctx->code, 0xC0) != 0) return -1;
+                    if (mc_emit_u8(&ctx->code, 0x0F) != 0 || mc_emit_u8(&ctx->code, 0x94) != 0 ||
+                        mc_emit_u8(&ctx->code, 0xC0) != 0) return -1;
+                    return (mc_emit_u8(&ctx->code, 0x0F) || mc_emit_u8(&ctx->code, 0xB6) ||
+                            mc_emit_u8(&ctx->code, 0xC0)) ? -1 : 0;
+                }
                 if (mc_is_x64(ctx) && mc_emit_u8(&ctx->code, 0x48) != 0) return -1;
                 if (mc_emit_u8(&ctx->code, 0x85) != 0 || mc_emit_u8(&ctx->code, 0xC0) != 0) return -1;
                 if (mc_emit_u8(&ctx->code, 0x0F) != 0 || mc_emit_u8(&ctx->code, 0x94) != 0 || mc_emit_u8(&ctx->code, 0xC0) != 0) return -1;
                 return (mc_emit_u8(&ctx->code, 0x0F) || mc_emit_u8(&ctx->code, 0xB6) || mc_emit_u8(&ctx->code, 0xC0)) ? -1 : 0;
             } else if (strcmp(op, "~") == 0) {
+                if (mc_expr_float_width(ctx, expr->data.unary_op.operand)) {
+                    mc_error(ctx, expr, "operator '~' is not defined for floating point");
+                    return -1;
+                }
                 if (mc_is_x64(ctx) && mc_emit_u8(&ctx->code, 0x48) != 0) return -1;
                 return (mc_emit_u8(&ctx->code, 0xF7) || mc_emit_u8(&ctx->code, 0xD0)) ? -1 : 0;
             }
@@ -10401,217 +13333,165 @@ static int mc_emit_expr(McCtx *ctx, ASTNode *expr) {
              * 其余算术/逻辑仍用 RCX（它们不承担"调用方寄存器需要跨表达式存活"
              * 的语义，且 R-47 的存储 scratch 会在 RCX 被绑定时让位给 R10）。
              * 16/32 位机器仍走历史编码（`41 5A` 在 32 位下解码为 inc ecx; pop edx）。 */
-            if (strcmp(op, "==") == 0 || strcmp(op, "!=") == 0 ||
-                strcmp(op, "<") == 0 || strcmp(op, "<=") == 0 ||
-                strcmp(op, ">") == 0 || strcmp(op, ">=") == 0) {
-                if (!mc_is_x64(ctx)) {
-                    if (mc_emit_u8(&ctx->code, 0x41) != 0) return -1;
-                    if (mc_emit_u8(&ctx->code, 0x5A) != 0) return -1; /* 32/16-bit: inc ecx; pop edx */
+            {
+                McScalarClass lc = mc_expr_scalar_class(ctx, expr->data.binary_op.left);
+                McScalarClass rc = mc_expr_scalar_class(ctx, expr->data.binary_op.right);
+                int is_cmp = strcmp(op, "==") == 0 || strcmp(op, "!=") == 0 ||
+                             strcmp(op, "<") == 0 || strcmp(op, "<=") == 0 ||
+                             strcmp(op, ">") == 0 || strcmp(op, ">=") == 0;
+                int is_fp_cmp = is_cmp && (lc == MC_SC_F32 || lc == MC_SC_F64 ||
+                                           rc == MC_SC_F32 || rc == MC_SC_F64);
+                /* Integer comparisons read the left operand straight off the stack
+                 * (`cmp [rsp], rax`, R-54) so no scratch register -- and in
+                 * particular no ICC extended register -- is ever borrowed.
+                 * Arithmetic and floating comparisons pop it into RCX. */
+                if (is_cmp && !is_fp_cmp) {
+                    if (!mc_is_x64(ctx)) {
+                        if (mc_emit_u8(&ctx->code, 0x41) != 0) return -1;
+                        if (mc_emit_u8(&ctx->code, 0x5A) != 0) return -1;
+                    }
+                } else {
+                    if (mc_emit_u8(&ctx->code, 0x59) != 0) return -1; /* pop rcx */
                 }
-                /* x64：什么都不弹 —— 左操作数留在 [rsp] 交给下面的 cmp 读。 */
-            } else {
-                if (mc_emit_u8(&ctx->code, 0x59) != 0) return -1; /* pop cx/ecx/rcx */
-            }
 
-            if (strcmp(op, "+") == 0) {
-                if (mc_is_x64(ctx) && mc_emit_u8(&ctx->code, 0x48) != 0) return -1;
-                if (mc_emit_u8(&ctx->code, 0x01) != 0 || mc_emit_u8(&ctx->code, 0xC1) != 0) return -1;
-                if (mc_is_x64(ctx) && mc_emit_u8(&ctx->code, 0x48) != 0) return -1;
-                return (mc_emit_u8(&ctx->code, 0x89) || mc_emit_u8(&ctx->code, 0xC8)) ? -1 : 0;
-            } else if (strcmp(op, "-") == 0) {
-                if (mc_is_x64(ctx) && mc_emit_u8(&ctx->code, 0x48) != 0) return -1;
-                if (mc_emit_u8(&ctx->code, 0x29) != 0 || mc_emit_u8(&ctx->code, 0xC1) != 0) return -1;
-                if (mc_is_x64(ctx) && mc_emit_u8(&ctx->code, 0x48) != 0) return -1;
-                return (mc_emit_u8(&ctx->code, 0x89) || mc_emit_u8(&ctx->code, 0xC8)) ? -1 : 0;
-            } else if (strcmp(op, "*") == 0) {
-                if (mc_is_x64(ctx) && mc_emit_u8(&ctx->code, 0x48) != 0) return -1;
-                if (mc_emit_u8(&ctx->code, 0x0F) != 0 || mc_emit_u8(&ctx->code, 0xAF) != 0 || mc_emit_u8(&ctx->code, 0xC8) != 0) return -1;
-                if (mc_is_x64(ctx) && mc_emit_u8(&ctx->code, 0x48) != 0) return -1;
-                return (mc_emit_u8(&ctx->code, 0x89) || mc_emit_u8(&ctx->code, 0xC8)) ? -1 : 0;
-            } else if (strcmp(op, "÷") == 0 || strcmp(op, "%") == 0) {
-                /* R-25：`÷`/`%` 是**无符号**除法。
-                 *
-                 * 旧实现用 `cqo`/`cdq`/`cwd` + `idiv`（**有符号**）。对语言里占绝对
-                 * 主导地位的 `UInt64` 来说这是**静默算错**：任何 ≥ 0x8000_0000_0000_0000
-                 * 的被除数（地址、物理帧号、位掩码、哈希）都会被当成负数，
-                 * 商会变成负数、余数会带符号 —— 例如
-                 *     0xFFFF_FFFF_FFFF_F000 ÷ 0x1000
-                 * 有符号除法给出 0（甚至触发 #DE 商溢出），无符号给出 0xF_FFFF_FFFF_FFFF。
-                 * ARFD 的 `paddr ÷ PAGE_SIZE`（帧号推导）与 PDN 索引正是这个形状。
-                 *
-                 * 修正：把符号扩展换成**零扩展**（RDX/EDX/DX = 0），并把 `idiv` 换成
-                 * `div`。语言里 `UInt8/16/32/64` 全部因此得到正确语义。
-                 *
-                 * 已知限制（已登记 R-44）：`Int64`/`Int32` 这类有符号类型目前同样走
-                 * 这条路，因而得到无符号商。在此之前的规避方式是显式转成无符号语义
-                 * 计算；类型定向的除法（有符号类型仍用 `idiv`）需要二元算符携带类型
-                 * 信息，归 M1 编译器专项。**不得**在未做类型定向之前对有符号类型
-                 * 使用 `÷`/`%`。 */
-                if (mc_is_x64(ctx)) {
-                    /* R-54：除法同样不得借用 R10（弹性扩展寄存器组的一员）。
-                     * 除数是右操作数（此刻在 RAX），左操作数已经被前面 `pop rcx` 弹进 RCX。
-                     * 把除数留在栈上，用 `div qword [rsp]` 直接读它 —— 一个 scratch 都不借：
-                     *   push rax              ; 除数入栈
-                     *   mov rax, rcx          ; 被除数（左操作数）
-                     *   xor edx, edx          ; 零扩展 -> RDX:RAX
-                     *   div qword [rsp]       ; 48 F7 34 24
-                     *   add rsp, 8            ; 丢除数槽（DIV 已完成，标志位不再被读）
-                     * `%` 再 `mov rax, rdx` 取余数（ADD/ MOV 都不碰 RDX）。 */
-                    if (mc_emit_u8(&ctx->code, 0x50) != 0) return -1; /* push rax (divisor) */
-                    if (mc_emit_u8(&ctx->code, 0x48) != 0 || mc_emit_u8(&ctx->code, 0x89) != 0 || mc_emit_u8(&ctx->code, 0xC8) != 0) return -1; /* mov rax, rcx */
-                    if (mc_emit_u8(&ctx->code, 0x31) != 0 || mc_emit_u8(&ctx->code, 0xD2) != 0) return -1; /* xor edx, edx（零扩展 -> RDX = 0） */
-                    if (mc_emit_u8(&ctx->code, 0x48) != 0 || mc_emit_u8(&ctx->code, 0xF7) != 0 ||
-                        mc_emit_u8(&ctx->code, 0x34) != 0 || mc_emit_u8(&ctx->code, 0x24) != 0) return -1; /* div qword [rsp] */
-                    if (mc_emit_u8(&ctx->code, 0x48) != 0 || mc_emit_u8(&ctx->code, 0x83) != 0 ||
-                        mc_emit_u8(&ctx->code, 0xC4) != 0 || mc_emit_u8(&ctx->code, 0x08) != 0) return -1; /* add rsp, 8 */
-                    if (strcmp(op, "%") == 0) {
-                        return (mc_emit_u8(&ctx->code, 0x48) || mc_emit_u8(&ctx->code, 0x89) || mc_emit_u8(&ctx->code, 0xD0)) ? -1 : 0; /* mov rax, rdx */
+                if (is_fp_cmp) {
+                    /* UCOMISD/UCOMISS sets ZF/PF/CF; unordered sets all three,
+                     * so the ordered predicates need the PF mask. */
+                    int is_double = (lc == MC_SC_F64 || rc == MC_SC_F64);
+                    if (mc_x86_int_to_fp(ctx, 1, lc, is_double, 0) != 0) return -1;
+                    if (mc_x86_int_to_fp(ctx, 0, rc, is_double, 1) != 0) return -1;
+                    if (mc_x86_ucomis(ctx, is_double, 0, 1) != 0) return -1;
+                    if (strcmp(op, "==") == 0) {
+                        if (mc_emit_u8(&ctx->code, 0x0F) != 0 || mc_emit_u8(&ctx->code, 0x94) != 0 ||
+                            mc_emit_u8(&ctx->code, 0xC0) != 0) return -1;   /* sete al */
+                        if (mc_emit_u8(&ctx->code, 0x0F) != 0 || mc_emit_u8(&ctx->code, 0x9B) != 0 ||
+                            mc_emit_u8(&ctx->code, 0xC1) != 0) return -1;   /* setnp cl */
+                        if (mc_emit_u8(&ctx->code, 0x20) != 0 ||
+                            mc_emit_u8(&ctx->code, 0xC8) != 0) return -1;   /* and al, cl */
+                    } else if (strcmp(op, "!=") == 0) {
+                        if (mc_emit_u8(&ctx->code, 0x0F) != 0 || mc_emit_u8(&ctx->code, 0x95) != 0 ||
+                            mc_emit_u8(&ctx->code, 0xC0) != 0) return -1;   /* setne al */
+                        if (mc_emit_u8(&ctx->code, 0x0F) != 0 || mc_emit_u8(&ctx->code, 0x9A) != 0 ||
+                            mc_emit_u8(&ctx->code, 0xC1) != 0) return -1;   /* setp cl */
+                        if (mc_emit_u8(&ctx->code, 0x08) != 0 ||
+                            mc_emit_u8(&ctx->code, 0xC8) != 0) return -1;   /* or al, cl */
+                    } else if (strcmp(op, "<") == 0) {
+                        if (mc_emit_u8(&ctx->code, 0x0F) != 0 || mc_emit_u8(&ctx->code, 0x92) != 0 ||
+                            mc_emit_u8(&ctx->code, 0xC0) != 0) return -1;   /* setb al */
+                        if (mc_emit_u8(&ctx->code, 0x0F) != 0 || mc_emit_u8(&ctx->code, 0x9B) != 0 ||
+                            mc_emit_u8(&ctx->code, 0xC1) != 0) return -1;   /* setnp cl */
+                        if (mc_emit_u8(&ctx->code, 0x20) != 0 ||
+                            mc_emit_u8(&ctx->code, 0xC8) != 0) return -1;   /* and al, cl */
+                    } else if (strcmp(op, "<=") == 0) {
+                        if (mc_emit_u8(&ctx->code, 0x0F) != 0 || mc_emit_u8(&ctx->code, 0x96) != 0 ||
+                            mc_emit_u8(&ctx->code, 0xC0) != 0) return -1;   /* setbe al */
+                        if (mc_emit_u8(&ctx->code, 0x0F) != 0 || mc_emit_u8(&ctx->code, 0x9B) != 0 ||
+                            mc_emit_u8(&ctx->code, 0xC1) != 0) return -1;   /* setnp cl */
+                        if (mc_emit_u8(&ctx->code, 0x20) != 0 ||
+                            mc_emit_u8(&ctx->code, 0xC8) != 0) return -1;   /* and al, cl */
+                    } else if (strcmp(op, ">") == 0) {
+                        if (mc_emit_u8(&ctx->code, 0x0F) != 0 || mc_emit_u8(&ctx->code, 0x97) != 0 ||
+                            mc_emit_u8(&ctx->code, 0xC0) != 0) return -1;   /* seta al */
+                    } else {
+                        if (mc_emit_u8(&ctx->code, 0x0F) != 0 || mc_emit_u8(&ctx->code, 0x93) != 0 ||
+                            mc_emit_u8(&ctx->code, 0xC0) != 0) return -1;   /* setae al */
+                    }
+                    return (mc_emit_u8(&ctx->code, 0x0F) || mc_emit_u8(&ctx->code, 0xB6) ||
+                            mc_emit_u8(&ctx->code, 0xC0)) ? -1 : 0;
+                }
+
+                if (is_cmp) {
+                    uint8_t setcc = 0x94;
+                    int is_signed = mc_scalar_op_signedness(lc, rc);
+                    if (mc_is_x64(ctx)) {
+                        if (mc_emit_u8(&ctx->code, 0x48) != 0) return -1;
+                        if (mc_emit_u8(&ctx->code, 0x39) != 0) return -1;
+                        if (mc_emit_u8(&ctx->code, 0x04) != 0) return -1;   /* ModR/M: [rsp] */
+                        if (mc_emit_u8(&ctx->code, 0x24) != 0) return -1;   /* SIB: base = rsp */
+                    } else {
+                        if (mc_emit_u8(&ctx->code, 0x39) != 0 || mc_emit_u8(&ctx->code, 0xC2) != 0) return -1;
+                    }
+                    if (mc_emit_u8(&ctx->code, 0x0F) != 0) return -1;
+                    if (strcmp(op, "==") == 0) setcc = 0x94;                 /* sete  */
+                    else if (strcmp(op, "!=") == 0) setcc = 0x95;            /* setne */
+                    else if (strcmp(op, "<") == 0) setcc = is_signed ? 0x9C : 0x92;
+                    else if (strcmp(op, "<=") == 0) setcc = is_signed ? 0x9E : 0x96;
+                    else if (strcmp(op, ">") == 0) setcc = is_signed ? 0x9F : 0x97;
+                    else setcc = is_signed ? 0x9D : 0x93;
+                    if (mc_emit_u8(&ctx->code, setcc) != 0) return -1;
+                    if (mc_emit_u8(&ctx->code, 0xC0) != 0) return -1;
+                    /* SETcc already consumed the flags; only now drop the slot. */
+                    if (mc_is_x64(ctx)) {
+                        if (mc_emit_u8(&ctx->code, 0x48) != 0) return -1;
+                        if (mc_emit_u8(&ctx->code, 0x83) != 0) return -1;
+                        if (mc_emit_u8(&ctx->code, 0xC4) != 0) return -1;
+                        if (mc_emit_u8(&ctx->code, 0x08) != 0) return -1;   /* add rsp, 8 */
+                    }
+                    return (mc_emit_u8(&ctx->code, 0x0F) || mc_emit_u8(&ctx->code, 0xB6) ||
+                            mc_emit_u8(&ctx->code, 0xC0)) ? -1 : 0;
+                }
+
+                if (strcmp(op, "&&") == 0 || strcmp(op, "||") == 0) {
+                    /* Float truthiness is `value != 0.0` (NaN is true, -0.0 is
+                     * false), not `bits != 0`. */
+                    if (lc == MC_SC_F32 || lc == MC_SC_F64 ||
+                        rc == MC_SC_F32 || rc == MC_SC_F64) {
+                        if (rc == MC_SC_F32 || rc == MC_SC_F64) {
+                            if (mc_emit_cast_acc_to_type_x86(ctx, rc, "Bool") != 0) return -1;
+                        }
+                        if (lc == MC_SC_F32 || lc == MC_SC_F64) {
+                            if (mc_emit_u8(&ctx->code, 0x50) != 0) return -1;   /* push right */
+                            if (mc_emit_u8(&ctx->code, 0x48) != 0 ||
+                                mc_emit_u8(&ctx->code, 0x89) != 0 ||
+                                mc_emit_u8(&ctx->code, 0xC8) != 0) return -1;   /* mov rax, rcx */
+                            if (mc_emit_cast_acc_to_type_x86(ctx, lc, "Bool") != 0) return -1;
+                            if (mc_emit_u8(&ctx->code, 0x48) != 0 ||
+                                mc_emit_u8(&ctx->code, 0x89) != 0 ||
+                                mc_emit_u8(&ctx->code, 0xC1) != 0) return -1;   /* mov rcx, rax */
+                            if (mc_emit_u8(&ctx->code, 0x58) != 0) return -1;   /* pop right */
+                        }
+                    }
+                    if (mc_is_x64(ctx) && mc_emit_u8(&ctx->code, 0x48) != 0) return -1;
+                    if (mc_emit_u8(&ctx->code, 0x85) != 0 || mc_emit_u8(&ctx->code, 0xC9) != 0) return -1;
+                    if (mc_emit_u8(&ctx->code, 0x0F) != 0 || mc_emit_u8(&ctx->code, 0x95) != 0 || mc_emit_u8(&ctx->code, 0xC1) != 0) return -1;
+                    if (mc_emit_u8(&ctx->code, 0x0F) != 0 || mc_emit_u8(&ctx->code, 0xB6) != 0 || mc_emit_u8(&ctx->code, 0xC9) != 0) return -1;
+                    if (mc_is_x64(ctx) && mc_emit_u8(&ctx->code, 0x48) != 0) return -1;
+                    if (mc_emit_u8(&ctx->code, 0x85) != 0 || mc_emit_u8(&ctx->code, 0xC0) != 0) return -1;
+                    if (mc_emit_u8(&ctx->code, 0x0F) != 0 || mc_emit_u8(&ctx->code, 0x95) != 0 || mc_emit_u8(&ctx->code, 0xC0) != 0) return -1;
+                    if (mc_emit_u8(&ctx->code, 0x0F) != 0 || mc_emit_u8(&ctx->code, 0xB6) != 0 || mc_emit_u8(&ctx->code, 0xC0) != 0) return -1;
+                    if (strcmp(op, "&&") == 0) {
+                        if (mc_emit_u8(&ctx->code, 0x21) != 0 || mc_emit_u8(&ctx->code, 0xC1) != 0) return -1;
+                    } else {
+                        if (mc_emit_u8(&ctx->code, 0x09) != 0 || mc_emit_u8(&ctx->code, 0xC1) != 0) return -1;
+                    }
+                    return (mc_emit_u8(&ctx->code, 0x89) || mc_emit_u8(&ctx->code, 0xC8)) ? -1 : 0;
+                }
+                if (strcmp(op, "??") == 0) {
+                    if (mc_is_x64(ctx) && mc_emit_u8(&ctx->code, 0x48) != 0) return -1;
+                    if (mc_emit_u8(&ctx->code, 0x85) != 0 || mc_emit_u8(&ctx->code, 0xC9) != 0) return -1;
+                    if (mc_emit_u8(&ctx->code, 0x74) != 0) return -1;
+                    if (mc_emit_u8(&ctx->code, mc_is_x64(ctx) ? 0x03 : 0x02) != 0) return -1;
+                    if (mc_is_x64(ctx) && mc_emit_u8(&ctx->code, 0x48) != 0) return -1;
+                    if (mc_emit_u8(&ctx->code, 0x89) != 0 || mc_emit_u8(&ctx->code, 0xC8) != 0) return -1;
+                    return 0;
+                }
+                if (strcmp(op, "+") == 0 || strcmp(op, "-") == 0 ||
+                    strcmp(op, "*") == 0 || strcmp(op, "÷") == 0 ||
+                    strcmp(op, "%") == 0 || strcmp(op, "&") == 0 ||
+                    strcmp(op, "|") == 0 || strcmp(op, "^") == 0 ||
+                    strcmp(op, "<<") == 0 || strcmp(op, ">>") == 0) {
+                    int rc2 = mc_emit_binary_reg_op_x86(ctx, op, lc, rc);
+                    if (rc2 != 0) {
+                        if (ctx->err[0] == '\0') {
+                            mc_error(ctx, expr,
+                                     "operator '%s' is not defined for this operand type "
+                                     "(floating point supports +, -, *, ÷ and comparisons)",
+                                     op);
+                        }
+                        return -1;
                     }
                     return 0;
                 }
-                if (ctx->machine_bits == 32) {
-                    if (mc_emit_u8(&ctx->code, 0x89) != 0 || mc_emit_u8(&ctx->code, 0xC3) != 0) return -1; /* mov ebx, eax */
-                    if (mc_emit_u8(&ctx->code, 0x89) != 0 || mc_emit_u8(&ctx->code, 0xC8) != 0) return -1; /* mov eax, ecx */
-                    if (mc_emit_u8(&ctx->code, 0x31) != 0 || mc_emit_u8(&ctx->code, 0xD2) != 0) return -1; /* xor edx, edx */
-                    if (mc_emit_u8(&ctx->code, 0xF7) != 0 || mc_emit_u8(&ctx->code, 0xF3) != 0) return -1; /* div ebx */
-                    if (strcmp(op, "%") == 0) {
-                        return (mc_emit_u8(&ctx->code, 0x89) || mc_emit_u8(&ctx->code, 0xD0)) ? -1 : 0; /* mov eax, edx */
-                    }
-                    return 0;
-                }
-                if (mc_emit_u8(&ctx->code, 0x89) != 0 || mc_emit_u8(&ctx->code, 0xC3) != 0) return -1; /* mov bx, ax */
-                if (mc_emit_u8(&ctx->code, 0x89) != 0 || mc_emit_u8(&ctx->code, 0xC8) != 0) return -1; /* mov ax, cx */
-                if (mc_emit_u8(&ctx->code, 0x31) != 0 || mc_emit_u8(&ctx->code, 0xD2) != 0) return -1; /* xor dx, dx */
-                if (mc_emit_u8(&ctx->code, 0xF7) != 0 || mc_emit_u8(&ctx->code, 0xF3) != 0) return -1; /* div bx */
-                if (strcmp(op, "%") == 0) {
-                    return (mc_emit_u8(&ctx->code, 0x89) || mc_emit_u8(&ctx->code, 0xD0)) ? -1 : 0; /* mov ax, dx */
-                }
-                return 0;
-            } else if (strcmp(op, "==") == 0 || strcmp(op, "!=") == 0 ||
-                       strcmp(op, "<") == 0 || strcmp(op, "<=") == 0 ||
-                       strcmp(op, ">") == 0 || strcmp(op, ">=") == 0) {
-                uint8_t setcc = 0x94;
-                /* R-53：关系比较必须用**无符号**条件码。
-                 *
-                 * 旧实现发的是有符号的 setl/setle/setg/setge（0x9C/0x9E/0x9F/0x9D）。
-                 * 对语言里占绝对主导的 UInt64 而言这是**静默算错**：任何 ≥ 2^63 的
-                 * 操作数（地址、物理帧号、位掩码、哈希）都会被当成负数。实测触发点：
-                 * 引导栈迁移的区间校验 `rsp >= 0x50000 && rsp < 0x60000`，在 rsp 恰好
-                 * 等于 0x60000 时被有符号 setl 判成"小于下界"，于是产品自证误报 FAIL。
-                 * 这与 R-25（`÷`/`%` 用 idiv）是同一族缺陷、同一种修法。
-                 *
-                 * `Int64`/`Int32` 这类有符号类型目前同样得到无符号比较，这是本修复的
-                 * 已知代价（与除法的 R-44 同源）：类型定向的比较需要二元算符携带类型
-                 * 信息，归 M1 编译器专项。**在做类型定向之前，不得对有符号类型使用关系
-                 * 比较。**（AethelOS 内核与 AELibrary 均零处使用有符号类型。）
-                 *
-                 * 注意 `==`/`!=` 与符号无关，保持 sete/setne。 */
-                /* R-54: x64 用 `cmp [rsp], rax` 直接和栈顶的左操作数比较（48 39 04 24）。
-                 * 语义与 `cmp r10, rax` 完全一致（都是 左 - 右），但一个寄存器都不借。
-                 * 16/32 位保留历史编码 `39 C2`（cmp edx, eax），与既有的 `41 5A` 成对。 */
-                if (mc_is_x64(ctx)) {
-                    if (mc_emit_u8(&ctx->code, 0x48) != 0) return -1;
-                    if (mc_emit_u8(&ctx->code, 0x39) != 0) return -1;
-                    if (mc_emit_u8(&ctx->code, 0x04) != 0) return -1; /* ModR/M: [rsp] */
-                    if (mc_emit_u8(&ctx->code, 0x24) != 0) return -1; /* SIB: base = rsp */
-                } else {
-                    if (mc_emit_u8(&ctx->code, 0x39) != 0 || mc_emit_u8(&ctx->code, 0xC2) != 0) return -1;
-                }
-                if (mc_emit_u8(&ctx->code, 0x0F) != 0) return -1;
-                if (strcmp(op, "==") == 0) setcc = 0x94;      /* sete  */
-                else if (strcmp(op, "!=") == 0) setcc = 0x95; /* setne */
-                else if (strcmp(op, "<") == 0) setcc = 0x92;  /* setb  (unsigned below) */
-                else if (strcmp(op, "<=") == 0) setcc = 0x96; /* setbe (unsigned below-or-equal) */
-                else if (strcmp(op, ">") == 0) setcc = 0x97;  /* seta  (unsigned above) */
-                else if (strcmp(op, ">=") == 0) setcc = 0x93; /* setae (unsigned above-or-equal) */
-                if (mc_emit_u8(&ctx->code, setcc) != 0) return -1;
-                if (mc_emit_u8(&ctx->code, 0xC0) != 0) return -1;
-                /* 条件码已经取走（SETcc 是最后一个读标志位的指令，MOVZX 不读），
-                 * 现在才允许改标志位：把栈顶的左操作数槽丢掉。 */
-                if (mc_is_x64(ctx)) {
-                    if (mc_emit_u8(&ctx->code, 0x48) != 0) return -1;
-                    if (mc_emit_u8(&ctx->code, 0x83) != 0) return -1;
-                    if (mc_emit_u8(&ctx->code, 0xC4) != 0) return -1;
-                    if (mc_emit_u8(&ctx->code, 0x08) != 0) return -1; /* add rsp, 8 */
-                }
-                return (mc_emit_u8(&ctx->code, 0x0F) || mc_emit_u8(&ctx->code, 0xB6) || mc_emit_u8(&ctx->code, 0xC0)) ? -1 : 0;
-            } else if (strcmp(op, "&") == 0) {
-                if (mc_is_x64(ctx) && mc_emit_u8(&ctx->code, 0x48) != 0) return -1;
-                if (mc_emit_u8(&ctx->code, 0x21) != 0 || mc_emit_u8(&ctx->code, 0xC1) != 0) return -1;
-                if (mc_is_x64(ctx) && mc_emit_u8(&ctx->code, 0x48) != 0) return -1;
-                return (mc_emit_u8(&ctx->code, 0x89) || mc_emit_u8(&ctx->code, 0xC8)) ? -1 : 0;
-            } else if (strcmp(op, "|") == 0) {
-                if (mc_is_x64(ctx) && mc_emit_u8(&ctx->code, 0x48) != 0) return -1;
-                if (mc_emit_u8(&ctx->code, 0x09) != 0 || mc_emit_u8(&ctx->code, 0xC1) != 0) return -1;
-                if (mc_is_x64(ctx) && mc_emit_u8(&ctx->code, 0x48) != 0) return -1;
-                return (mc_emit_u8(&ctx->code, 0x89) || mc_emit_u8(&ctx->code, 0xC8)) ? -1 : 0;
-            } else if (strcmp(op, "&&") == 0 || strcmp(op, "||") == 0) {
-                /* 宽度感知（与 `+`/`-`/`*` 同一约定）：REX 前缀只在 x86-64 发射。
-                 * `85 C9`/`85 C0` 在 16 位是 test cx,cx / test ax,ax，在 32 位是
-                 * test ecx,ecx / test eax,eax；setne/movzx/and/or/mov 的编码是
-                 * 模式中性的（操作数大小跟随模式默认）。旧的无条件 `48` 让
-                 * 16/32 位的发射带上 64 位 test —— x86-64 的字节不变。 */
-                if (mc_is_x64(ctx) && mc_emit_u8(&ctx->code, 0x48) != 0) return -1;
-                if (mc_emit_u8(&ctx->code, 0x85) != 0 || mc_emit_u8(&ctx->code, 0xC9) != 0) return -1; /* test cx/ecx/rcx */
-                if (mc_emit_u8(&ctx->code, 0x0F) != 0 || mc_emit_u8(&ctx->code, 0x95) != 0 || mc_emit_u8(&ctx->code, 0xC1) != 0) return -1; /* setne cl */
-                if (mc_emit_u8(&ctx->code, 0x0F) != 0 || mc_emit_u8(&ctx->code, 0xB6) != 0 || mc_emit_u8(&ctx->code, 0xC9) != 0) return -1; /* movzx cx/ecx, cl */
-                if (mc_is_x64(ctx) && mc_emit_u8(&ctx->code, 0x48) != 0) return -1;
-                if (mc_emit_u8(&ctx->code, 0x85) != 0 || mc_emit_u8(&ctx->code, 0xC0) != 0) return -1; /* test ax/eax/rax */
-                if (mc_emit_u8(&ctx->code, 0x0F) != 0 || mc_emit_u8(&ctx->code, 0x95) != 0 || mc_emit_u8(&ctx->code, 0xC0) != 0) return -1; /* setne al */
-                if (mc_emit_u8(&ctx->code, 0x0F) != 0 || mc_emit_u8(&ctx->code, 0xB6) != 0 || mc_emit_u8(&ctx->code, 0xC0) != 0) return -1; /* movzx ax/eax, al */
-                if (strcmp(op, "&&") == 0) {
-                    if (mc_emit_u8(&ctx->code, 0x21) != 0 || mc_emit_u8(&ctx->code, 0xC1) != 0) return -1; /* and cx/ecx, ax/eax */
-                } else {
-                    if (mc_emit_u8(&ctx->code, 0x09) != 0 || mc_emit_u8(&ctx->code, 0xC1) != 0) return -1; /* or cx/ecx, ax/eax */
-                }
-                return (mc_emit_u8(&ctx->code, 0x89) || mc_emit_u8(&ctx->code, 0xC8)) ? -1 : 0; /* mov ax/eax, cx/ecx */
-            } else if (strcmp(op, "??") == 0) {
-                /* Null coalesce：nil 在本语言里就是 0，所以 `a ?? b` =
-                 * (a != 0) ? a : b。协议把左操作数放在 CX/ECX/RCX、右操作数
-                 * 放在累加器 AX/EAX/RAX —— 右操作数已经在结果该在的位置，
-                 * 所以只有"取左"这一侧需要指令：
-                 *
-                 *   test cx/ecx/rcx          ; 左操作数是 nil 吗？
-                 *   jz   keep                ; 是 -> 右操作数原样保留
-                 *   mov  ax/eax/rax, cx/ecx/rcx
-                 *
-                 * jz 的位移就是后面那条 mov 的长度（16/32 位 2 字节，
-                 * x86-64 带 REX 前缀 3 字节）。无标签、无 fixup、无 CMOVcc
-                 * —— 16 位底线不得假设 PPro 级硬件；只借 CX/AX 与标志位，
-                 * R-54 的扩展寄存器规则同样成立。 */
-                if (mc_is_x64(ctx) && mc_emit_u8(&ctx->code, 0x48) != 0) return -1;
-                if (mc_emit_u8(&ctx->code, 0x85) != 0 || mc_emit_u8(&ctx->code, 0xC9) != 0) return -1; /* test cx/ecx/rcx */
-                if (mc_emit_u8(&ctx->code, 0x74) != 0) return -1;                                   /* jz rel8 */
-                if (mc_emit_u8(&ctx->code, mc_is_x64(ctx) ? 0x03 : 0x02) != 0) return -1;           /* 跳过下面的 mov */
-                if (mc_is_x64(ctx) && mc_emit_u8(&ctx->code, 0x48) != 0) return -1;
-                if (mc_emit_u8(&ctx->code, 0x89) != 0 || mc_emit_u8(&ctx->code, 0xC8) != 0) return -1; /* mov ax/eax/rax, cx/ecx/rcx */
-                return 0;
-            } else if (strcmp(op, "^") == 0) {
-                if (mc_is_x64(ctx) && mc_emit_u8(&ctx->code, 0x48) != 0) return -1;
-                if (mc_emit_u8(&ctx->code, 0x31) != 0 || mc_emit_u8(&ctx->code, 0xC1) != 0) return -1;
-                if (mc_is_x64(ctx) && mc_emit_u8(&ctx->code, 0x48) != 0) return -1;
-                return (mc_emit_u8(&ctx->code, 0x89) || mc_emit_u8(&ctx->code, 0xC8)) ? -1 : 0;
-            } else if (strcmp(op, "<<") == 0 || strcmp(op, ">>") == 0) {
-                /* 交换 rax (位移量) 和 rcx (被移数)，使位移量落入 cl 寄存器，同时保证被移数安全进入 rax */
-                if (mc_is_x64(ctx) && mc_emit_u8(&ctx->code, 0x48) != 0) return -1;
-                if (mc_emit_u8(&ctx->code, 0x91) != 0) return -1; /* xchg rax, rcx */
-
-                if (mc_is_x64(ctx) && mc_emit_u8(&ctx->code, 0x48) != 0) return -1;
-                if (strcmp(op, "<<") == 0) {
-                    if (mc_emit_u8(&ctx->code, 0xD3) != 0 || mc_emit_u8(&ctx->code, 0xE0) != 0) return -1; /* shl rax, cl */
-                } else {
-                    /* 逻辑右移 vs 算术右移：Aethelium 的无符号类型（UInt*）
-                     * 必须使用 shr（逻辑右移，高位补 0），只有有符号类型
-                     * （Int*）才使用 sar（算术右移，高位补符号位）。
-                     * 此前无条件发射 sar，导致 bit63=1 的 UInt64 值在高位
-                     * 补 1，破坏 (x<<n)|(x>>(64-n)) 形式的循环移位可逆性
-                     * （SSPA 控制流指纹校验、ROL/ROR 哈希即因此失败）。 */
-                    const char *left_type = mc_expr_runtime_type_name(ctx, expr->data.binary_op.left);
-                    int signed_shift = (left_type && strncmp(left_type, "Int", 3) == 0);
-                    if (mc_emit_u8(&ctx->code, 0xD3) != 0) return -1;
-                    return mc_emit_u8(&ctx->code, signed_shift ? 0xF8 : 0xE8); /* sar/shr rax, cl */
-                }
-                return 0;
             }
             /* 未支持/拼错的二元算符绝不静默返回（§8.1.4：不得让失败静默通过）。
              * 这里曾经是 `return 0`，把未实现的算符悄悄变成"只算右操作数"；
@@ -10951,9 +13831,19 @@ static int mc_emit_expr(McCtx *ctx, ASTNode *expr) {
                 }
 
                 /* 1. 无论是多少个参数，全部先压入栈中 (从右往左) */
-                for (i = total_args - 1; i >= 0; i--) {
-                    if (mc_emit_expr(ctx, expr->data.call.args[i]) != 0) return -1;
-                    if (mc_emit_u8(&ctx->code, 0x50) != 0) return -1; /* push rax */
+                {
+                    const McFuncSig *csig =
+                        (expr->data.call.func && expr->data.call.func->type == AST_IDENT)
+                            ? mc_find_func_sig(ctx, expr->data.call.func->data.ident.name)
+                            : NULL;
+                    for (i = total_args - 1; i >= 0; i--) {
+                        if (mc_emit_expr(ctx, expr->data.call.args[i]) != 0) return -1;
+                        if (csig && i < csig->param_count &&
+                            mc_emit_coerce_acc_to_type(ctx,
+                                                       mc_expr_scalar_class(ctx, expr->data.call.args[i]),
+                                                       csig->param_types[i]) != 0) return -1;
+                        if (mc_emit_u8(&ctx->code, 0x50) != 0) return -1; /* push rax */
+                    }
                 }
 
                 /* 2. 在 64 位模式下，将栈顶的前 6 个参数弹出到寄存器中 */
@@ -10991,7 +13881,9 @@ static int mc_emit_expr(McCtx *ctx, ASTNode *expr) {
         case AST_HW_ISA_CALL: {
             /* 硬件层 ISA 直通调用 - 作为表达式被处理 */
             if (!ctx->in_hardware_block) {
-                return -1;  /* ISA 调用仅在硬件块中允许 */
+                mc_error(ctx, expr,
+                         "'hardware\\isa\\...' is only valid inside a hardware { } block");
+                return -1;
             }
 
             if (expr->data.hw_isa_call.isa_operation &&
@@ -11117,7 +14009,13 @@ static int mc_emit_expr(McCtx *ctx, ASTNode *expr) {
                        preserve compilation by materializing zero. */
                     return mc_emit_mov_acc_imm(ctx, 0);
                 }
-                return mc_emit_load_acc_from_rax_disp(ctx, 0, elem_size);
+                {
+                    const char *etype = mc_access_runtime_type_name(ctx, expr);
+                    if (mc_emit_load_acc_from_rax_disp(ctx, 0, elem_size) != 0) return -1;
+                    if (mc_type_name_is_signed_int(etype))
+                        return mc_emit_x86_extend_acc_for_type(ctx, etype, 1);
+                    return 0;
+                }
             }
             
             if (ctx->in_hardware_block && expr->data.access.member) {
@@ -11236,7 +14134,10 @@ static int mc_emit_expr(McCtx *ctx, ASTNode *expr) {
                 
                 // 尝试寻址
                 if (mc_emit_address_of_access(ctx, expr, &field_type, &field_size) == 0) {
-                    return mc_emit_load_acc_from_rax_disp(ctx, 0, field_size);
+                    if (mc_emit_load_acc_from_rax_disp(ctx, 0, field_size) != 0) return -1;
+                    if (mc_type_name_is_signed_int(field_type))
+                        return mc_emit_x86_extend_acc_for_type(ctx, field_type, 1);
+                    return 0;
                 }
                 
                 /* SD-3 (must not be silent): this site used to print to stderr and
@@ -11383,6 +14284,10 @@ static int mc_emit_stmt_inner(McCtx *ctx, ASTNode *stmt) {
             } else {
                 if (mc_emit_mov_acc_imm(ctx, 0) != 0) return -1;
             }
+            if (stmt->data.return_stmt.value &&
+                mc_emit_coerce_acc_to_type(ctx,
+                                           mc_expr_scalar_class(ctx, stmt->data.return_stmt.value),
+                                           ctx->current_func_return_type) != 0) return -1;
             /* SD-1: hand back exactly the declared width, never a neighbour's
              * bytes.  A no-op for 64-bit returns and for AArch64 (see
              * mc_emit_truncate_acc_to_type). */
@@ -11413,7 +14318,17 @@ static int mc_emit_stmt_inner(McCtx *ctx, ASTNode *stmt) {
                 } else if (stmt->data.var_decl.init->type == AST_CALL &&
                            stmt->data.var_decl.init->data.call.func &&
                            stmt->data.var_decl.init->data.call.func->type == AST_IDENT) {
-                    inferred_type = stmt->data.var_decl.init->data.call.func->data.ident.name;
+                    {
+                        /* The declared type of `var x = f()` is f's return type --
+                         * not f's own name.  Using the name made every inferred
+                         * local from a call untyped (the old print() fallback
+                         * even documented "types that became a function name"). */
+                        const McFuncSig *vsig =
+                            mc_find_func_sig(ctx, stmt->data.var_decl.init->data.call.func->data.ident.name);
+                        inferred_type = (vsig && vsig->return_type)
+                                            ? vsig->return_type
+                                            : stmt->data.var_decl.init->data.call.func->data.ident.name;
+                    }
                 } else if (stmt->data.var_decl.init->type == AST_REFERENCE) {
                     /* SD-3: keep the type of `&x` (local OR global).  Losing it
                      * made `p\field` take the silent offset-0 path. */
@@ -11519,11 +14434,17 @@ static int mc_emit_stmt_inner(McCtx *ctx, ASTNode *stmt) {
                 }
                 
                 if (mc_emit_expr(ctx, stmt->data.var_decl.init) != 0) return -1;
+                if (mc_emit_coerce_acc_to_type(ctx,
+                                               mc_expr_scalar_class(ctx, stmt->data.var_decl.init),
+                                               existing->type_name) != 0) return -1;
                 if (mc_emit_store_acc_to_stack(ctx, existing->stack_offset) != 0) return -1;
             }
             return 0;
         }
         case AST_ASSIGNMENT: {
+            if (mc_assignment_op_is_compound(stmt)) {
+                return mc_emit_compound_assignment(ctx, stmt);
+            }
             if (stmt->data.assignment.left && stmt->data.assignment.left->type == AST_PBIT_SLICE) {
                 ASTNode *slice = stmt->data.assignment.left;
                 ASTNode *rhs = stmt->data.assignment.right;
@@ -11778,6 +14699,9 @@ static int mc_emit_stmt_inner(McCtx *ctx, ASTNode *stmt) {
                     McStoreGuard sg;
                     if (mc_store_guard_begin(ctx, &sg) != 0) return -1;
                     if (stmt->data.assignment.right && mc_emit_expr(ctx, stmt->data.assignment.right) != 0) return -1;
+                    if (mc_emit_coerce_acc_to_type(ctx,
+                                                   mc_expr_scalar_class(ctx, stmt->data.assignment.right),
+                                                   mc_access_runtime_type_name(ctx, stmt->data.assignment.left)) != 0) return -1;
                     if (mc_emit_u8(&ctx->code, 0x50) != 0) return -1; /* value */
                     if (mc_emit_indexed_address(ctx, stmt->data.assignment.left) != 0) {
                         /* CR-10: the element address could not be built.  This used to
@@ -11802,6 +14726,9 @@ static int mc_emit_stmt_inner(McCtx *ctx, ASTNode *stmt) {
                     McStoreGuard sg;
                     if (mc_store_guard_begin(ctx, &sg) != 0) return -1;
                     if (!right_emitted && stmt->data.assignment.right && mc_emit_expr(ctx, stmt->data.assignment.right) != 0) return -1;
+                    if (mc_emit_coerce_acc_to_type(ctx,
+                                                   mc_expr_scalar_class(ctx, stmt->data.assignment.right),
+                                                   mc_access_runtime_type_name(ctx, stmt->data.assignment.left)) != 0) return -1;
                     if (mc_emit_u8(&ctx->code, 0x50) != 0) return -1; /* save value in RAX */
                     if (mc_emit_address_of_access(ctx, stmt->data.assignment.left, &field_type, &field_size) == 0) {
                         if (mc_store_guard_commit(ctx, &sg, 0, field_size) != 0) return -1;
@@ -11896,10 +14823,16 @@ static int mc_emit_stmt_inner(McCtx *ctx, ASTNode *stmt) {
                         sym = mc_find_symbol(ctx->local_symbols, ctx->local_symbol_count, left_name);
                         if (sym) {
                             if (sym->kind == MC_SYM_STACK) {
+                                if (mc_emit_coerce_acc_to_type(ctx,
+                                                               mc_expr_scalar_class(ctx, stmt->data.assignment.right),
+                                                               sym->type_name) != 0) return -1;
                                 if (mc_emit_store_acc_to_stack(ctx, sym->stack_offset) != 0) return -1;
                                 return mc_emit_preserve_acc_end(ctx, acc_guard);
                             }
                             if (sym->kind == MC_SYM_REG_ALIAS) {
+                                if (mc_emit_coerce_acc_to_type(ctx,
+                                                               mc_expr_scalar_class(ctx, stmt->data.assignment.right),
+                                                               sym->type_name) != 0) return -1;
                                 if (mc_emit_mov_reg_id_from_acc(ctx, sym->reg_id) != 0) return -1;
                                 return mc_emit_preserve_acc_end(ctx, acc_guard);
                             }
@@ -11920,6 +14853,9 @@ static int mc_emit_stmt_inner(McCtx *ctx, ASTNode *stmt) {
                              * bound and it leaves RAX holding the expression value instead
                              * of the destination address. */
                             if (mc_store_guard_begin(ctx, &sg) != 0) return -1;
+                            if (mc_emit_coerce_acc_to_type(ctx,
+                                                           mc_expr_scalar_class(ctx, stmt->data.assignment.right),
+                                                           sym->type_name) != 0) return -1;
                             if (mc_emit_u8(&ctx->code, 0x50) != 0) return -1; /* save RHS */
                             if (mc_emit_global_addr(ctx, sym, 0) != 0) return -1;
                             if (mc_store_guard_commit(ctx, &sg, 0, width) != 0) return -1;
@@ -11972,7 +14908,7 @@ static int mc_emit_stmt_inner(McCtx *ctx, ASTNode *stmt) {
             l_else = mc_new_label(ctx);
             l_end = mc_new_label(ctx);
             if (l_else < 0 || l_end < 0) return -1;
-            if (mc_emit_expr(ctx, stmt->data.if_stmt.condition) != 0) return -1;
+            if (mc_emit_condition(ctx, stmt->data.if_stmt.condition) != 0) return -1;
             if (mc_is_x64(ctx) && mc_emit_u8(&ctx->code, 0x48) != 0) return -1;
             if (mc_emit_u8(&ctx->code, 0x85) != 0 || mc_emit_u8(&ctx->code, 0xC0) != 0) return -1;
             if (mc_emit_jz_label(ctx, l_else) != 0) return -1;
@@ -11995,7 +14931,7 @@ static int mc_emit_stmt_inner(McCtx *ctx, ASTNode *stmt) {
             ctx->continue_label = l_loop;
 
             if (mc_bind_label(ctx, l_loop) != 0) { ctx->break_label = saved_break; ctx->continue_label = saved_continue; return -1; }
-            if (mc_emit_expr(ctx, stmt->data.while_stmt.condition) != 0) { ctx->break_label = saved_break; ctx->continue_label = saved_continue; return -1; }
+            if (mc_emit_condition(ctx, stmt->data.while_stmt.condition) != 0) { ctx->break_label = saved_break; ctx->continue_label = saved_continue; return -1; }
             if (mc_is_x64(ctx) && mc_emit_u8(&ctx->code, 0x48) != 0) { ctx->break_label = saved_break; ctx->continue_label = saved_continue; return -1; }
             if (mc_emit_u8(&ctx->code, 0x85) != 0 || mc_emit_u8(&ctx->code, 0xC0) != 0) { ctx->break_label = saved_break; ctx->continue_label = saved_continue; return -1; }
             if (mc_emit_jz_label(ctx, l_break) != 0) { ctx->break_label = saved_break; ctx->continue_label = saved_continue; return -1; }
@@ -12176,6 +15112,11 @@ static int mc_emit_stmt_inner(McCtx *ctx, ASTNode *stmt) {
              * 不做任何假设，不做任何简化。
              */
             
+            if (!ctx->in_hardware_block) {
+                mc_error(ctx, stmt,
+                         "'hardware\\isa\\...' is only valid inside a hardware { } block");
+                return -1;
+            }
             if (stmt->data.hw_isa_call.isa_operation &&
                 mc_emit_hw_isa_param_call(ctx,
                                           stmt->data.hw_isa_call.isa_operation,
@@ -12535,9 +15476,7 @@ static int mc_emit_stmt_inner(McCtx *ctx, ASTNode *stmt) {
          * （`asm{}`/`bytes{}` 只有旧文本汇编路径发射；本后端不产生它们。）
          * ===================================================================== */
         case AST_FOR_STMT:
-            mc_error(ctx, stmt, "'for' loops are not implemented by this backend (SD-8: "
-                                "the loop would be silently dropped); use `while`");
-            return -1;
+            return mc_emit_for_stmt(ctx, stmt);
         case AST_SWITCH_STMT:
         case AST_SWITCH_CASE:
             mc_error(ctx, stmt, "'switch' is not implemented by this backend (SD-8: the "
@@ -13208,7 +16147,100 @@ static void mc_ctx_free(McCtx *ctx) {
         free(ctx->structs[i].fields);
     }
     free(ctx->structs);
+    for (i = 0; i < ctx->func_sig_count; i++) free((void *)ctx->func_sigs[i].param_types);
+    free(ctx->func_sigs);
     memset(ctx, 0, sizeof(*ctx));
+}
+
+/* Decode a compile-time constant's stored bits into a double, using the class
+ * the constant was declared with (raw bits are already IEEE-754 for floats). */
+static int mc_const_bits_to_double(McScalarClass cls, uint64_t bits, double *out) {
+    if (!out) return -1;
+    if (cls == MC_SC_F64) {
+        memcpy(out, &bits, sizeof(*out));
+        return 0;
+    }
+    if (cls == MC_SC_F32) {
+        uint32_t b = (uint32_t)bits;
+        float f;
+        memcpy(&f, &b, sizeof(f));
+        *out = (double)f;
+        return 0;
+    }
+    if (cls == MC_SC_SINT) {
+        *out = (double)(int64_t)bits;
+        return 0;
+    }
+    *out = (double)bits;
+    return 0;
+}
+
+static uint64_t mc_double_to_const_bits(double d) {
+    uint64_t u;
+    memcpy(&u, &d, sizeof(u));
+    return u;
+}
+
+static uint64_t mc_float_to_const_bits(double d) {
+    float f = (float)d;
+    uint32_t b;
+    memcpy(&b, &f, sizeof(b));
+    return (uint64_t)b;
+}
+
+/* Truncate a compile-time integer to the named integer width, extending it the
+ * way the runtime would (sign-extend for Int*, zero-extend for UInt*). */
+static uint64_t mc_const_truncate_for_type(uint64_t v, const char *type_name) {
+    char buf[128];
+    const char *t;
+    if (!type_name) return v;
+    t = mc_unwrap_type_text(type_name, buf, sizeof(buf));
+    if (!t) return v;
+    if (strcmp(t, "Int8") == 0 || strcmp(t, "i8") == 0) return (uint64_t)(int64_t)(int8_t)v;
+    if (strcmp(t, "Int16") == 0 || strcmp(t, "i16") == 0) return (uint64_t)(int64_t)(int16_t)v;
+    if (strcmp(t, "Int32") == 0 || strcmp(t, "i32") == 0) return (uint64_t)(int64_t)(int32_t)v;
+    if (strcmp(t, "UInt8") == 0 || strcmp(t, "u8") == 0) return (uint64_t)(uint8_t)v;
+    if (strcmp(t, "UInt16") == 0 || strcmp(t, "u16") == 0) return (uint64_t)(uint16_t)v;
+    if (strcmp(t, "UInt32") == 0 || strcmp(t, "u32") == 0) return (uint64_t)(uint32_t)v;
+    return v;
+}
+
+/* Re-represent a compile-time value (stored as raw bits) in the declared type's
+ * storage format.  Without this a `Float` (binary32) global/const was initialised
+ * with the *binary64* bit pattern of its literal: the reader then took the low
+ * 32 bits of that double, which are zero for 2.5 (0x4004000000000000). */
+static uint64_t mc_const_coerce_bits(uint64_t value, McScalarClass from, const char *type_name) {
+    McScalarClass to;
+    if (!type_name) return value;
+    to = mc_scalar_class_from_type_name(type_name);
+    if (to == MC_SC_F32) {
+        if (from == MC_SC_F32) return value & 0xFFFFFFFFull;
+        {
+            double d;
+            if (from == MC_SC_F64) {
+                memcpy(&d, &value, sizeof(d));
+            } else if (from == MC_SC_SINT) {
+                d = (double)(int64_t)value;
+            } else {
+                d = (double)value;
+            }
+            return mc_float_to_const_bits(d);
+        }
+    }
+    if (to == MC_SC_F64) {
+        if (from == MC_SC_F64) return value;
+        if (from == MC_SC_F32) {
+            uint32_t b = (uint32_t)value;
+            float f;
+            memcpy(&f, &b, sizeof(f));
+            return mc_double_to_const_bits((double)f);
+        }
+        if (from == MC_SC_SINT) return mc_double_to_const_bits((double)(int64_t)value);
+        return mc_double_to_const_bits((double)value);
+    }
+    if (to == MC_SC_BOOL) return value ? 1u : 0u;
+    if (to == MC_SC_SINT || to == MC_SC_UINT) return mc_const_truncate_for_type(value, type_name);
+    return value;
 }
 
 static int mc_eval_const_expr(McCtx *ctx, ASTNode *expr, uint64_t *out) {
@@ -13217,9 +16249,7 @@ static int mc_eval_const_expr(McCtx *ctx, ASTNode *expr, uint64_t *out) {
     switch (expr->type) {
         case AST_LITERAL:
             if (expr->data.literal.is_float) {
-                union { double d; uint64_t u; } cast;
-                cast.d = expr->data.literal.value.float_value;
-                *out = cast.u;
+                *out = mc_double_to_const_bits(expr->data.literal.value.float_value);
                 return 0;
             }
             *out = (uint64_t)expr->data.literal.value.int_value;
@@ -13248,40 +16278,198 @@ static int mc_eval_const_expr(McCtx *ctx, ASTNode *expr, uint64_t *out) {
             }
             return -1;
         }
-        case AST_TYPECAST:
-            return mc_eval_const_expr(ctx, expr->data.typecast.expr, out);
-        case AST_BINARY_OP:
+        case AST_UNARY_OP: {
+            const char *op = expr->data.unary_op.op;
+            McScalarClass cls;
+            if (!op || !expr->data.unary_op.operand) return -1;
+            if (mc_eval_const_expr(ctx, expr->data.unary_op.operand, &l) != 0) return -1;
+            cls = mc_expr_scalar_class(ctx, expr->data.unary_op.operand);
+            if (strcmp(op, "-") == 0) {
+                if (cls == MC_SC_F32 || cls == MC_SC_F64) {
+                    double d;
+                    if (mc_const_bits_to_double(cls, l, &d) != 0) return -1;
+                    d = -d;
+                    *out = (cls == MC_SC_F32) ? mc_float_to_const_bits(d)
+                                              : mc_double_to_const_bits(d);
+                    return 0;
+                }
+                *out = (uint64_t)(-(int64_t)l);
+                return 0;
+            }
+            if (strcmp(op, "+") == 0) {
+                *out = l;
+                return 0;
+            }
+            if (strcmp(op, "~") == 0) {
+                if (cls == MC_SC_F32 || cls == MC_SC_F64) return -1;   /* not a float op */
+                *out = ~l;
+                return 0;
+            }
+            if (strcmp(op, "!") == 0) {
+                if (cls == MC_SC_F32 || cls == MC_SC_F64) {
+                    double d;
+                    if (mc_const_bits_to_double(cls, l, &d) != 0) return -1;
+                    *out = (d == 0.0) ? 1u : 0u;   /* NaN is truthy */
+                    return 0;
+                }
+                *out = (l == 0) ? 1u : 0u;
+                return 0;
+            }
+            return -1;
+        }
+        case AST_TYPECAST: {
+            const char *tgt = NULL;
+            McScalarClass from, to;
+            if (!expr->data.typecast.target_type ||
+                expr->data.typecast.target_type->type != AST_TYPE) {
+                return mc_eval_const_expr(ctx, expr->data.typecast.expr, out);
+            }
+            tgt = expr->data.typecast.target_type->data.type.name;
+            from = mc_expr_scalar_class(ctx, expr->data.typecast.expr);
+            if (mc_eval_const_expr(ctx, expr->data.typecast.expr, &l) != 0) return -1;
+            to = mc_scalar_class_from_type_name(tgt);
+            if (to == MC_SC_F64) {
+                if (from == MC_SC_F32 || from == MC_SC_F64) {
+                    double d;
+                    if (mc_const_bits_to_double(from, l, &d) != 0) return -1;
+                    *out = mc_double_to_const_bits(d);
+                } else if (from == MC_SC_SINT) {
+                    *out = mc_double_to_const_bits((double)(int64_t)l);
+                } else {
+                    *out = mc_double_to_const_bits((double)l);
+                }
+                return 0;
+            }
+            if (to == MC_SC_F32) {
+                if (from == MC_SC_F32 || from == MC_SC_F64) {
+                    double d;
+                    if (mc_const_bits_to_double(from, l, &d) != 0) return -1;
+                    *out = mc_float_to_const_bits(d);
+                } else if (from == MC_SC_SINT) {
+                    *out = mc_float_to_const_bits((double)(int64_t)l);
+                } else {
+                    *out = mc_float_to_const_bits((double)l);
+                }
+                return 0;
+            }
+            if (to == MC_SC_BOOL) {
+                if (from == MC_SC_F32 || from == MC_SC_F64) {
+                    double d;
+                    if (mc_const_bits_to_double(from, l, &d) != 0) return -1;
+                    *out = (d == 0.0) ? 0u : 1u;
+                } else {
+                    *out = (l == 0) ? 0u : 1u;
+                }
+                return 0;
+            }
+            if (to == MC_SC_SINT || to == MC_SC_UINT) {
+                if (from == MC_SC_F32 || from == MC_SC_F64) {
+                    double d;
+                    if (mc_const_bits_to_double(from, l, &d) != 0) return -1;
+                    *out = (to == MC_SC_SINT) ? (uint64_t)(int64_t)d : (uint64_t)d;
+                    return 0;
+                }
+                *out = mc_const_truncate_for_type(l, tgt);
+                return 0;
+            }
+            *out = l;
+            return 0;
+        }
+        case AST_BINARY_OP: {
+            const char *op = expr->data.binary_op.op;
+            McScalarClass lc, rc;
+            int is_fp;
+            if (!op) return -1;
+            lc = mc_expr_scalar_class(ctx, expr->data.binary_op.left);
+            rc = mc_expr_scalar_class(ctx, expr->data.binary_op.right);
+            is_fp = (lc == MC_SC_F32 || lc == MC_SC_F64 || rc == MC_SC_F32 || rc == MC_SC_F64);
             if (mc_eval_const_expr(ctx, expr->data.binary_op.left, &l) != 0) return -1;
             if (mc_eval_const_expr(ctx, expr->data.binary_op.right, &r) != 0) return -1;
-            if (strcmp(expr->data.binary_op.op, "+") == 0) *out = l + r;
-            else if (strcmp(expr->data.binary_op.op, "-") == 0) *out = l - r;
-            /* SD-2: constant arithmetic must really fold.  `*` was missing here,
-             * so `const BYTES = FIELDS * 8` did not fold: the const was silently
-             * left unregistered *and* its ConstantTruth cell was left all-zero, so
-             * `FIELDS * 8 != BYTES` was true on every call.  `/` and `%` were
-             * missing for the same reason; a zero divisor is not a value, so it is
-             * a fold failure (which the caller now reports instead of guessing). */
-            else if (strcmp(expr->data.binary_op.op, "*") == 0) *out = l * r;
-            /* Owner ruling (2026-01-30): division is `÷` and nothing else --
-             * `/` is never an arithmetic operator, yet `/` was the only
-             * spelling registered here, so `const A = 10 ÷ 2` failed the SD-2
-             * fold while the never-arithmetic `/` folded.  Both fold now. */
-            else if (strcmp(expr->data.binary_op.op, "/") == 0 ||
-                     strcmp(expr->data.binary_op.op, "÷") == 0) {
-                if (r == 0) return -1;
-                *out = l / r;
+
+            if (is_fp) {
+                double dl, dr;
+                int res32 = (lc != MC_SC_F64 && rc != MC_SC_F64);
+                if (mc_const_bits_to_double(lc, l, &dl) != 0) return -1;
+                if (mc_const_bits_to_double(rc, r, &dr) != 0) return -1;
+                if (strcmp(op, "+") == 0 || strcmp(op, "-") == 0 ||
+                    strcmp(op, "*") == 0 || strcmp(op, "÷") == 0 || strcmp(op, "/") == 0) {
+                    double v;
+                    if (strcmp(op, "+") == 0) v = dl + dr;
+                    else if (strcmp(op, "-") == 0) v = dl - dr;
+                    else if (strcmp(op, "*") == 0) v = dl * dr;
+                    else {
+                        if (dr == 0.0) return -1;   /* division by zero is not a value */
+                        v = dl / dr;
+                    }
+                    *out = res32 ? mc_float_to_const_bits(v) : mc_double_to_const_bits(v);
+                    return 0;
+                }
+                if (strcmp(op, "==") == 0) { *out = (dl == dr) ? 1u : 0u; return 0; }
+                if (strcmp(op, "!=") == 0) { *out = (dl != dr) ? 1u : 0u; return 0; }
+                if (strcmp(op, "<") == 0) { *out = (dl < dr) ? 1u : 0u; return 0; }
+                if (strcmp(op, "<=") == 0) { *out = (dl <= dr) ? 1u : 0u; return 0; }
+                if (strcmp(op, ">") == 0) { *out = (dl > dr) ? 1u : 0u; return 0; }
+                if (strcmp(op, ">=") == 0) { *out = (dl >= dr) ? 1u : 0u; return 0; }
+                if (strcmp(op, "??") == 0) {
+                    /* nil is 0; for a float that is 0.0 (bit zero) */
+                    int lzero = (mc_const_bits_to_double(lc, l, &dl) == 0 && dl == 0.0);
+                    *out = lzero ? r : l;
+                    return 0;
+                }
+                return -1;
             }
-            else if (strcmp(expr->data.binary_op.op, "%") == 0) {
-                if (r == 0) return -1;
-                *out = l % r;
+
+            if (strcmp(op, "??") == 0) { *out = (l != 0) ? l : r; return 0; }
+            if (strcmp(op, "&&") == 0) { *out = (l != 0 && r != 0) ? 1u : 0u; return 0; }
+            if (strcmp(op, "||") == 0) { *out = (l != 0 || r != 0) ? 1u : 0u; return 0; }
+            if (strcmp(op, "==") == 0) { *out = (l == r) ? 1u : 0u; return 0; }
+            if (strcmp(op, "!=") == 0) { *out = (l != r) ? 1u : 0u; return 0; }
+            {
+                int is_signed = mc_scalar_op_signedness(lc, rc);
+                if (strcmp(op, "+") == 0) { *out = l + r; return 0; }
+                if (strcmp(op, "-") == 0) { *out = l - r; return 0; }
+                if (strcmp(op, "*") == 0) { *out = l * r; return 0; }
+                if (strcmp(op, "÷") == 0 || strcmp(op, "/") == 0) {
+                    if (r == 0) return -1;
+                    *out = is_signed ? (uint64_t)((int64_t)l / (int64_t)r) : (l / r);
+                    return 0;
+                }
+                if (strcmp(op, "%") == 0) {
+                    if (r == 0) return -1;
+                    *out = is_signed ? (uint64_t)((int64_t)l % (int64_t)r) : (l % r);
+                    return 0;
+                }
+                if (strcmp(op, "|") == 0) { *out = l | r; return 0; }
+                if (strcmp(op, "&") == 0) { *out = l & r; return 0; }
+                if (strcmp(op, "^") == 0) { *out = l ^ r; return 0; }
+                if (strcmp(op, "<<") == 0) { *out = l << (r & 63); return 0; }
+                if (strcmp(op, ">>") == 0) {
+                    *out = is_signed ? (uint64_t)((int64_t)l >> (r & 63)) : (l >> (r & 63));
+                    return 0;
+                }
+                if (strcmp(op, "<") == 0) {
+                    *out = is_signed ? (((int64_t)l < (int64_t)r) ? 1u : 0u)
+                                     : ((l < r) ? 1u : 0u);
+                    return 0;
+                }
+                if (strcmp(op, "<=") == 0) {
+                    *out = is_signed ? (((int64_t)l <= (int64_t)r) ? 1u : 0u)
+                                     : ((l <= r) ? 1u : 0u);
+                    return 0;
+                }
+                if (strcmp(op, ">") == 0) {
+                    *out = is_signed ? (((int64_t)l > (int64_t)r) ? 1u : 0u)
+                                     : ((l > r) ? 1u : 0u);
+                    return 0;
+                }
+                if (strcmp(op, ">=") == 0) {
+                    *out = is_signed ? (((int64_t)l >= (int64_t)r) ? 1u : 0u)
+                                     : ((l >= r) ? 1u : 0u);
+                    return 0;
+                }
             }
-            else if (strcmp(expr->data.binary_op.op, "|") == 0) *out = l | r;
-            else if (strcmp(expr->data.binary_op.op, "&") == 0) *out = l & r;
-            else if (strcmp(expr->data.binary_op.op, "^") == 0) *out = l ^ r;
-            else if (strcmp(expr->data.binary_op.op, "<<") == 0) *out = l << (r & 63);
-            else if (strcmp(expr->data.binary_op.op, ">>") == 0) *out = l >> (r & 63);
-            else return -1;
-            return 0;
+            return -1;
+        }
         default:
             return -1;
     }
@@ -13390,9 +16578,6 @@ static void trace_calls(ASTNode *prog, ASTNode *node, int *reachable_flags) {
             trace_calls(prog, node->data.while_stmt.body, reachable_flags);
             break;
         case AST_FOR_STMT:
-            trace_calls(prog, node->data.for_stmt.init, reachable_flags);
-            trace_calls(prog, node->data.for_stmt.condition, reachable_flags);
-            trace_calls(prog, node->data.for_stmt.increment, reachable_flags);
             trace_calls(prog, node->data.for_stmt.iterable, reachable_flags);
             trace_calls(prog, node->data.for_stmt.body, reachable_flags);
             break;
@@ -13654,6 +16839,21 @@ int codegen_generate(CodeGenerator *gen, ASTNode *ast) {
         }
     }
 
+    /* Collect every function's scalar signature before emitting any body: call
+     * sites need the return class (float printing, signed comparisons) and the
+     * parameter types (implicit int <-> float conversion) even for forward
+     * references. */
+    for (i = 0; i < ast->data.program.decl_count; i++) {
+        ASTNode *decl = ast->data.program.declarations[i];
+        if (!decl || decl->type != AST_FUNC_DECL) continue;
+        if (mc_register_func_sig(&mc, decl) != 0) {
+            strcpy(gen->error, "Out of memory collecting function signatures");
+            mc_ctx_free(&mc);
+            aetb_gen_destroy(aetb);
+            return 1;
+        }
+    }
+
         for (i = 0; i < ast->data.program.decl_count; i++) {
             ASTNode *decl = ast->data.program.declarations[i];
             uint64_t const_value = 0;
@@ -13664,7 +16864,22 @@ int codegen_generate(CodeGenerator *gen, ASTNode *ast) {
         if (!const_init) continue;
         if (mc_eval_const_expr(&mc, const_init, &const_value) == 0) {
             if (mc_find_symbol(mc.const_symbols, mc.const_symbol_count, decl->data.var_decl.name) == NULL) {
-                if (mc_add_const_symbol(&mc, decl->data.var_decl.name, const_value) != 0) {
+                const char *const_type = (decl->data.var_decl.type &&
+                                          decl->data.var_decl.type->type == AST_TYPE)
+                                             ? decl->data.var_decl.type->data.type.name : NULL;
+                /* An untyped constant whose initializer is floating point must
+                 * still be known to be floating: otherwise its IEEE-754 bits
+                 * would later be converted as if they were an integer. */
+                if (!const_type) {
+                    McScalarClass cc = mc_expr_scalar_class(&mc, const_init);
+                    if (cc == MC_SC_F64) const_type = "Double";
+                    else if (cc == MC_SC_F32) const_type = "Float";
+                }
+                const_value = mc_const_coerce_bits(const_value,
+                                                   mc_expr_scalar_class(&mc, const_init),
+                                                   const_type);
+                if (mc_add_const_symbol(&mc, decl->data.var_decl.name, const_type,
+                                        const_value) != 0) {
                     strcpy(gen->error, "Failed to register constant symbol");
                     mc_ctx_free(&mc);
                     aetb_gen_destroy(aetb);
@@ -13794,6 +17009,9 @@ int codegen_generate(CodeGenerator *gen, ASTNode *ast) {
                     }
                 } else if (mc_eval_const_expr(&mc, decl->data.var_decl.init, &init_value) == 0 &&
                            storage_size <= 8) {
+                    init_value = mc_const_coerce_bits(init_value,
+                                                      mc_expr_scalar_class(&mc, decl->data.var_decl.init),
+                                                      type_name);
                     memcpy(mc.truth.data + mc.truth.size, &init_value, storage_size);
                 } else if (decl->data.var_decl.init->type != AST_ARRAY_LITERAL &&
                            mc_eval_const_expr(&mc, decl->data.var_decl.init, &init_value) != 0) {

@@ -499,9 +499,14 @@ static Token* lexer_scan_tokens(Lexer *lexer) {
             free(ident);
         }
         else if (c == '<') {
-            if (next == '<') {  /* Left Shift */
+            if (next == '<') {  /* Left Shift / <<= */
                 advance(lexer); advance(lexer);
-                add_token(lexer, TK_LSHIFT, "<<");
+                if (current_char(lexer) == '=') {
+                    advance(lexer);
+                    add_token(lexer, TK_LSHIFT_ASSIGN, "<<=");
+                } else {
+                    add_token(lexer, TK_LSHIFT, "<<");
+                }
             } else if (next == '=') {
                 advance(lexer); advance(lexer);
                 add_token(lexer, TK_LE, "<=");
@@ -511,9 +516,14 @@ static Token* lexer_scan_tokens(Lexer *lexer) {
             }
         }
         else if (c == '>') {
-            if (next == '>') {  /* Right Shift */
+            if (next == '>') {  /* Right Shift / >>= */
                 advance(lexer); advance(lexer);
-                add_token(lexer, TK_RSHIFT, ">>");
+                if (current_char(lexer) == '=') {
+                    advance(lexer);
+                    add_token(lexer, TK_RSHIFT_ASSIGN, ">>=");
+                } else {
+                    add_token(lexer, TK_RSHIFT, ">>");
+                }
             } else if (next == '=') {
                 advance(lexer); advance(lexer);
                 add_token(lexer, TK_GE, ">=");
@@ -564,10 +574,16 @@ static Token* lexer_scan_tokens(Lexer *lexer) {
             }
         }
         else if (((unsigned char)c) == 0xC3 && ((unsigned char)next) == 0xB7) {
-            /* UTF-8 '÷' (U+00F7), required arithmetic division operator */
+            /* UTF-8 '÷' (U+00F7), required arithmetic division operator.
+             * '÷=' is the compound assignment form; `÷/` and `÷` remain distinct. */
             advance(lexer);
             advance(lexer);
-            add_token(lexer, TK_DIVIDE, "÷");
+            if (current_char(lexer) == '=') {
+                advance(lexer);
+                add_token(lexer, TK_DIVIDE_ASSIGN, "÷=");
+            } else {
+                add_token(lexer, TK_DIVIDE, "÷");
+            }
         }
         else if (c == '\\') {
             /* 反斜杠用于成员访问和枚举情况 */
@@ -575,8 +591,13 @@ static Token* lexer_scan_tokens(Lexer *lexer) {
             add_token(lexer, TK_BACKSLASH, "\\");
         }
         else if (c == '%') {
-            advance(lexer);
-            add_token(lexer, TK_PERCENT, "%");
+            if (next == '=') {
+                advance(lexer); advance(lexer);
+                add_token(lexer, TK_PERCENT_ASSIGN, "%=");
+            } else {
+                advance(lexer);
+                add_token(lexer, TK_PERCENT, "%");
+            }
         }
         else if (c == '=') {
             if (next == '=') {

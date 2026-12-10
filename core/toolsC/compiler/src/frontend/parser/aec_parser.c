@@ -2752,12 +2752,49 @@ static ASTNode* parse_bitwise_and(Parser *parser) {
     return left;
 }
 
+/* ============================================================================
+ * Compound assignment: token -> the arithmetic operator stored in the AST.
+ *
+ * The parser used to consume the compound token and then *discard* it (the
+ * statement-level path even carried a `(void)op;  // 暂时不保存op，假设都是 =`
+ * comment), so `x += 3` was compiled as `x = 3`: the left-hand value was never
+ * read.  That is the worst class of silent wrong code, so the operator is now
+ * carried on AST_ASSIGNMENT (`data.assignment.op`) and codegen emits a genuine
+ * single-evaluation read-modify-write.
+ *
+ * `/=`: '/' is never a division operator in Aethelium (owner ruling), so it has
+ * no compound form either; the caller reports it as a hard parse error instead
+ * of silently treating it as '='.
+ * ========================================================================== */
+static int is_assignment_token(TokenType t) {
+    return t == TK_ASSIGN || t == TK_PLUS_ASSIGN || t == TK_MINUS_ASSIGN ||
+           t == TK_STAR_ASSIGN || t == TK_SLASH_ASSIGN || t == TK_DIVIDE_ASSIGN ||
+           t == TK_PERCENT_ASSIGN || t == TK_LSHIFT_ASSIGN || t == TK_RSHIFT_ASSIGN ||
+           t == TK_AMPERSAND_ASSIGN || t == TK_PIPE_ASSIGN || t == TK_CARET_ASSIGN;
+}
+
+static const char *assignment_op_text(TokenType t) {
+    switch (t) {
+        case TK_ASSIGN:          return "=";
+        case TK_PLUS_ASSIGN:     return "+";
+        case TK_MINUS_ASSIGN:    return "-";
+        case TK_STAR_ASSIGN:     return "*";
+        case TK_DIVIDE_ASSIGN:   return "÷";
+        case TK_PERCENT_ASSIGN:  return "%";
+        case TK_LSHIFT_ASSIGN:   return "<<";
+        case TK_RSHIFT_ASSIGN:   return ">>";
+        case TK_AMPERSAND_ASSIGN:return "&";
+        case TK_PIPE_ASSIGN:     return "|";
+        case TK_CARET_ASSIGN:    return "^";
+        default:                 return NULL;
+    }
+}
+
 static ASTNode* parse_expression(Parser *parser) {
     // 如果在panic mode，返回NULL以避免继续解析
     if (parser->panic_mode) {
         return NULL;
     }
-    
     /* 在expression前跳过换行 */
     while (match(parser, TK_NEWLINE));
     
@@ -2809,17 +2846,33 @@ static ASTNode* parse_expression(Parser *parser) {
     while (match(parser, TK_NEWLINE));
     
     /* 处理赋值和复合赋值 */
-    if (check(parser, TK_ASSIGN) || check(parser, TK_PLUS_ASSIGN) ||
-        check(parser, TK_MINUS_ASSIGN) || check(parser, TK_STAR_ASSIGN) ||
-        check(parser, TK_SLASH_ASSIGN) || check(parser, TK_PIPE_ASSIGN) ||
-        check(parser, TK_AMPERSAND_ASSIGN) || check(parser, TK_CARET_ASSIGN)) {
-        advance(parser);  // 操作符类型已由条件检查确定
-        
+    if (is_assignment_token(current_token(parser).type)) {
+        TokenType op_token = current_token(parser).type;
+        const char *op_text;
+
+        if (op_token == TK_SLASH_ASSIGN) {
+            /* Owner ruling: '/' is never a division operator, so it has no
+             * compound-assignment form either.  Silently treating `/=` as '='
+             * (the old behaviour) is a lost update; name the legal spelling. */
+            error(parser, "'/=' is not a compound assignment: '/' is never a division "
+                          "operator in Aethelium -- division is '÷' (write '÷=' to "
+                          "divide in place)");
+            advance(parser);
+            return NULL;
+        }
+        op_text = assignment_op_text(op_token);
+        if (!op_text) {
+            error(parser, "internal parser error: unhandled assignment operator");
+            return NULL;
+        }
+        advance(parser);
+
         /* 在赋值值前跳过换行 */
         while (match(parser, TK_NEWLINE));
-        
+
         ASTNode *node = ast_create_node(AST_ASSIGNMENT);
         node->data.assignment.left = left;
+        snprintf(node->data.assignment.op, sizeof(node->data.assignment.op), "%s", op_text);
         // 右侧不应该包含 else 关键字
         node->data.assignment.right = parse_ternary(parser);
         return node;
@@ -3887,6 +3940,60 @@ static ASTNode* parse_block(Parser *parser) {
     return block;
 }
 
+/* AE-style iterator loop: `for i in start..end { ... }` (or `start..<end`).
+ *
+ * C-style `for(;;)` is deliberately not part of Aethelium (see the language
+ * reference, §5.1) and its parsing support is removed outright: writing one is
+ * a hard error pointing at the iterator form, never a silently mis-parsed
+ * declaration.  The loop variable is a fresh local (it shadows an existing
+ * local of the same name for the duration of the body), and the range bounds
+ * are evaluated once, outside that shadowing. */
+static ASTNode* parse_for_statement(Parser *parser) {
+    ASTNode *node;
+    Token var_name;
+    ASTNode *body;
+    if (!parser) return NULL;
+    node = ast_create_node(AST_FOR_STMT);
+    while (match(parser, TK_NEWLINE));
+    if (check(parser, TK_LPAREN)) {
+        error(parser, "C-style `for(;;)` is not part of Aethelium; write "
+                      "`for <name> in <start>..<end> { ... }`");
+        return NULL;
+    }
+    if (!check(parser, TK_IDENT)) {
+        error(parser, "Expected a loop variable after 'for' "
+                      "(write `for i in 0..n { ... }`)");
+        return NULL;
+    }
+    var_name = current_token(parser);
+    advance(parser);
+    while (match(parser, TK_NEWLINE));
+    if (!match(parser, TK_IN)) {
+        error(parser, "Expected 'in' after the for-loop variable "
+                      "(write `for i in 0..n { ... }`)");
+        return NULL;
+    }
+    node->data.for_stmt.variable = safe_strdup(var_name.lexeme);
+    while (match(parser, TK_NEWLINE));
+    node->data.for_stmt.iterable = parse_expression(parser);
+    if (!node->data.for_stmt.iterable) {
+        error(parser, "Expected a range after 'in' (e.g. `0..n` or `0..<n`)");
+        return NULL;
+    }
+    while (match(parser, TK_NEWLINE));
+    if (check(parser, TK_LBRACE)) {
+        body = parse_block(parser);
+    } else {
+        body = parse_statement(parser);
+    }
+    if (!body) {
+        error(parser, "Expected a loop body after the for-range");
+        return NULL;
+    }
+    node->data.for_stmt.body = body;
+    return node;
+}
+
 static ASTNode* parse_statement(Parser *parser) {
     if (check(parser, TK_PBIT)) {
         advance(parser);
@@ -4040,45 +4147,9 @@ static ASTNode* parse_statement(Parser *parser) {
         return var;
     }
     
-    /* 修复：For 循环支持 AE 风格 (for i in 0..10) */
+    /* For 循环：仅支持 AE 风格 `for i in a..b` / `a..<b`（C 风格已删除）。 */
     if (match(parser, TK_FOR)) {
-        ASTNode *node = ast_create_node(AST_FOR_STMT);
-        
-        // 尝试 AE 风格
-        if (check(parser, TK_IDENT)) {
-            Token var_name = current_token(parser);
-            advance(parser);
-            
-            if (match(parser, TK_IN)) {
-                node->data.for_stmt.variable = safe_strdup(var_name.lexeme);
-                node->data.for_stmt.iterable = parse_expression(parser);
-                // 循环体可能是块或语句
-                if (check(parser, TK_LBRACE)) {
-                    node->data.for_stmt.body = parse_block(parser);
-                } else {
-                    node->data.for_stmt.body = parse_statement(parser);
-                }
-                return node;
-            }
-            // 如果不是 IN，报错
-            error(parser, "Expected 'in' after for variable");
-            return NULL;
-        }
-        
-        // C 风格 (for (init; cond; inc))
-        if (!match(parser, TK_LPAREN)) error(parser, "Expected '('");
-        if (!check(parser, TK_SEMICOLON)) node->data.for_stmt.init = parse_expression(parser);
-        if (!match(parser, TK_SEMICOLON)) error(parser, "Expected ';'");
-        if (!check(parser, TK_SEMICOLON)) node->data.for_stmt.condition = parse_expression(parser);
-        if (!match(parser, TK_SEMICOLON)) error(parser, "Expected ';'");
-        if (!check(parser, TK_RPAREN)) node->data.for_stmt.increment = parse_expression(parser);
-        if (!match(parser, TK_RPAREN)) error(parser, "Expected ')'");
-        if (check(parser, TK_LBRACE)) {
-            node->data.for_stmt.body = parse_block(parser);
-        } else {
-            node->data.for_stmt.body = parse_statement(parser);
-        }
-        return node;
+        return parse_for_statement(parser);
     }
 
     /* Return 语句 */
@@ -4594,38 +4665,11 @@ static ASTNode* parse_statement(Parser *parser) {
         return node;
     }
     
-    /* For 循环 */
+    /* For 循环：仅支持 AE 风格 `for i in a..b` / `a..<b`（C 风格已删除）。 */
     if (match(parser, TK_FOR)) {
-        ASTNode *node = ast_create_node(AST_FOR_STMT);
-        if (!match(parser, TK_LPAREN)) {
-            error(parser, "Expected '('");
-        }
-        
-        if (!check(parser, TK_SEMICOLON)) {
-            node->data.for_stmt.init = parse_expression(parser);
-        }
-        if (!match(parser, TK_SEMICOLON)) {
-            error(parser, "Expected ';'");
-        }
-        
-        if (!check(parser, TK_SEMICOLON)) {
-            node->data.for_stmt.condition = parse_expression(parser);
-        }
-        if (!match(parser, TK_SEMICOLON)) {
-            error(parser, "Expected ';'");
-        }
-        
-        if (!check(parser, TK_RPAREN)) {
-            node->data.for_stmt.increment = parse_expression(parser);
-        }
-        if (!match(parser, TK_RPAREN)) {
-            error(parser, "Expected ')'");
-        }
-        
-        node->data.for_stmt.body = parse_statement(parser);
-        return node;
+        return parse_for_statement(parser);
     }
-    
+
     /* Metal 块 - 低级系统编程 */
     if (match(parser, TK_METAL)) {
         ASTNode *node = ast_create_node(AST_METAL_BLOCK);
@@ -4957,12 +5001,24 @@ static ASTNode* parse_statement(Parser *parser) {
         return expr;
     }
     
-    /* 检查是否是赋值（=, +=, -=, *=, /=, etc.) */
-    if (check(parser, TK_ASSIGN) || check(parser, TK_PLUS_ASSIGN) || 
-        check(parser, TK_MINUS_ASSIGN) || check(parser, TK_STAR_ASSIGN) ||
-        check(parser, TK_SLASH_ASSIGN)) {
-        
+    /* 检查是否是赋值（=, +=, -=, *=, ÷=, %=, <<=, >>=, &=, |=, ^=）
+     * 正常路径下 parse_expression 已经消费了赋值，这里只作防御性兜底；
+     * 运算符同样必须写进 AST，绝不能退回“假设都是 =”。 */
+    if (is_assignment_token(current_token(parser).type)) {
         TokenType op = current_token(parser).type;
+        const char *op_text;
+
+        if (op == TK_SLASH_ASSIGN) {
+            error(parser, "'/=' is not a compound assignment: '/' is never a division "
+                          "operator in Aethelium -- division is '÷' (write '÷=')");
+            advance(parser);
+            return NULL;
+        }
+        op_text = assignment_op_text(op);
+        if (!op_text) {
+            error(parser, "internal parser error: unhandled assignment operator");
+            return NULL;
+        }
         advance(parser);  // 消耗赋值运算符
         
         ASTNode *rhs = parse_expression(parser);
@@ -4973,10 +5029,8 @@ static ASTNode* parse_statement(Parser *parser) {
         
         ASTNode *stmt = ast_create_node(AST_ASSIGNMENT);
         stmt->data.assignment.left = expr;
+        snprintf(stmt->data.assignment.op, sizeof(stmt->data.assignment.op), "%s", op_text);
         stmt->data.assignment.right = rhs;
-        
-        // 简单处理：暂时不保存op，假设都是 =
-        (void)op;
         
         if (check(parser, TK_SEMICOLON)) advance(parser);
         return stmt;

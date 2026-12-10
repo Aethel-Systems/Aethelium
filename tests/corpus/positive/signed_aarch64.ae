@@ -1,0 +1,27 @@
+// Signed integer semantics: `÷`, `%`, relational comparisons and `>>` must be
+// type-directed. Before the fix every one of them was emitted with its unsigned
+// form (div/setb/shr), which is a silent wrong answer for Int64.
+@entry
+func kernel/entry() {
+    hardware {
+        var a: Int64 = -7
+        var b: Int64 = 2
+        var q: Int64 = a ÷ b
+        var r: Int64 = a % b
+        var lt: Bool = a < b
+        var le: Bool = a <= b
+        var gt: Bool = a > b
+        var ge: Bool = a >= b
+        var sh: Int64 = a >> 1
+        var ua: UInt64 = 0xFFFFFFFFFFFFF000
+        var ub: UInt64 = 0x1000
+        var uq: UInt64 = ua ÷ ub
+        if q == 0 || r == 0 || !lt {
+            hardware\isa\hlt()
+        }
+        if !le || gt || !ge || sh >= 0 || uq == 0 {
+            hardware\isa\hlt()
+        }
+        hardware\isa\hlt()
+    }
+}

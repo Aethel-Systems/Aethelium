@@ -1,0 +1,30 @@
+// Binary64/Binary32 literals, arithmetic, comparisons and conversions.
+//
+// The literal emitter used to do `mov rax, (int64_t)float_value` (1.5 became 1)
+// and the whole backend had no SSE arithmetic at all. run_compiler_tests.sh
+// asserts the presence of addsd/subsd/mulsd/divsd, ucomisd and the literal's raw
+// IEEE-754 bits.
+@entry
+func kernel/entry() {
+    hardware {
+        var a: Double = 1.5
+        var b: Double = 2.25
+        var c: Double = a + b
+        var d: Double = b - a
+        var e: Double = a * b
+        var f: Double = b ÷ a
+        var g: Float = 1.5
+        var h: Double = g
+        var i: Int64 = c as Int64
+        if !(c > a) {
+            hardware\isa\hlt()
+        }
+        if c <= a {
+            hardware\isa\hlt()
+        }
+        if i != 3 || d != 0.75 || e != 3.375 || f != 1.5 || h != 1.5 {
+            hardware\isa\hlt()
+        }
+        hardware\isa\hlt()
+    }
+}

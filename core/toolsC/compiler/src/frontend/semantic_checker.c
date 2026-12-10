@@ -394,9 +394,7 @@ static void analyze_node(const ASTNode *node, SemanticContext *ctx) {
             break;
 
         case AST_FOR_STMT:
-            analyze_node(node->data.for_stmt.init, ctx);
-            analyze_node(node->data.for_stmt.condition, ctx);
-            analyze_node(node->data.for_stmt.increment, ctx);
+            /* AE-style iterator loop: only the range and the body exist. */
             analyze_node(node->data.for_stmt.iterable, ctx);
             analyze_node(node->data.for_stmt.body, ctx);
             break;

@@ -305,18 +305,6 @@ static int ast_extract_strings_recursive(ASTNode *node, const char **strings,
             if (node->data.for_stmt.variable && *count < capacity) {
                 strings[(*count)++] = node->data.for_stmt.variable;
             }
-            if (node->data.for_stmt.init && *count < capacity) {
-                ast_extract_strings_recursive(node->data.for_stmt.init,
-                                             strings, capacity, count);
-            }
-            if (node->data.for_stmt.condition && *count < capacity) {
-                ast_extract_strings_recursive(node->data.for_stmt.condition,
-                                             strings, capacity, count);
-            }
-            if (node->data.for_stmt.increment && *count < capacity) {
-                ast_extract_strings_recursive(node->data.for_stmt.increment,
-                                             strings, capacity, count);
-            }
             if (node->data.for_stmt.iterable && *count < capacity) {
                 ast_extract_strings_recursive(node->data.for_stmt.iterable,
                                              strings, capacity, count);

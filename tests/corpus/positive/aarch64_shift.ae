@@ -1,0 +1,15 @@
+// AArch64 `>>` must be arithmetic for Int64 and logical for UInt64.
+// The encoder already had a64_insn_asrv; the emitter never used it.
+@entry
+func kernel/entry() {
+    hardware {
+        var x: Int64 = -8
+        var y: Int64 = x >> 1
+        var u: UInt64 = 8
+        var v: UInt64 = u >> 1
+        if y >= 0 || v != 4 {
+            hardware\isa\hlt()
+        }
+        hardware\isa\hlt()
+    }
+}

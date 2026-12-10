@@ -1,0 +1,52 @@
+// Compound assignment must be a genuine read-modify-write.
+//
+// The parser used to consume `+=` and then discard it (`(void)op; // 暂时不保存op，
+// 假设都是 =`), so `x += 3` compiled as `x = 3`: the left value was never read.
+// This file exercises every compound operator on the four lvalue shapes the
+// backend supports -- local, global, struct field and indexed element -- including
+// signed narrow fields. run_compiler_tests.sh asserts the emitted x86-64 bytes
+// contain the load-before-op sequences and that no `mov rax,<rhs> ; mov [dest],rax`
+// overwrite remains for the RHS-only path.
+struct Cmp/Rec {
+    a: UInt64
+    b: Int32
+}
+
+var g/cnt: UInt64 = 100
+var g/rec: Cmp/Rec
+
+@entry
+func kernel/entry() {
+    hardware {
+        var x: UInt64 = 100
+        x += 3
+        x -= 4
+        x *= 2
+        x ÷= 3
+        x %= 5
+        x <<= 3
+        x >>= 1
+        x |= 0x10
+        x &= 0xF0
+        x ^= 0xFF
+
+        g/cnt += 7
+        g/cnt <<= 2
+
+        g/rec\a = 9
+        g/rec\a += 4
+        g/rec\b = -5
+        g/rec\b -= 2
+
+        var arr: [8]UInt64
+        var i: UInt64 = 2
+        arr[i] = 3
+        arr[i] += 4
+        arr[i] <<= 1
+
+        if x == 0 {
+            hardware\isa\hlt()
+        }
+        hardware\isa\hlt()
+    }
+}

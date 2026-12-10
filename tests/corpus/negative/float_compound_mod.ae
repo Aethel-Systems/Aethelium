@@ -1,0 +1,10 @@
+// `%=` on floating point has no defined value; it must be a hard diagnostic,
+// never a silent bit-pattern modulo.
+@entry
+func kernel/entry() {
+    hardware {
+        var f: Double = 5.5
+        f %= 2.0
+        hardware\isa\hlt()
+    }
+}

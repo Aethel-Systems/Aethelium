@@ -1141,6 +1141,52 @@ def backward_jumps(code: bytes) -> "list[tuple[int, int]]":
     return out
 
 
+FOR_SRC = os.path.join(CORPUS_POS, "for_loop.ae")
+
+
+def check_for_loop(root: str, aethelc: str, tmp: str) -> None:
+    """SD-8 -> implemented: `for i in a..b` really emits a loop.
+
+    The fixture contains twelve iterator loops: unsigned and signed, inclusive
+    and exclusive.  Each must emit:
+      * one backward `jmp` (the back edge),
+      * one `cmp rcx,rax` (the bound check),
+      * one `add rax,1` (the increment),
+      * an exit branch whose condition matches the range signedness/kind
+        (`ja`/`jae` for unsigned, `jg`/`jge` for signed).
+    A backend that silently drops `for` (the mutation this locks out) leaves all
+    counts at zero.
+    """
+    out = os.path.join(tmp, "for_loop.bin")
+    r = compile_to(aethelc, FOR_SRC, out, "bin", ["--bin-flat"])
+    if r.returncode != 0:
+        fail(f"for-loop: fixture failed to compile rc={r.returncode}\n"
+             f"{r.stderr.decode()[-300:]}")
+        return
+    code = read(out)
+    jumps = backward_jumps(code)
+    inc = code.count(bytes.fromhex("4883c001"))          # add rax,1
+    cmp_rcx_rax = code.count(bytes.fromhex("4839c1"))    # cmp rcx,rax
+    ja = code.count(bytes.fromhex("0f87"))               # unsigned >
+    jae = code.count(bytes.fromhex("0f83"))              # unsigned >=
+    jg = code.count(bytes.fromhex("0f8f"))               # signed >
+    jge = code.count(bytes.fromhex("0f8d"))              # signed >=
+    if len(jumps) != 12:
+        fail(f"for-loop: expected 12 backward loop edges, found {len(jumps)} -- the "
+             "iterator loop is not emitted as a loop")
+        return
+    if inc < 12 or cmp_rcx_rax < 12:
+        fail(f"for-loop: expected at least 12 increments/bound checks, found "
+             f"add rax,1={inc}, cmp rcx,rax={cmp_rcx_rax} -- a loop is incomplete")
+        return
+    if ja < 1 or jae < 1 or jg < 1 or jge < 1:
+        fail(f"for-loop: exit branches are not type/kind directed: unsigned>={ja}, "
+             f"unsigned>={jae}, signed>={jg}, signed>={jge} (each kind must appear)")
+        return
+    ok(f"for-loop: 12 iterator loops emitted ({len(jumps)} back edges, "
+       f"{inc} increments); signed/unsigned and inclusive/exclusive bounds are honoured")
+
+
 def check_continue_loop(root: str, aethelc: str, tmp: str) -> None:
     """SD-8: `continue` jumps to the innermost loop head (incl. nested/hardware)."""
     out = os.path.join(tmp, "continue_loop.bin")
@@ -1175,7 +1221,6 @@ def check_continue_loop(root: str, aethelc: str, tmp: str) -> None:
     rejections = {
         "continue_outside_loop.ae": "'continue' outside a loop",
         "break_outside_loop.ae": "'break' outside a loop",
-        "for_not_implemented.ae": "'for' loops are not implemented by this backend",
         "defer_not_implemented.ae": "'defer' is not implemented by this backend",
     }
     for name, want in rejections.items():
@@ -1195,7 +1240,7 @@ def check_continue_loop(root: str, aethelc: str, tmp: str) -> None:
             return
     ok(f"continue-loop: backward-jump distribution {dist} -- the plain/nested-inner/"
        f"`hardware` loop heads {[hex(t) for t in multi]} are each reached twice (loop end "
-       "+ `continue`); `continue`/`break` outside a loop and `for`/`defer` are refused "
+       "+ `continue`); `continue`/`break` outside a loop and `defer` are refused "
        "with the SD-8 diagnostic and no artifact")
 
 
@@ -2411,6 +2456,7 @@ CHECKS = {
     "emit-setters-live": check_emit_setters_live,
     "zero-tail": check_zero_tail,
     "continue-loop": check_continue_loop,
+    "for-loop": check_for_loop,
     "hardware-return": check_hardware_return,
     "cast-add": check_cast_add,
     "cast-field-addr": check_cast_field_addr,

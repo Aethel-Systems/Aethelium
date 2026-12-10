@@ -1,0 +1,69 @@
+// AE-style iterator loops: `for i in a..b` (inclusive) and `for i in a..<b`.
+//
+// C-style `for(;;)` is not part of the language (language reference §5.1) and its
+// parser support was removed. This fixture locks the iterator semantics:
+// inclusive/exclusive bounds, signed ranges, break/continue (continue must run the
+// increment), shadowing of an existing local, nested loops with the same variable
+// name, an empty ascending range, and bounds evaluated exactly once.
+@entry
+func kernel/entry() {
+    hardware {
+        var s: UInt64 = 0
+        for i in 0..5 {
+            s = s + i
+        }                                   // 0+1+2+3+4+5 = 15
+
+        for j in 0..<5 {
+            s = s + j
+        }                                   // +10 = 25
+
+        var c: UInt64 = 0
+        for k in 1..10 {
+            if k == 3 { continue }
+            if k == 6 { break }
+            c = c + 1
+        }                                   // 1,2,4,5 = 4
+
+        var si: Int64 = 0
+        for d in -3..2 {
+            si = si + d
+        }                                   // -3-2-1+0+1+2 = -3
+
+        var n: UInt64 = 7
+        for n in 0..2 {
+        }                                   // shadows n; outer n must survive
+        var acc: UInt64 = 0
+        for i in 0..3 {
+            for i in 0..2 {
+                acc = acc + 1
+            }
+        }                                   // 4 outer * 3 inner = 12
+
+        var z: UInt64 = 0
+        for q in 5..1 {
+            z = z + 1
+        }                                   // ascending iterator: zero iterations
+
+        var m: UInt64 = 3
+        for b in 0..m {
+            m = m - 1
+        }                                   // bound captured once: 4 iterations -> -1
+
+        // All four condition kinds, with explicitly typed bounds: unsigned
+        // inclusive/exclusive and signed inclusive/exclusive.
+        var ub: UInt64 = 5
+        var sb: Int64 = 4
+        var kinds: UInt64 = 0
+        for u in 0..ub { kinds = kinds + 1 }      // unsigned, inclusive: 0..5 = 6
+        for v in 0..<ub { kinds = kinds + 1 }     // unsigned, exclusive: 0..4 = 5
+        for w in -2..<sb { kinds = kinds + 1 }    // signed, exclusive: -2..3 = 6
+        if kinds != 17 {
+            hardware\isa\hlt()
+        }
+
+        if s != 25 || c != 4 || si != -3 || n != 7 || acc != 12 || z != 0 || m != -1 {
+            hardware\isa\hlt()
+        }
+        hardware\isa\hlt()
+    }
+}

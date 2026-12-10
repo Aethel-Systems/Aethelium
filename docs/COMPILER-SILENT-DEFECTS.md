@@ -19,7 +19,7 @@
 | SD-5 | 顶层无初值标量全局不可读 | **已修** | `e0_assert scalar-global` | `scalar-global-unreadable` |
 | SD-6 | `.hda` `contract/pt@0x30` 恒 0（零调用者 setter） | **已修** | `e0_assert hda-entry` + `e0_assert emit-setters-live` | `hda-contract-entry-zero`、`hda-setter-loses-its-caller` |
 | SD-7 | 零尾段（PulseMemory/BSS）**无人声明**（D-79） | **已修** | `e0_assert zero-tail` + `scan_silent_defects` SD-7 | `zero-tail-size-zero`、`zero-tail-offset-plus-one`、`aki-pulse-alias-dropped` |
-| SD-8 | `continue` 被编成**空操作** | **已修** | `e0_assert continue-loop` + 负语料 ×4 + `scan_silent_defects` SD-8 | `continue-becomes-noop`、`break-outside-loop-silent`、`for-loop-silently-dropped` |
+| SD-8 | `continue` 被编成**空操作** | **已修** | `e0_assert continue-loop`/`for-loop` + 负语料 ×3 + `scan_silent_defects` SD-8 | `continue-becomes-noop`、`break-outside-loop-silent`、`for-loop-silently-dropped` |
 | SD-9 | `hardware{}` 块内 `return` 被"静默降级" | **实测证伪**（块内控制流本就正确发射） | `e0_assert hardware-return` + 正语料 `hardware_return.ae` + `scan_silent_defects` SD-9 清点 | `hardware-block-body-dropped` |
 | SD-12 | 契约头注释"前导 `/` 化石"（`[8] "/AEFS/ANC"`） | **已修**（数值本就正确）+ 新增门禁 | `check_layout_comment_lengths.py` + `e0_assert layout-comment-lengths` | `layout-comment-fossil-restored` |
 | SD-11 | `&(E as ptr<S>)\field[…]` 取到**内容**而非**地址** | **已修**（所有者裁定：取地址；规范已补写进手册） | `e0_assert cast-field-addr` + 正语料 `cast_field_addr.ae` + `scan_silent_defects` SD-11 段 | `cast-field-addr-evaluates-value` |
@@ -527,7 +527,7 @@ RESULT: PASS
 | `aki-pulse-alias-dropped`（D-79） | `zero-tail` | `.aki legacy pulse/memory@0xE8 is 80 but the authoritative 0xF8 is 0` |
 | `continue-becomes-noop`（SD-8） | `continue-loop` | `backward-jump target distribution is [1, 1, 1, 1, 1], expected [1, 1, 2, 2, 2]` |
 | `break-outside-loop-silent`（SD-8） | `continue-loop` | `break_outside_loop.ae compiled successfully -- the statement is still silently dropped` |
-| `for-loop-silently-dropped`（SD-8） | `continue-loop` | `for_not_implemented.ae compiled successfully -- the statement is still silently dropped` |
+| `for-loop-silently-dropped`（SD-8，已实现） | `for-loop` | `expected 12 backward loop edges, found 0 -- the iterator loop is not emitted as a loop` |
 | `hardware-block-body-dropped`（SD-9） | `hardware-return` | `the first function does not start with the block-internal return 0x5A5A5A5A …` |
 | `cast-precedence-reverted`（SD-10） | `cast-add` | `the six-writing fixture failed to compile`（新的悬空运算符 guard 报 SD-10 解析错误） |
 | `cast-field-addr-evaluates-value`（SD-11） | `cast-field-addr` | `w1 &(cast)\id[0] LOADED the field content instead of taking its address` |
@@ -799,11 +799,12 @@ S1/MODULE name=Acli.aeb    phys=0x… size=0x0000000000002cfc
 
 * `e0_assert continue-loop`：
   ① 夹具的回跳计数分布 == `[1,1,2,2,2]`；
-  ② `continue`/`break` 在循环外、`for`、`defer` 四个负例必须 **rc != 0**、
+  ② `continue`/`break` 在循环外、`defer` 三个负例必须 **rc != 0**、
      stderr 含 SD-8 消息、且**不产出产物**；
-* 负语料新增 4 条：`continue_outside_loop.ae`、`break_outside_loop.ae`、
-  `for_not_implemented.ae`、`defer_not_implemented.ae`（各带 `.expect`）；
-  正语料新增 `continue_loop.ae`；
+* 负语料新增 3 条：`continue_outside_loop.ae`、`break_outside_loop.ae`、
+  `defer_not_implemented.ae`（各带 `.expect`）；
+  正语料新增 `continue_loop.ae`、`for_loop.ae`（`for` 已实现：九条迭代循环，
+  签名/无符号、含/不含端点均被断言）；
 * 全仓扫描 `scan_silent_defects` **SD-8**：真实源码里**仍在使用**过
   "本后端不发射"的关键字 ⇒ **HARD**（现在它会编译失败）；`continue`/`break`
   作为 INFO 清点（它们现在都是真跳转）；

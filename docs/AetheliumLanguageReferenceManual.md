@@ -176,7 +176,19 @@ loop {
 while x < 100 {
     // ...
 }
+
+// Iterator loop over an integer range (`..` inclusive, `..<` exclusive).
+// Bounds are evaluated once; the loop variable is a fresh local.
+for i in 0..n {
+    // i = 0, 1, ..., n
+}
+for i in 0..<n {
+    // i = 0, 1, ..., n-1
+}
 ```
+
+Ranges are ascending: when `start > end` the body does not run. There is no
+descending form; iterate downwards with an index expression instead.
 
 ### 5.2 Pattern Matching (Match)
 Used to replace `switch`; supports enums and numerical values.

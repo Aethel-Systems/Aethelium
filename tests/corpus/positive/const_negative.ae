@@ -1,0 +1,24 @@
+// A leading minus is an AST_UNARY_OP, not a literal: `const A = -5` must fold.
+// The constant evaluator had no unary branch, so the declaration was rejected as
+// "not a compile-time constant". Float constant arithmetic folds too, and the
+// folded value keeps its IEEE-754 bits.
+const NEG = -5
+const NEG64: Int64 = -9223372036854775807 - 1
+const HALF: Double = -0.5
+const SUM: Double = HALF + 0.25
+const ISNEG: Bool = NEG < 0
+const SHIFTED = 1 << 4
+
+@entry
+func kernel/entry() {
+    hardware {
+        var a: Int64 = NEG + 1
+        var b: Double = SUM * 2.0
+        var c: UInt64 = SHIFTED
+        var d: Int64 = NEG64
+        if !ISNEG || a != -4 || b != 0.5 || c != 16 || d >= 0 {
+            hardware\isa\hlt()
+        }
+        hardware\isa\hlt()
+    }
+}

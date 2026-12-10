@@ -158,5 +158,140 @@ else
     bad "modulo: compile failed: $(tail -3 "$OUT/modulo.log" | tr '\n' ' ')"
 fi
 
+# 6. Type-directed semantics at RUNTIME (signed ÷/%/comparisons, compound
+# assignment, Float64/Float32 arithmetic and float printing).
+#
+# Each check returns a distinct status so a failure names the first broken rule:
+#   1 signed ÷ (trunc toward zero)     2 signed %        3 signed <
+#   4-6 compound assignment on a local 7 Float64 +=      8 compound on an element
+#   9 compound on a signed struct field 10 float argument + return
+#  11 Float32 compound + promotion
+cat > "$OUT/semantics.ae" <<'AE'
+struct FpT {
+    x: Int64
+    y: Double
+}
+
+var g/t: FpT
+
+func half(v: Double) : Double {
+    return v ÷ 2.0
+}
+
+@entry
+func app/start() : Int32 {
+    var a: Int64 = -7
+    var b: Int64 = 2
+    if a ÷ b != -3 { return 1 }
+    if a % b != -1 { return 2 }
+    if !(a < b) { return 3 }
+    var x: UInt64 = 100
+    x += 3
+    if x != 103 { return 4 }
+    x *= 2
+    if x != 206 { return 5 }
+    x -= 6
+    x ÷= 4
+    if x != 50 { return 6 }
+    var f: Double = 1.5
+    f += 2.25
+    if f != 3.75 { return 7 }
+    var arr: [4]UInt64
+    arr[2] = 5
+    arr[2] += 7
+    if arr[2] != 12 { return 8 }
+    g/t\x = -5
+    g/t\x += 2
+    if g/t\x != -3 { return 9 }
+    if half(3.5) != 1.75 { return 10 }
+    var ff: Float = 1.5
+    ff += 0.25
+    if ff != 1.75 { return 11 }
+    print(f)
+    print(a % b)
+    print(x)
+    print(ff)
+    return 0
+}
+AE
+if "$AETHELC" "$OUT/semantics.ae" --format macos -o "$OUT/semantics" >"$OUT/semantics.log" 2>&1; then
+    ACTUAL="$("$OUT/semantics")"
+    RC=$?
+    WANT="$(printf '3.75\n-1\n50\n1.75')"
+    if [ "$RC" -ne 0 ]; then
+        bad "semantics: exit $RC (first failing rule, see the case list in the script)"
+    elif [ "$ACTUAL" != "$WANT" ]; then
+        bad "semantics: stdout '$ACTUAL' (expected '$WANT')"
+    else
+        ok "semantics: signed ÷/%/<, compound assignment (local/field/element), Float64/Float32 and float print"
+    fi
+else
+    bad "semantics: compile failed: $(tail -3 "$OUT/semantics.log" | tr '\n' ' ')"
+fi
+
+# 7. AE-style iterator loops at RUNTIME: inclusive/exclusive ranges, signed
+# ranges, break/continue (continue runs the increment), shadowing, nested
+# same-name loops, and once-only bound evaluation.
+cat > "$OUT/forloop.ae" <<'AE'
+@entry
+func app/start() : Int32 {
+    var s: UInt64 = 0
+    for i in 0..5 {
+        s = s + i
+    }
+    for j in 0..<5 {
+        s = s + j
+    }
+    if s != 25 { return 1 }
+    var c: UInt64 = 0
+    for k in 1..10 {
+        if k == 3 { continue }
+        if k == 6 { break }
+        c = c + 1
+    }
+    if c != 4 { return 2 }
+    var si: Int64 = 0
+    for d in -3..2 {
+        si = si + d
+    }
+    if si != -3 { return 3 }
+    var n: UInt64 = 7
+    for n in 0..2 {
+    }
+    if n != 7 { return 4 }
+    var acc: UInt64 = 0
+    for i in 0..3 {
+        for i in 0..2 {
+            acc = acc + 1
+        }
+    }
+    if acc != 12 { return 5 }
+    var m: UInt64 = 3
+    for b in 0..m {
+        m = m - 1
+    }
+    if m != -1 { return 6 }
+    print(s)
+    print(c)
+    print(si)
+    print(acc)
+    return 0
+}
+AE
+if "$AETHELC" "$OUT/forloop.ae" --format macos -o "$OUT/forloop" >"$OUT/forloop.log" 2>&1; then
+    ACTUAL="$("$OUT/forloop")"
+    RC=$?
+    WANT="$(printf '25\n4\n-3\n12')"
+    if [ "$RC" -ne 0 ]; then
+        bad "forloop: exit $RC (first failing rule, see the case list in the script)"
+    elif [ "$ACTUAL" != "$WANT" ]; then
+        bad "forloop: stdout '$ACTUAL' (expected '$WANT')"
+    else
+        ok "forloop: inclusive/exclusive/signed ranges, break/continue, shadowing, nested loops, once-only bounds"
+    fi
+else
+    bad "forloop: compile failed: $(tail -3 "$OUT/forloop.log" | tr '\n' ' ')"
+fi
+
 echo "RESULT: PASS=$PASS FAIL=$FAIL"
 [ "$FAIL" -eq 0 ]

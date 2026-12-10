@@ -131,6 +131,10 @@ typedef enum {
     TK_AMPERSAND_ASSIGN = 92,
     TK_CARET_ASSIGN = 93,
     TK_DIVIDE = 94,      /* Unicode division operator: ÷ */
+    TK_PERCENT_ASSIGN = 95,   /* %=  -- remainder compound assignment */
+    TK_DIVIDE_ASSIGN = 96,    /* ÷=  -- division compound assignment (U+00F7) */
+    TK_LSHIFT_ASSIGN = 97,    /* <<= -- left-shift compound assignment */
+    TK_RSHIFT_ASSIGN = 98,    /* >>= -- right-shift compound assignment */
     
     TK_LPAREN = 120,
     TK_RPAREN = 121,

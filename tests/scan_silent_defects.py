@@ -520,16 +520,16 @@ def scan_zero_tail_declared(root: str) -> None:
 #
 # The backend's statement dispatcher used to end in `default: return 0`, so a
 # `continue` (and a whole `for`/`switch`/`match`/`guard`/`defer`/`asm`/`bytes`/
-# `sys` construct) simply disappeared from the artifact.  Each of those is now a
-# hard error, so any real source that still uses one cannot build -- which is
-# exactly what a HARD finding here means.
+# `sys` construct) simply disappeared from the artifact.  The AE-style iterator
+# loop is now emitted (counted below), so only the still-unimplemented forms and
+# the removed C-style `for(;;)` are HARD; `continue`/`break` are emitted.
 # ---------------------------------------------------------------------------
 
 # keyword -> (regex, human name).  `continue`/`break` are emitted now (census only).
 # `(?![-\w/])` keeps `match/ok` or `for/x` (identifiers with a slash) out of the
 # census: only the standalone keywords count.
 CF_UNEMITTED = (
-    (r"^\s*for(?![-\w/])", "for loop"),
+    (r"^\s*for\s*\(", "C-style for(;;)"),
     (r"^\s*switch(?![-\w/])", "switch statement"),
     (r"^\s*match(?![-\w/])", "match statement"),
     (r"^\s*guard(?![-\w/])", "guard statement"),
@@ -538,6 +538,8 @@ CF_UNEMITTED = (
     (r"^\s*bytes\s*\{", "inline bytes block"),
 )
 CF_TRANSFER = ((r"^\s*continue\b", "continue"), (r"^\s*break\b", "break"))
+# AE-style iterator loops are emitted now: count them (asserted by e0 for-loop).
+CF_ITERATOR = ((r"^\s*for\s+[A-Za-z][^\n]*\bin\b", "for loop"),)
 
 
 def scan_control_flow(root: str, label: str) -> None:
@@ -560,6 +562,12 @@ def scan_control_flow(root: str, label: str) -> None:
                 record(INFO, p,
                        f"SD-8 control-flow {rp}: {n}x `{what}` -- emitted as a real jump "
                        f"(asserted by e0_assert continue-loop)")
+        for rx, what in CF_ITERATOR:
+            n = len(re.findall(rx, src, re.M))
+            if n:
+                record(INFO, p,
+                       f"SD-8 control-flow {rp}: {n}x integer `{what}` -- emitted as a "
+                       f"counted loop (asserted by e0_assert for-loop)")
 
 
 # ---------------------------------------------------------------------------

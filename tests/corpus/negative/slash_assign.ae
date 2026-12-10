@@ -1,0 +1,11 @@
+// Owner ruling: '/' is never a division operator, so it has no compound form.
+// The old parser silently consumed '/=' and dropped it, compiling `x /= 2` as
+// `x = 2`. It is now a hard parse error that names the legal spelling.
+@entry
+func kernel/entry() {
+    hardware {
+        var x: UInt64 = 10
+        x /= 2
+        hardware\isa\hlt()
+    }
+}

@@ -367,6 +367,136 @@ if [ -f "$OUT/modulo_aarch64.bin" ] && command -v od >/dev/null 2>&1; then
   fi
 fi
 
+# Compound assignment must READ the left value before applying the operator.
+#
+# The parser used to consume `+=` and discard it, so `x += 3` compiled as
+# `x = 3`. The fixed codegen materialises the lvalue address once, loads the old
+# value from it, applies the operator and stores back. The byte run below pins
+# the whole shape for the four lvalue kinds plus every arithmetic operator:
+#   mov rcx,[rcx]  (48 8b 09)   -- the old value is actually read
+#   mov [rcx],rax  (48 89 41 00)-- the result is stored back to the same address
+#   add/sub/imul/div/shl/shr/and/or/xor rcx/rax (or rax,cl) -- one per operator.
+if [ -f "$OUT/compound_assignment.bin" ] && command -v od >/dev/null 2>&1; then
+  hex=$(od -An -tx1 -v "$OUT/compound_assignment.bin" | tr -d ' \n')
+  missing=""
+  for pair in "488b09:load-left" "488941:store-back" "4801c1:+=" "4829c1:-=" \
+              "480fafc8:*=" "48f73424:÷=/%=" "48d3e0:<<=" "48d3e8:>>=" \
+              "4821c1:&=" "4809c1:|=" "4831c1:^="; do
+    code="${pair%%:*}"; op="${pair##*:}"
+    printf '%s' "$hex" | grep -q "$code" || missing="$missing '$op'"
+  done
+  if [ -n "$missing" ]; then
+    FAIL=$((FAIL + 1))
+    FAILURES+=("compound_assignment: missing read-modify-write sequence(s) for$missing (the operator or the left-value read was dropped)")
+  else
+    echo "PASS      positive/compound_assignment reads, applies and stores back for every compound operator"
+  fi
+fi
+
+# Signed integer semantics are type-directed on BOTH targets.
+#
+# Before the fix `÷`/`%` always emitted div/udiv, `< <= > >=` always emitted the
+# unsigned condition codes and aarch64 `>>` always emitted lsrv. The two corpus
+# entries below mix Int64 and UInt64 operands, so each direction proves the
+# other: the signed form must appear for the Int64 expressions and the unsigned
+# form must still appear for the UInt64 expressions.
+if [ -f "$OUT/signed_semantics.bin" ] && command -v od >/dev/null 2>&1; then
+  hex=$(od -An -tx1 -v "$OUT/signed_semantics.bin" | tr -d ' \n')
+  missing=""
+  for pair in "4899:cqo" "48f73c24:idiv" "0f9c:setl" "0f9e:setle" "0f9f:setg" "0f9d:setge" \
+              "48d3f8:sar" "31d248f73424:unsigned-div"; do
+    code="${pair%%:*}"; op="${pair##*:}"
+    printf '%s' "$hex" | grep -q "$code" || missing="$missing '$op'"
+  done
+  if [ -n "$missing" ]; then
+    FAIL=$((FAIL + 1))
+    FAILURES+=("signed_semantics: missing signed/unsigned form(s):$missing (signedness is not type-directed)")
+  else
+    echo "PASS      positive/signed_semantics emits signed div/idiv/setl..setge/sar and keeps unsigned div for UInt64"
+  fi
+fi
+if [ -f "$OUT/signed_aarch64.bin" ] && command -v od >/dev/null 2>&1; then
+  hex=$(od -An -tx1 -v "$OUT/signed_aarch64.bin" | tr -d ' \n')
+  missing=""
+  for pair in "200cc09a:sdiv" "290cc09a:signed-%" "2085009b:msub" "2028c09a:asr" \
+              "6b0000:b.lt" "2008c09a:udiv"; do
+    code="${pair%%:*}"; op="${pair##*:}"
+    printf '%s' "$hex" | grep -q "$code" || missing="$missing '$op'"
+  done
+  if [ -n "$missing" ]; then
+    FAIL=$((FAIL + 1))
+    FAILURES+=("signed_aarch64: missing AArch64 form(s):$missing (signedness or >> is not type-directed)")
+  else
+    echo "PASS      positive/signed_aarch64 emits sdiv/signed-%/asr/b.lt and keeps udiv for UInt64"
+  fi
+fi
+
+# AArch64 `>>`: arithmetic for Int64, logical for UInt64 -- both in one unit.
+if [ -f "$OUT/aarch64_shift.bin" ] && command -v od >/dev/null 2>&1; then
+  hex=$(od -An -tx1 -v "$OUT/aarch64_shift.bin" | tr -d ' \n')
+  if ! printf '%s' "$hex" | grep -q "2028c09a"; then
+    FAIL=$((FAIL + 1))
+    FAILURES+=("aarch64_shift: no 'asr x0,x1,x0' for Int64 >> (the old unconditional lsrv is back)")
+  elif ! printf '%s' "$hex" | grep -q "2024c09a"; then
+    FAIL=$((FAIL + 1))
+    FAILURES+=("aarch64_shift: no 'lsr x0,x1,x0' for UInt64 >> (shift is no longer type-directed)")
+  else
+    echo "PASS      positive/aarch64_shift emits asr for Int64 and lsr for UInt64"
+  fi
+fi
+
+# Float64/Float32: literals keep their IEEE-754 bits and real FP instructions are
+# emitted (the backend used to truncate the literal to an integer and had no SSE
+# arithmetic at all).
+if [ -f "$OUT/float64.bin" ] && command -v od >/dev/null 2>&1; then
+  hex=$(od -An -tx1 -v "$OUT/float64.bin" | tr -d ' \n')
+  missing=""
+  for pair in "000000000000f83f:1.5-bits" "f20f58c1:addsd" "f20f5cc1:subsd" \
+              "f20f59c1:mulsd" "f20f5ec1:divsd" "660f2ec1:ucomisd" "66480f6ec1:movq"; do
+    code="${pair%%:*}"; op="${pair##*:}"
+    printf '%s' "$hex" | grep -q "$code" || missing="$missing '$op'"
+  done
+  if [ -n "$missing" ]; then
+    FAIL=$((FAIL + 1))
+    FAILURES+=("float64: missing FP form(s):$missing (literal bits or SSE arithmetic were dropped)")
+  else
+    echo "PASS      positive/float64 keeps 1.5's bits and emits addsd/subsd/mulsd/divsd/ucomisd"
+  fi
+fi
+if [ -f "$OUT/float64_aarch64.bin" ] && command -v od >/dev/null 2>&1; then
+  hex=$(od -An -tx1 -v "$OUT/float64_aarch64.bin" | tr -d ' \n')
+  missing=""
+  for pair in "0028611e:fadd" "0038611e:fsub" "0008611e:fmul" "0018611e:fdiv" \
+              "0020611e:fcmp" "0000669e:fmov-x0-d0" "0000679e:fmov-d0-x0"; do
+    code="${pair%%:*}"; op="${pair##*:}"
+    printf '%s' "$hex" | grep -q "$code" || missing="$missing '$op'"
+  done
+  if [ -n "$missing" ]; then
+    FAIL=$((FAIL + 1))
+    FAILURES+=("float64_aarch64: missing FP form(s):$missing")
+  else
+    echo "PASS      positive/float64_aarch64 emits fadd/fsub/fmul/fdiv/fcmp and the FMOV bridge"
+  fi
+fi
+
+# A leading minus is a unary node; constant folding must handle it (and float
+# constant arithmetic must fold as floating point, not as raw bit integers).
+if [ -f "$OUT/const_negative.bin" ] && command -v od >/dev/null 2>&1; then
+  hex=$(od -An -tx1 -v "$OUT/const_negative.bin" | tr -d ' \n')
+  missing=""
+  for pair in "48c7c0fbffffff:-5-folded" "000000000000d0bf:-0.25-bits" \
+              "48b80000000000000080:INT64_MIN-folded"; do
+    code="${pair%%:*}"; op="${pair##*:}"
+    printf '%s' "$hex" | grep -q "$code" || missing="$missing '$op'"
+  done
+  if [ -n "$missing" ]; then
+    FAIL=$((FAIL + 1))
+    FAILURES+=("const_negative: missing folded constant(s):$missing (unary/float folding failed)")
+  else
+    echo "PASS      positive/const_negative folds unary minus, float constant arithmetic and INT64_MIN"
+  fi
+fi
+
 # R-53: relational comparison must use the UNSIGNED condition codes.
 #
 # The pre-fix codegen emitted setl/setle/setg/setge (0F 9C/9E/9F/9D), which is a

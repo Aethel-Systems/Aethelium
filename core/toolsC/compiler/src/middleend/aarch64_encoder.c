@@ -255,6 +255,129 @@ uint32_t a64_insn_asrv(int rd, int rn, int rm) {
            ((uint32_t)(rn & 31) << 5) | (uint32_t)(rd & 31);
 }
 
+/* ============================================================================
+ * Scalar floating point (FP/SIMD) instructions.
+ *
+ * The backend keeps a floating value as its raw IEEE-754 bit pattern in the
+ * general-purpose accumulator, so these helpers are the bridge between the GPR
+ * file and the FP register file.  `is_double` selects the D (binary64) form;
+ * otherwise the S (binary32) form is encoded.  All register numbers are 0-31.
+ * Encodings verified against `llvm-mc -triple=aarch64 -show-encoding`.
+ * ========================================================================== */
+
+/* FMOV Dd, Xn  -> the 64 bits of Xn become the double in Dd */
+uint32_t a64_insn_fmov_d_from_x(int d, int n) {
+    return 0x9E670000u | ((uint32_t)(n & 31) << 5) | (uint32_t)(d & 31);
+}
+
+/* FMOV Xd, Dn  -> the 64 double bits in Dn become the integer in Xd */
+uint32_t a64_insn_fmov_x_from_d(int d, int n) {
+    return 0x9E660000u | ((uint32_t)(n & 31) << 5) | (uint32_t)(d & 31);
+}
+
+/* FMOV Sd, Wn / FMOV Wd, Sn (32-bit single-precision bit moves) */
+uint32_t a64_insn_fmov_s_from_w(int d, int n) {
+    return 0x1E270000u | ((uint32_t)(n & 31) << 5) | (uint32_t)(d & 31);
+}
+
+uint32_t a64_insn_fmov_w_from_s(int d, int n) {
+    return 0x1E260000u | ((uint32_t)(n & 31) << 5) | (uint32_t)(d & 31);
+}
+
+/* FADD/FSUB/FMUL/FDIV Rd, Rn, Rm */
+uint32_t a64_insn_fadd(int d, int n, int m, int is_double) {
+    return (is_double ? 0x1E602800u : 0x1E202800u) |
+           ((uint32_t)(m & 31) << 16) | ((uint32_t)(n & 31) << 5) | (uint32_t)(d & 31);
+}
+
+uint32_t a64_insn_fsub(int d, int n, int m, int is_double) {
+    return (is_double ? 0x1E603800u : 0x1E203800u) |
+           ((uint32_t)(m & 31) << 16) | ((uint32_t)(n & 31) << 5) | (uint32_t)(d & 31);
+}
+
+uint32_t a64_insn_fmul(int d, int n, int m, int is_double) {
+    return (is_double ? 0x1E600800u : 0x1E200800u) |
+           ((uint32_t)(m & 31) << 16) | ((uint32_t)(n & 31) << 5) | (uint32_t)(d & 31);
+}
+
+uint32_t a64_insn_fdiv(int d, int n, int m, int is_double) {
+    return (is_double ? 0x1E601800u : 0x1E201800u) |
+           ((uint32_t)(m & 31) << 16) | ((uint32_t)(n & 31) << 5) | (uint32_t)(d & 31);
+}
+
+/* FNEG Rd, Rn */
+uint32_t a64_insn_fneg(int d, int n, int is_double) {
+    return (is_double ? 0x1E614000u : 0x1E214000u) |
+           ((uint32_t)(n & 31) << 5) | (uint32_t)(d & 31);
+}
+
+/* FCMP Rn, Rm -- sets NZCV: EQ=0b0110, LT=0b1000, GT=0b0010, unordered=0b0011 */
+uint32_t a64_insn_fcmp(int n, int m, int is_double) {
+    return (is_double ? 0x1E602000u : 0x1E202000u) |
+           ((uint32_t)(m & 31) << 16) | ((uint32_t)(n & 31) << 5);
+}
+
+/* FCMP Dn, #0.0 / FCMP Sn, #0.0 -- the immediate-zero form.  It is a DIFFERENT
+ * encoding from FCMP Dn, Dm; encoding it as `fcmp dN, dN` compares the value
+ * with itself (always equal, and unordered only for NaN), which silently made
+ * every float condition false except NaN. */
+uint32_t a64_insn_fcmp_zero(int n, int is_double) {
+    return (is_double ? 0x1E602008u : 0x1E202008u) | ((uint32_t)(n & 31) << 5);
+}
+
+/* FCVT Dd, Sn / FCVT Sd, Dn */
+uint32_t a64_insn_fcvt_d_from_s(int d, int n) {
+    return 0x1E22C000u | ((uint32_t)(n & 31) << 5) | (uint32_t)(d & 31);
+}
+
+uint32_t a64_insn_fcvt_s_from_d(int d, int n) {
+    return 0x1E624000u | ((uint32_t)(n & 31) << 5) | (uint32_t)(d & 31);
+}
+
+/* SCVTF Dd/Sd, Xn/Wn -- signed integer to floating point.
+ * from64 selects the 64-bit source (Xn) over the 32-bit one (Wn). */
+uint32_t a64_insn_scvtf(int d, int n, int is_double, int from64) {
+    uint32_t base;
+    if (is_double && from64) base = 0x9E620000u;
+    else if (is_double) base = 0x1E620000u;
+    else if (from64) base = 0x9E220000u;
+    else base = 0x1E220000u;
+    return base | ((uint32_t)(n & 31) << 5) | (uint32_t)(d & 31);
+}
+
+/* FCVTZS Xd/Wd, Dn/Sn -- floating point to signed integer, round toward zero.
+ * to64 selects the 64-bit destination (Xd) over the 32-bit one (Wd). */
+uint32_t a64_insn_fcvtzs(int d, int n, int is_double, int to64) {
+    uint32_t base;
+    if (to64 && is_double) base = 0x9E780000u;
+    else if (to64) base = 0x9E380000u;
+    else if (is_double) base = 0x1E780000u;
+    else base = 0x1E380000u;
+    return base | ((uint32_t)(n & 31) << 5) | (uint32_t)(d & 31);
+}
+
+/* FCVTNS Xd/Wd, Dn/Sn -- floating point to signed integer, round to nearest
+ * (ties to even), i.e. the FP counterpart of x86 CVTSD2SI under the default
+ * MXCSR rounding mode. */
+uint32_t a64_insn_fcvtns(int d, int n, int is_double, int to64) {
+    uint32_t base;
+    if (to64 && is_double) base = 0x9E600000u;
+    else if (to64) base = 0x9E200000u;
+    else if (is_double) base = 0x1E600000u;
+    else base = 0x1E200000u;
+    return base | ((uint32_t)(n & 31) << 5) | (uint32_t)(d & 31);
+}
+
+/* FCVTZU Xd/Wd, Dn/Sn -- floating point to unsigned integer, round toward zero. */
+uint32_t a64_insn_fcvtzu(int d, int n, int is_double, int to64) {
+    uint32_t base;
+    if (to64 && is_double) base = 0x9E790000u;
+    else if (to64) base = 0x9E390000u;
+    else if (is_double) base = 0x1E790000u;
+    else base = 0x1E390000u;
+    return base | ((uint32_t)(n & 31) << 5) | (uint32_t)(d & 31);
+}
+
 uint32_t a64_insn_cmp_reg(int rn, int rm) {
     return 0xEB00001Fu | ((uint32_t)(rm & 31) << 16) | ((uint32_t)(rn & 31) << 5);
 }
@@ -622,9 +745,9 @@ uint32_t a64_insn_uxtb_reg(int rd, int rn) {
     if (rd < 0 || rd > 31) return 0xD4000001u;
     if (rn < 0 || rn > 31) return 0xD4000001u;
     
-    /* UXTB Rd, Rn = UBFM Rd, Rn, #0, #7 */
-    return 0xD3400000u | ((uint32_t)0 << 16) | ((uint32_t)7 << 10) |
-           ((uint32_t)(rn & 31) << 5) | (uint32_t)(rd & 31);
+    /* UXTB Wd, Wn -- UBFM Wd, Wn, #0, #7.  The old constant put 0x1F in the
+     * Rd field and zero in Rn, so it assembled to `uxtb xzr, w0`. */
+    return 0x53001C00u | ((uint32_t)(rn & 31) << 5) | (uint32_t)(rd & 31);
 }
 
 /* UXTH - Unsigned extend halfword */
@@ -642,9 +765,8 @@ uint32_t a64_insn_uxtw_reg(int rd, int rn) {
     if (rd < 0 || rd > 31) return 0xD4000001u;
     if (rn < 0 || rn > 31) return 0xD4000001u;
     
-    /* UXTW Rd, Rn = UBFM Rd, Rn, #0, #31 */
-    return 0xD3400000u | ((uint32_t)0 << 16) | ((uint32_t)31 << 10) |
-           ((uint32_t)(rn & 31) << 5) | (uint32_t)(rd & 31);
+    /* UXTW Xd, Wn = UBFM Xd, Xn, #0, #31 (zero-extend the low 32 bits). */
+    return 0xD3407C00u | ((uint32_t)(rn & 31) << 5) | (uint32_t)(rd & 31);
 }
 
 /* SXTB - Signed extend byte */
@@ -652,9 +774,9 @@ uint32_t a64_insn_sxtb_reg(int rd, int rn) {
     if (rd < 0 || rd > 31) return 0xD4000001u;
     if (rn < 0 || rn > 31) return 0xD4000001u;
     
-    /* SXTB Rd, Rn = SBFM Rd, Rn, #0, #7 */
-    return 0x9340001Fu | ((uint32_t)0 << 16) | ((uint32_t)7 << 10) |
-           ((uint32_t)(rn & 31) << 5) | (uint32_t)(rd & 31);
+    /* SXTB Xd, Wn = SBFM Xd, Xn, #0, #7.  The old constant had 0x1F in the Rd
+     * field, so every "sign extend into X0" actually wrote XZR. */
+    return 0x93401C00u | ((uint32_t)(rn & 31) << 5) | (uint32_t)(rd & 31);
 }
 
 /* SXTH - Signed extend halfword */
@@ -662,9 +784,8 @@ uint32_t a64_insn_sxth_reg(int rd, int rn) {
     if (rd < 0 || rd > 31) return 0xD4000001u;
     if (rn < 0 || rn > 31) return 0xD4000001u;
     
-    /* SXTH Rd, Rn = SBFM Rd, Rn, #0, #15 */
-    return 0x93400000u | ((uint32_t)0 << 16) | ((uint32_t)15 << 10) |
-           ((uint32_t)(rn & 31) << 5) | (uint32_t)(rd & 31);
+    /* SXTH Xd, Wn = SBFM Xd, Xn, #0, #15 */
+    return 0x93403C00u | ((uint32_t)(rn & 31) << 5) | (uint32_t)(rd & 31);
 }
 
 /* SXTW - Signed extend word */
@@ -672,9 +793,8 @@ uint32_t a64_insn_sxtw_reg(int rd, int rn) {
     if (rd < 0 || rd > 31) return 0xD4000001u;
     if (rn < 0 || rn > 31) return 0xD4000001u;
     
-    /* SXTW Rd, Rn = SBFM Rd, Rn, #0, #31 */
-    return 0x93400000u | ((uint32_t)0 << 16) | ((uint32_t)31 << 10) |
-           ((uint32_t)(rn & 31) << 5) | (uint32_t)(rd & 31);
+    /* SXTW Xd, Wn = SBFM Xd, Xn, #0, #31 */
+    return 0x93407C00u | ((uint32_t)(rn & 31) << 5) | (uint32_t)(rd & 31);
 }
 
 /* BFI - Bit Field Insert: Insert bits from Rn at position lsb in Rd */
@@ -984,9 +1104,15 @@ uint32_t a64_insn_cset_reg(int rd, int cond) {
     if (rd < 0 || rd > 31) return 0xD4000001u;
     if (cond < 0 || cond > 15) return 0xD4000001u;
     
-    /* CSET Rd, cond = CSINC Rd, XZR, XZR, !cond */
+    /* CSET Rd, cond = CSINC Rd, XZR, XZR, !cond
+     *
+     * The base must encode BOTH source registers as XZR (31): Rn in bits 5-9
+     * and Rm in bits 16-20.  The old constant 0x9A9F0400 left Rn = X0, which
+     * assembles to `csinc Rd, X0, XZR, !cond` -- i.e. "Rd = X0 + (cond ? 1 : 0)"
+     * instead of the boolean 0/1.  Every expression-context comparison and every
+     * `&&`/`||` on AArch64 silently carried the left operand into the result. */
     int inv_cond = cond ^ 1;  /* Invert the condition */
-    return 0x9A9F0400u | ((uint32_t)inv_cond << 12) | (uint32_t)(rd & 31);
+    return 0x9A9F07E0u | ((uint32_t)inv_cond << 12) | (uint32_t)(rd & 31);
 }
 
 /* CSETM - Conditional Set Mask: Rd = cond ? -1 : 0 */
@@ -994,9 +1120,9 @@ uint32_t a64_insn_csetm_reg(int rd, int cond) {
     if (rd < 0 || rd > 31) return 0xD4000001u;
     if (cond < 0 || cond > 15) return 0xD4000001u;
     
-    /* CSETM Rd, cond = CSINV Rd, XZR, XZR, !cond */
+    /* CSETM Rd, cond = CSINV Rd, XZR, XZR, !cond (both sources are XZR). */
     int inv_cond = cond ^ 1;
-    return 0x9A9F0800u | ((uint32_t)inv_cond << 12) | (uint32_t)(rd & 31);
+    return 0xDA9F03E0u | ((uint32_t)inv_cond << 12) | (uint32_t)(rd & 31);
 }
 
 /* ============================================================================

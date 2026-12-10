@@ -753,7 +753,7 @@ open(p, "w", encoding="utf-8").write(out)
 '
 
 # --- SD-8c: `for` goes back to being silently dropped --------------------
-run_mutation "for-loop-silently-dropped" "continue-loop" \
+run_mutation "for-loop-silently-dropped" "for-loop" \
   "core/toolsC/compiler/src/middleend/codegen/aec_codegen.c" '
 import os, re
 p = os.path.join(os.environ["MUT_ROOT"], "core/toolsC/compiler/src/middleend/codegen/aec_codegen.c")
@@ -762,7 +762,7 @@ src = open(p, encoding="utf-8").read()
 # trace_calls reachability walker), so the loose pattern matched three spans and
 # the assert never held.  Anchor on the SD-8 refusal itself -- exactly the a64
 # and the x86 emitter site.
-pat = re.compile(r"        case AST_FOR_STMT:\n            mc_error\(ctx, stmt, .*\n.*\n            return -1;")
+pat = re.compile(r"        case AST_FOR_STMT:\n            return mc_emit_for_stmt\(ctx, stmt\);")
 out, n = pat.subn("        case AST_FOR_STMT:\n            return 0;   /* MUTATION: drop the loop silently */", src)
 assert n == 2, "expected the a64 and the x86 site, found %d" % n
 open(p, "w", encoding="utf-8").write(out)

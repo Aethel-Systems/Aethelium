@@ -168,14 +168,10 @@ struct ASTNode {
         } while_stmt;
         
         struct {
-            /* 兼容 C 风格和 AE 风格 */
-            /* C style: for (init; condition; increment) */
-            /* AE style: for (variable in iterable) */
-            ASTNode *init;         // AE: NULL
-            ASTNode *condition;    // AE: NULL
-            ASTNode *increment;    // AE: NULL
-            char *variable;        // AE: 循环变量名
-            ASTNode *iterable;     // AE: 迭代对象 (Range等)
+            /* AE 风格迭代循环：`for <variable> in <start>..<end> { ... }`。
+             * C 风格 `for(;;)` 不属于本语言（语言参考 §5.1），其解析支持已删除。 */
+            char *variable;        // 循环变量名（循环体内遮蔽同名局部量）
+            ASTNode *iterable;     // 迭代对象：AST_RANGE（`..` 含端点 / `..<` 不含）
             ASTNode *body;
         } for_stmt;
         
@@ -209,6 +205,14 @@ struct ASTNode {
         struct {
             ASTNode *left;
             ASTNode *right;
+            /* The assignment operator.  "=" for a plain assignment, otherwise the
+             * *arithmetic* operator of a compound assignment ("+", "-", "*",
+             * "÷", "%", "<<", ">>", "&", "|", "^").  The parser used to consume
+             * the compound token and then drop it, so `x += 3` compiled exactly
+             * as `x = 3` -- the left value was never read (silent wrong code,
+             * fixed 2026-12).  Codegen reads this field to emit the read-modify-
+             * write, and never re-evaluates the left operand. */
+            char op[4];
         } assignment;
         
         /* 二元操作 */
