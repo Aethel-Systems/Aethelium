@@ -1619,10 +1619,14 @@ static ASTNode* parse_primary(Parser *parser) {
                             case_node->data.switch_case.values[case_node->data.switch_case.value_count++] = pattern;
                         }
                         while (match(parser, TK_NEWLINE));
-                    } while (match(parser, TK_COMMA) && !check(parser, TK_ARROW) && !check(parser, TK_RBRACE));
+                    } while (match(parser, TK_COMMA) && !check(parser, TK_FAT_ARROW) && !check(parser, TK_RBRACE));
                     
-                    /* 期望 => （箭头操作符） */
-                    if (!match(parser, TK_ARROW)) {
+                    /* 期望 fat arrow `=>`（不是 C/函数类型风格的 `->`）。 */
+                    if (check(parser, TK_ARROW)) {
+                        error(parser, "'->' is not a match arm separator; Aethelium uses "
+                                      "'case <pattern> => { ... }'");
+                        advance(parser);
+                    } else if (!match(parser, TK_FAT_ARROW)) {
                         error(parser, "Expected '=>' after match case pattern");
                         advance(parser);
                     }
@@ -1636,9 +1640,18 @@ static ASTNode* parse_primary(Parser *parser) {
                         case_node->data.switch_case.statements[0] = parse_block(parser);
                         case_node->data.switch_case.stmt_count = 1;
                     } else {
-                        /* case 结果表达式 */
+                        /* case 结果表达式：求值即语句，包成 AST_EXPR_STMT，
+                         * 这样发射器只需要处理语句节点（赋值/内嵌 match 除外）。 */
                         ASTNode *result = parse_expression(parser);
                         if (result && case_node->data.switch_case.stmt_count < 10) {
+                            if (result->type != AST_ASSIGNMENT &&
+                                result->type != AST_BLOCK &&
+                                result->type != AST_MATCH_STMT) {
+                                ASTNode *es = ast_create_node(AST_EXPR_STMT);
+                                es->line = result->line;
+                                es->data.assignment.left = result;
+                                result = es;
+                            }
                             case_node->data.switch_case.statements[case_node->data.switch_case.stmt_count++] = result;
                         }
                     }
@@ -1659,8 +1672,12 @@ static ASTNode* parse_primary(Parser *parser) {
                     default_node->data.switch_case.statements = (ASTNode**)safe_malloc(sizeof(ASTNode*) * 10);
                     default_node->data.switch_case.stmt_count = 0;
                     
-                    /* 期望 => */
-                    if (!match(parser, TK_ARROW)) {
+                    /* 期望 fat arrow `=>`（不是 `->`）。 */
+                    if (check(parser, TK_ARROW)) {
+                        error(parser, "'->' is not a match arm separator; Aethelium uses "
+                                      "'default => { ... }'");
+                        advance(parser);
+                    } else if (!match(parser, TK_FAT_ARROW)) {
                         error(parser, "Expected '=>' after default");
                     }
                     
@@ -1673,6 +1690,14 @@ static ASTNode* parse_primary(Parser *parser) {
                     } else {
                         ASTNode *result = parse_expression(parser);
                         if (result && default_node->data.switch_case.stmt_count < 10) {
+                            if (result->type != AST_ASSIGNMENT &&
+                                result->type != AST_BLOCK &&
+                                result->type != AST_MATCH_STMT) {
+                                ASTNode *es = ast_create_node(AST_EXPR_STMT);
+                                es->line = result->line;
+                                es->data.assignment.left = result;
+                                result = es;
+                            }
                             default_node->data.switch_case.statements[default_node->data.switch_case.stmt_count++] = result;
                         }
                     }
@@ -5000,6 +5025,12 @@ static ASTNode* parse_statement(Parser *parser) {
         if (check(parser, TK_SEMICOLON)) advance(parser);
         return expr;
     }
+    /* `match` is parsed by the expression grammar (it is a statement node) and
+     * must NOT be wrapped into an expression statement by the fallthrough. */
+    if (expr->type == AST_MATCH_STMT) {
+        if (check(parser, TK_SEMICOLON)) advance(parser);
+        return expr;
+    }
     
     /* 检查是否是赋值（=, +=, -=, *=, ÷=, %=, <<=, >>=, &=, |=, ^=）
      * 正常路径下 parse_expression 已经消费了赋值，这里只作防御性兜底；
@@ -5637,6 +5668,7 @@ ASTNode* parser_parse_program(Parser *parser) {
             if (match(parser, TK_LBRACE)) {
                 int capacity = 16;
                 enum_decl->data.enum_decl.case_names = (char**)safe_malloc(sizeof(char*) * capacity);
+                enum_decl->data.enum_decl.case_values = (ASTNode**)calloc((size_t)capacity, sizeof(ASTNode*));
                 
                 while (!check(parser, TK_RBRACE) && !check(parser, TK_EOF)) {
                     while (match(parser, TK_NEWLINE));
@@ -5660,8 +5692,13 @@ ASTNode* parser_parse_program(Parser *parser) {
                         
                         /* 支持值赋值: Name = value 或关联值: case Name(Type1, Type2) */
                         if (match(parser, TK_ASSIGN)) {
-                            /* 跳过 = 后的值表达式 */
-                            parse_expression(parser);
+                            /* Keep the ordinal expression: codegen folds it into
+                             * the enum constant `\Name`. */
+                            ASTNode *value = parse_expression(parser);
+                            if (enum_decl->data.enum_decl.case_count < capacity) {
+                                enum_decl->data.enum_decl.case_values[
+                                    enum_decl->data.enum_decl.case_count] = value;
+                            }
                         } else if (match(parser, TK_LPAREN)) {
                             /* 解析关联类型列表 - 使用括号深度来跟踪 */
                             int paren_depth = 1;

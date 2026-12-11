@@ -293,5 +293,84 @@ else
     bad "forloop: compile failed: $(tail -3 "$OUT/forloop.log" | tr '\n' ' ')"
 fi
 
+# 8. `match` / `case ... =>` / `default =>` at RUNTIME: numeric multi-patterns,
+# enum ordinals (including an explicit `= 7`), `break` exiting only the match,
+# the subject evaluated exactly once, no-default fallthrough, and float equality.
+cat > "$OUT/match.ae" <<'AE'
+enum Color {
+    case Red
+    case Green
+    case Blue = 7
+    case Alpha
+}
+
+@entry
+func app/start() : Int32 {
+    var x: UInt64 = 2
+    match x {
+        case 0 => { x = 1 }
+        case 1, 2 => { x = 30 }
+        default => { x = 50 }
+    }
+    if x != 30 { return 1 }
+    var st: UInt64 = \Alpha
+    match st {
+        case \Red => { st = 1 }
+        case \Green => { st = 2 }
+        case \Blue => { st = 3 }
+        case \Alpha => { st = 4 }
+        default => { st = 5 }
+    }
+    if st != 4 { return 2 }
+    var y: UInt64 = 0
+    for i in 0..4 {
+        match i {
+            case 1 => { break }
+            default => { y = y + 1 }
+        }
+    }
+    if y != 4 { return 3 }
+    var calls: UInt64 = 0
+    match bump(4) {
+        case 4 => { calls = 1 }
+        case 5 => { calls = 2 }
+        default => { calls = 3 }
+    }
+    if calls != 2 { return 4 }
+    match 9 {
+        case 1 => { y = 0 }
+    }
+    var f: Double = 2.5
+    match f {
+        case 2.5 => { y = y + 10 }
+        default => { y = 0 }
+    }
+    if y != 14 { return 5 }
+    print(x)
+    print(st)
+    print(y)
+    print(calls)
+    return 0
+}
+
+func bump(n: UInt64) : UInt64 {
+    return n + 1
+}
+AE
+if "$AETHELC" "$OUT/match.ae" --format macos -o "$OUT/match" >"$OUT/match.log" 2>&1; then
+    ACTUAL="$("$OUT/match")"
+    RC=$?
+    WANT="$(printf '30\n4\n14\n2')"
+    if [ "$RC" -ne 0 ]; then
+        bad "match: exit $RC (first failing rule, see the case list in the script)"
+    elif [ "$ACTUAL" != "$WANT" ]; then
+        bad "match: stdout '$ACTUAL' (expected '$WANT')"
+    else
+        ok "match: numeric/enum/float arms, multi-patterns, break scope, once-only subject, default fallthrough"
+    fi
+else
+    bad "match: compile failed: $(tail -3 "$OUT/match.log" | tr '\n' ' ')"
+fi
+
 echo "RESULT: PASS=$PASS FAIL=$FAIL"
 [ "$FAIL" -eq 0 ]

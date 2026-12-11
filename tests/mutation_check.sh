@@ -768,6 +768,18 @@ assert n == 2, "expected the a64 and the x86 site, found %d" % n
 open(p, "w", encoding="utf-8").write(out)
 '
 
+# --- SD-8d: `match` goes back to being silently dropped -------------------
+run_mutation "match-arms-dropped" "match" \
+  "core/toolsC/compiler/src/middleend/codegen/aec_codegen.c" '
+import os, re
+p = os.path.join(os.environ["MUT_ROOT"], "core/toolsC/compiler/src/middleend/codegen/aec_codegen.c")
+src = open(p, encoding="utf-8").read()
+pat = re.compile(r"        case AST_MATCH_STMT:\n            return mc_emit_match_stmt\(ctx, stmt\);")
+out, n = pat.subn("        case AST_MATCH_STMT:\n            return 0;   /* MUTATION: drop the match silently */", src)
+assert n == 2, "expected the a64 and the x86 site, found %d" % n
+open(p, "w", encoding="utf-8").write(out)
+'
+
 # --- SD-9: a `hardware{...}` block stops emitting its body ----------------
 # This is the shape the ACLI line suspected ("the block-internal return never
 # runs"): the block is entered and its statements are simply not emitted.

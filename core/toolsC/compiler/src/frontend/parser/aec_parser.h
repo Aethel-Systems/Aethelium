@@ -348,6 +348,9 @@ struct ASTNode {
         struct {
             char *name;
             char **case_names;
+            /* Optional explicit `case Name = <const>` ordinal.  NULL means
+             * "previous value + 1" (starting at 0). */
+            ASTNode **case_values;
             int case_count;
         } enum_decl;
         

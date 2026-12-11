@@ -603,6 +603,9 @@ static Token* lexer_scan_tokens(Lexer *lexer) {
             if (next == '=') {
                 advance(lexer); advance(lexer);
                 add_token(lexer, TK_EQ, "==");
+            } else if (next == '>') {
+                advance(lexer); advance(lexer);
+                add_token(lexer, TK_FAT_ARROW, "=>");
             } else {
                 advance(lexer);
                 add_token(lexer, TK_ASSIGN, "=");

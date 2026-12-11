@@ -1187,6 +1187,71 @@ def check_for_loop(root: str, aethelc: str, tmp: str) -> None:
        f"{inc} increments); signed/unsigned and inclusive/exclusive bounds are honoured")
 
 
+MATCH_SRC = os.path.join(CORPUS_POS, "match.ae")
+
+
+def check_match(root: str, aethelc: str, tmp: str) -> None:
+    """`match` arms use `=>` and every pattern emits an equality dispatch.
+
+    The fixture has six constant patterns (three numeric including a multi-value
+    arm, three enum ordinals).  On x86-64 each one must emit `cmp rcx,rax` +
+    `je`; on AArch64 `cmp x1,x0` + `b.eq`.  The mutation that drops the statement
+    leaves zero of both.
+    """
+    out = os.path.join(tmp, "match.bin")
+    r = compile_to(aethelc, MATCH_SRC, out, "bin", ["--bin-flat"])
+    if r.returncode != 0:
+        fail(f"match: fixture failed to compile rc={r.returncode}\n"
+             f"{r.stderr.decode()[-300:]}")
+        return
+    code = read(out)
+    cmp_x86 = code.count(bytes.fromhex("4839c1"))      # cmp rcx,rax
+    je_x86 = code.count(bytes.fromhex("0f84"))         # je rel32
+    if cmp_x86 < 6 or je_x86 < 6:
+        fail(f"match: x86-64 dispatch incomplete: cmp rcx,rax={cmp_x86}, je={je_x86} "
+             "(expected >=6 each for the six case patterns)")
+        return
+    outa = os.path.join(tmp, "match_a64.bin")
+    ra = compile_to(aethelc, MATCH_SRC, outa, "bin", ["--bin-flat", "--isa", "aarch64"])
+    if ra.returncode != 0:
+        fail(f"match: aarch64 fixture failed to compile rc={ra.returncode}\n"
+             f"{ra.stderr.decode()[-300:]}")
+        return
+    codea = read(outa)
+    cmp_a64 = codea.count(bytes.fromhex("3f0000eb"))   # cmp x1,x0
+    # B.cond carries imm19 in bits 5..23, so mask it before comparing: the
+    # opcode+cond bits of `b.eq` are (word & 0xff00001f) == 0x54000000.
+    beq_a64 = 0
+    for off in range(0, len(codea) - 3, 4):
+        word = int.from_bytes(codea[off:off + 4], "little")
+        if (word & 0xFF00001F) == 0x54000000:
+            beq_a64 += 1
+    if cmp_a64 < 6 or beq_a64 < 6:
+        fail(f"match: aarch64 dispatch incomplete: cmp x1,x0={cmp_a64}, b.eq={beq_a64} "
+             "(expected >=6 each for the six case patterns)")
+        return
+    # The same fixture must also emit on the 16/32-bit x86 machines (mode-sized
+    # cmp/rel16 branches), not just on x86-64/AArch64.
+    for bits in (16, 32):
+        outn = os.path.join(tmp, f"match_x{bits}.bin")
+        rn = compile_to(aethelc, MATCH_SRC, outn, "bin",
+                        ["--bin-flat", "--isa", "x86",
+                         "--machine-bits", str(bits)])
+        if rn.returncode != 0:
+            fail(f"match: x86/{bits} fixture failed to compile rc={rn.returncode}\n"
+                 f"{rn.stderr.decode()[-300:]}")
+            return
+        coden = read(outn)
+        if not coden or coden.count(bytes.fromhex("39c1")) < 6 or \
+                coden.count(bytes.fromhex("0f84")) < 6:
+            fail(f"match: x86/{bits} dispatch incomplete "
+                 f"(cmp={coden.count(bytes.fromhex('39c1'))}, "
+                 f"je={coden.count(bytes.fromhex('0f84'))})")
+            return
+    ok(f"match: six patterns dispatch via => on x86-16/32/64 and AArch64 "
+       f"(x64 cmp/je={cmp_x86}/{je_x86}, a64 cmp/b.eq={cmp_a64}/{beq_a64})")
+
+
 def check_continue_loop(root: str, aethelc: str, tmp: str) -> None:
     """SD-8: `continue` jumps to the innermost loop head (incl. nested/hardware)."""
     out = os.path.join(tmp, "continue_loop.bin")
@@ -2456,6 +2521,7 @@ CHECKS = {
     "emit-setters-live": check_emit_setters_live,
     "zero-tail": check_zero_tail,
     "continue-loop": check_continue_loop,
+    "match": check_match,
     "for-loop": check_for_loop,
     "hardware-return": check_hardware_return,
     "cast-add": check_cast_add,

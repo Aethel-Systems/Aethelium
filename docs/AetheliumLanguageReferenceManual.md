@@ -191,7 +191,11 @@ Ranges are ascending: when `start > end` the body does not run. There is no
 descending form; iterate downwards with an index expression instead.
 
 ### 5.2 Pattern Matching (Match)
-Used to replace `switch`; supports enums and numerical values.
+Used to replace `switch`; supports enums and numerical values. Every arm uses
+the fat arrow `=>` (`->` is not part of the language). Arms do not fall through,
+`break` exits the match, and `default` is optional. Case patterns must be
+compile-time integer/enum constants; enum cases use the `\Case` shorthand and
+explicit ordinals (`case Name = 7`) are honoured, continuing from that value.
 
 ```aethelium
 match port\status {

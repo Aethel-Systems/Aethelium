@@ -135,6 +135,7 @@ typedef enum {
     TK_DIVIDE_ASSIGN = 96,    /* ÷=  -- division compound assignment (U+00F7) */
     TK_LSHIFT_ASSIGN = 97,    /* <<= -- left-shift compound assignment */
     TK_RSHIFT_ASSIGN = 98,    /* >>= -- right-shift compound assignment */
+    TK_FAT_ARROW = 99,        /* =>  -- match arm separator (`case X => ...`) */
     
     TK_LPAREN = 120,
     TK_RPAREN = 121,

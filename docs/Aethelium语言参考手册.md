@@ -187,7 +187,9 @@ for i in 0..<n {
 需要倒序时请用索引表达式自行计算。
 
 ### 5.2 模式匹配 (Match)
-用于替代 switch，支持枚举和数值。
+用于替代 switch，支持枚举和数值。每个分支使用胖箭头 `=>`（`->` 不属于本语言）。
+分支不会贯穿，`break` 只退出 match，`default` 可省略。case 模式必须是编译期整数/枚举
+常量；枚举值使用 `\Case` 简写，显式序号（`case Name = 7`）会被采用并从该值继续编号。
 
 ```aethelium
 match port\status {

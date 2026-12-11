@@ -2333,6 +2333,9 @@ static int mc_emit_address_of_access(McCtx *ctx, ASTNode *access, const char **f
 static int mc_build_access_path(ASTNode *node, char *buf, size_t buf_sz);
 static int mc_emit_indexed_address(McCtx *ctx, ASTNode *access);
 static int mc_eval_const_expr(McCtx *ctx, ASTNode *expr, uint64_t *out);
+static uint64_t mc_const_coerce_bits(uint64_t value, McScalarClass from, const char *type_name);
+static int mc_x86_movq_xmm_gpr(McCtx *ctx, int xmm, int gpr, int to_xmm);
+static int mc_x86_ucomis(McCtx *ctx, int is_double, int l, int r);
 static uint32_t mc_type_size_from_name(McCtx *ctx, const char *type_name);
 static const char *mc_expr_runtime_type_name(McCtx *ctx, ASTNode *expr);
 
@@ -5473,6 +5476,40 @@ static int mc_plan_locals_in_stmt(McCtx *ctx, ASTNode *stmt) {
                 mc_plan_locals_in_stmt(ctx, stmt->data.for_stmt.body) != 0) return -1;
             return 0;
         }
+        case AST_MATCH_STMT: {
+            char internal[80];
+            McSymbol sym;
+            /* One 8-byte slot for the subject, evaluated once. */
+            snprintf(internal, sizeof(internal), "$match$%p", (void *)stmt);
+            if (!mc_find_symbol(ctx->local_symbols, ctx->local_symbol_count, internal)) {
+                memset(&sym, 0, sizeof(sym));
+                sym.name = internal;
+                sym.kind = MC_SYM_STACK;
+                sym.type_name = (char *)"UInt64";
+                ctx->stack_allocated += 8;
+                sym.stack_offset = -ctx->stack_allocated;
+                if (mc_add_local_symbol(ctx, &sym) != 0) return -1;
+            }
+            for (i = 0; i < stmt->data.match_stmt.case_count; i++) {
+                ASTNode *cn = stmt->data.match_stmt.cases ?
+                                  stmt->data.match_stmt.cases[i] : NULL;
+                int j;
+                if (!cn) continue;
+                for (j = 0; j < cn->data.switch_case.stmt_count; j++) {
+                    if (mc_plan_locals_in_stmt(ctx, cn->data.switch_case.statements[j]) != 0)
+                        return -1;
+                }
+            }
+            if (stmt->data.match_stmt.default_case) {
+                ASTNode *dc = stmt->data.match_stmt.default_case;
+                int j;
+                for (j = 0; j < dc->data.switch_case.stmt_count; j++) {
+                    if (mc_plan_locals_in_stmt(ctx, dc->data.switch_case.statements[j]) != 0)
+                        return -1;
+                }
+            }
+            return 0;
+        }
         case AST_HW_BLOCK:
             for (i = 0; i < stmt->data.hw_block.stmt_count; i++) {
                 if (mc_plan_locals_in_stmt(ctx, stmt->data.hw_block.statements[i]) != 0) return -1;
@@ -6182,6 +6219,7 @@ static int mc_emit_dynamic_win_host_call(McCtx *ctx,
     int total_args;
     int resolver_frame;
     int padding_bytes;
+    int align_fix;
     const size_t module_ustr_off = 0x00;
     const size_t module_handle_off = 0x10;
     const size_t proc_astr_off = 0x18;
@@ -6194,7 +6232,7 @@ static int mc_emit_dynamic_win_host_call(McCtx *ctx,
     if (reg_args > 4) reg_args = 4;
     stack_args = total_args - reg_args;
     if (stack_args < 0) stack_args = 0;
-    padding_bytes = (stack_args & 1) ? 8 : 0;
+    padding_bytes = (total_args & 1) ? 8 : 0;
     
     resolver_frame = 0x50; /* Since we pad to even, total pushed + padded is always even, 0x50 maintains 16-byte alignment */
 
@@ -6285,12 +6323,20 @@ static int mc_emit_dynamic_win_host_call(McCtx *ctx,
         if (mc_emit_pop_win_argreg(ctx, i) != 0) return -1;
     }
 
+    /* 解析器阶段按 total_args 奇偶对齐，最终 call 还需按 stack_args 奇偶对齐：
+     * 两者冲突时（1/3 个寄存器参数）补 8 字节并计入清理量。 */
+    align_fix = (((padding_bytes >> 3) + stack_args) & 1) ? 8 : 0;
+    if (align_fix > 0) {
+        if (mc_emit_u8(&ctx->code, 0x48) != 0 || mc_emit_u8(&ctx->code, 0x83) != 0 ||
+            mc_emit_u8(&ctx->code, 0xEC) != 0 || mc_emit_u8(&ctx->code, (uint8_t)align_fix) != 0) return -1;
+    }
+
     shadow_bytes = 32;
     if (mc_emit_u8(&ctx->code, 0x48) != 0 || mc_emit_u8(&ctx->code, 0x83) != 0 ||
         mc_emit_u8(&ctx->code, 0xEC) != 0 || mc_emit_u8(&ctx->code, (uint8_t)shadow_bytes) != 0) return -1;
     if (mc_emit_u8(&ctx->code, 0xFF) != 0 || mc_emit_u8(&ctx->code, 0xD0) != 0) return -1;
     if (mc_emit_u8(&ctx->code, 0x48) != 0 || mc_emit_u8(&ctx->code, 0x81) != 0 ||
-        mc_emit_u8(&ctx->code, 0xC4) != 0 || mc_emit_u32(&ctx->code, (uint32_t)(shadow_bytes + stack_args * 8 + padding_bytes)) != 0) return -1;
+        mc_emit_u8(&ctx->code, 0xC4) != 0 || mc_emit_u32(&ctx->code, (uint32_t)(shadow_bytes + stack_args * 8 + padding_bytes + align_fix)) != 0) return -1;
     return 0;
 }
 
@@ -6341,6 +6387,7 @@ static int mc_emit_dynamic_sys_host_call(McCtx *ctx, const char *host_name, ASTN
     int shadow_bytes;
     int padding_bytes;
     int resolver_frame;
+    int align_fix;
     
     if (!ctx || !host_name || !call_expr || (!mc_is_x64(ctx) && !mc_is_aarch64(ctx))) return -1;
     
@@ -6409,7 +6456,7 @@ static int mc_emit_dynamic_sys_host_call(McCtx *ctx, const char *host_name, ASTN
         return 0;
     } else {
         /* x86_64 工业级内联内核 API 解析器 */
-        padding_bytes = (stack_args & 1) ? 8 : 0;
+        padding_bytes = (total_args & 1) ? 8 : 0;
         resolver_frame = 0x30; /* 16 字节留给 UNICODE_STRING, 32 字节 Shadow Space */
         
         if (padding_bytes > 0) {
@@ -6455,6 +6502,13 @@ static int mc_emit_dynamic_sys_host_call(McCtx *ctx, const char *host_name, ASTN
             if (mc_emit_pop_win_argreg(ctx, i) != 0) return -1;
         }
 
+        /* 解析器阶段按 total_args 奇偶对齐，最终 call 还需按 stack_args 奇偶对齐 */
+        align_fix = (((padding_bytes >> 3) + stack_args) & 1) ? 8 : 0;
+        if (align_fix > 0) {
+            if (mc_emit_u8(&ctx->code, 0x48) != 0 || mc_emit_u8(&ctx->code, 0x83) != 0 ||
+                mc_emit_u8(&ctx->code, 0xEC) != 0 || mc_emit_u8(&ctx->code, (uint8_t)align_fix) != 0) return -1;
+        }
+
         shadow_bytes = 32;
         if (mc_emit_u8(&ctx->code, 0x48) != 0 || mc_emit_u8(&ctx->code, 0x83) != 0 ||
             mc_emit_u8(&ctx->code, 0xEC) != 0 || mc_emit_u8(&ctx->code, (uint8_t)shadow_bytes) != 0) return -1;
@@ -6462,7 +6516,7 @@ static int mc_emit_dynamic_sys_host_call(McCtx *ctx, const char *host_name, ASTN
         if (mc_emit_u8(&ctx->code, 0x41) != 0 || mc_emit_u8(&ctx->code, 0xFF) != 0 || mc_emit_u8(&ctx->code, 0xD2) != 0) return -1; /* call r10 */
         
         if (mc_emit_u8(&ctx->code, 0x48) != 0 || mc_emit_u8(&ctx->code, 0x81) != 0 ||
-            mc_emit_u8(&ctx->code, 0xC4) != 0 || mc_emit_u32(&ctx->code, (uint32_t)(shadow_bytes + stack_args * 8 + padding_bytes)) != 0) return -1;
+            mc_emit_u8(&ctx->code, 0xC4) != 0 || mc_emit_u32(&ctx->code, (uint32_t)(shadow_bytes + stack_args * 8 + padding_bytes + align_fix)) != 0) return -1;
         
         return 0;
     }
@@ -10012,6 +10066,11 @@ static int mc_emit_expr_a64(McCtx *ctx, ASTNode *expr) {
                                                  expr->data.hw_isa_call.isa_operation,
                                                  expr->data.hw_isa_call.operands,
                                                  expr->data.hw_isa_call.operand_count);
+        case AST_MATCH_STMT:
+            mc_error(ctx, expr,
+                     "'match' is a statement, not an expression; assign/print inside "
+                     "each arm instead");
+            return -1;
         default:
             return mc_emit_mov_acc_imm(ctx, 0);
     }
@@ -10246,6 +10305,185 @@ for_fail:
     ctx->continue_label = saved_continue;
     mc_for_restore_name(ctx, bound_kind, var_index, &saved);
     return -1;
+}
+
+/* ============================================================================
+ * `match <subject> { case <p>[, <p>...] => <body>  default => <body> }`
+ *
+ * The subject is evaluated exactly once into a planner-reserved slot.  Every
+ * pattern must be a compile-time integer/enum constant (consts and ABI values
+ * fold); the dispatch is a chain of equality tests that jump to the matching
+ * arm.  Arms do not fall through and `break` exits the match (the `break` label
+ * is repointed for the arm bodies; an inner loop still owns its own label).
+ * Floating-point subjects compare numerically (0.0 == -0.0, NaN never matches).
+ * ========================================================================== */
+static int mc_emit_match_compare(McCtx *ctx, int32_t slot_off, uint64_t constant,
+                                 int is_float, int label) {
+    if (!ctx) return -1;
+    if (mc_is_aarch64(ctx)) {
+        if (mc_emit_a64_memop_disp(ctx, 1, 1, 29, slot_off, 8) != 0) return -1;  /* X1 = subject */
+        if (mc_emit_a64_load_imm_reg(ctx, 0, constant) != 0) return -1;           /* X0 = constant */
+        if (is_float) {
+            int l_skip = mc_new_label(ctx);
+            if (l_skip < 0) return -1;
+            if (mc_emit_a64_insn(&ctx->code, a64_insn_fmov_d_from_x(0, 1)) != 0) return -1;
+            if (mc_emit_a64_insn(&ctx->code, a64_insn_fmov_d_from_x(1, 0)) != 0) return -1;
+            if (mc_emit_a64_insn(&ctx->code, a64_insn_fcmp(0, 1, 1)) != 0) return -1;
+            if (mc_emit_a64_bcond_label(ctx, 6 /* VS: unordered (NaN) */, l_skip) != 0) return -1;
+            if (mc_emit_a64_bcond_label(ctx, 0 /* EQ */, label) != 0) return -1;
+            return mc_bind_label(ctx, l_skip);
+        }
+        if (mc_emit_a64_insn(&ctx->code, a64_insn_cmp_reg(1, 0)) != 0) return -1;
+        return mc_emit_a64_bcond_label(ctx, 0 /* EQ */, label);
+    }
+    if (mc_emit_load_acc_from_stack(ctx, slot_off) != 0) return -1;
+    if (mc_emit_u8(&ctx->code, 0x50) != 0) return -1;                 /* push subject */
+    if (mc_emit_mov_acc_imm(ctx, (int64_t)constant) != 0) return -1;  /* rax = constant */
+    if (mc_emit_u8(&ctx->code, 0x59) != 0) return -1;                 /* pop rcx = subject */
+    if (is_float) {
+        int l_skip = mc_new_label(ctx);
+        if (l_skip < 0) return -1;
+        if (mc_x86_movq_xmm_gpr(ctx, 0, 1, 1) != 0) return -1;        /* xmm0 = subject */
+        if (mc_x86_movq_xmm_gpr(ctx, 1, 0, 1) != 0) return -1;        /* xmm1 = constant */
+        if (mc_x86_ucomis(ctx, 1, 0, 1) != 0) return -1;
+        if (mc_emit_x86_jcc_label(ctx, 0x0A /* P: unordered (NaN) */, l_skip) != 0) return -1;
+        if (mc_emit_x86_jcc_label(ctx, 0x04 /* E */, label) != 0) return -1;
+        return mc_bind_label(ctx, l_skip);
+    }
+    if (mc_is_x64(ctx) && mc_emit_u8(&ctx->code, 0x48) != 0) return -1;
+    if (mc_emit_u8(&ctx->code, 0x39) != 0 || mc_emit_u8(&ctx->code, 0xC1) != 0) return -1;
+    return mc_emit_x86_jcc_label(ctx, 0x04 /* E */, label);
+}
+
+static int mc_emit_match_arm_body(McCtx *ctx, ASTNode *case_node) {
+    int i;
+    if (!ctx || !case_node) return 0;
+    for (i = 0; i < case_node->data.switch_case.stmt_count; i++) {
+        ASTNode *item = case_node->data.switch_case.statements ?
+                            case_node->data.switch_case.statements[i] : NULL;
+        if (!item) continue;
+        if (mc_emit_stmt(ctx, item) != 0) return -1;
+    }
+    return 0;
+}
+
+static int mc_emit_match_stmt(McCtx *ctx, ASTNode *stmt) {
+    ASTNode *subject, *default_case;
+    McSymbol *slot;
+    char internal[80];
+    int32_t slot_off;
+    int case_count, i, j;
+    int is_float;
+    int l_end, l_default = -1;
+    int saved_break;
+    int *case_labels = NULL;
+    int failed = 0;
+
+    if (!ctx || !stmt || stmt->type != AST_MATCH_STMT) return -1;
+    subject = stmt->data.match_stmt.expr;
+    default_case = stmt->data.match_stmt.default_case;
+    case_count = stmt->data.match_stmt.case_count;
+    if (!subject) {
+        mc_error(ctx, stmt, "match has no subject expression");
+        return -1;
+    }
+    snprintf(internal, sizeof(internal), "$match$%p", (void *)stmt);
+    slot = mc_find_symbol(ctx->local_symbols, ctx->local_symbol_count, internal);
+    if (!slot || slot->kind != MC_SYM_STACK) {
+        mc_error(ctx, stmt, "internal error: match subject slot was not planned");
+        return -1;
+    }
+    slot_off = slot->stack_offset;
+    is_float = mc_expr_float_width(ctx, subject) != 0;
+    if (is_float && !mc_is_x64(ctx) && !mc_is_aarch64(ctx)) {
+        mc_error(ctx, stmt, "floating-point match requires an x86-64 or AArch64 target");
+        return -1;
+    }
+
+    if (mc_emit_expr(ctx, subject) != 0) return -1;
+    if (is_float) {
+        if (mc_emit_coerce_acc_to_type(ctx, mc_expr_scalar_class(ctx, subject), "Double") != 0)
+            return -1;
+    }
+    if (mc_is_aarch64(ctx)) {
+        if (mc_emit_a64_memop_disp(ctx, 0, 0, 29, slot_off, 8) != 0) return -1;
+    } else {
+        if (mc_emit_store_acc_to_stack(ctx, slot_off) != 0) return -1;
+    }
+
+    case_labels = (int *)calloc(case_count > 0 ? (size_t)case_count : 1, sizeof(int));
+    if (!case_labels) return -1;
+    l_end = mc_new_label(ctx);
+    if (l_end < 0) { free(case_labels); return -1; }
+    if (default_case) {
+        l_default = mc_new_label(ctx);
+        if (l_default < 0) { free(case_labels); return -1; }
+    }
+    for (i = 0; i < case_count; i++) {
+        case_labels[i] = mc_new_label(ctx);
+        if (case_labels[i] < 0) { free(case_labels); return -1; }
+    }
+
+    /* Dispatch: one equality test per pattern, jumping to its arm. */
+    for (i = 0; i < case_count && !failed; i++) {
+        ASTNode *cn = stmt->data.match_stmt.cases ? stmt->data.match_stmt.cases[i] : NULL;
+        if (!cn) continue;
+        for (j = 0; j < cn->data.switch_case.value_count; j++) {
+            ASTNode *pat = cn->data.switch_case.values ? cn->data.switch_case.values[j] : NULL;
+            uint64_t constant = 0;
+            McScalarClass pc;
+            if (!pat) continue;
+            if (pat->type == AST_LITERAL && pat->data.literal.is_string) {
+                mc_error(ctx, pat, "match patterns must be integer/enum constants, not strings");
+                failed = 1;
+                break;
+            }
+            if (mc_eval_const_expr(ctx, pat, &constant) != 0) {
+                mc_error(ctx, pat,
+                         "match case pattern is not a compile-time constant; match arms "
+                         "must be compile-time integer/enum values");
+                failed = 1;
+                break;
+            }
+            pc = mc_expr_scalar_class(ctx, pat);
+            if (is_float) {
+                constant = mc_const_coerce_bits(constant, pc, "Double");
+            } else if (pc == MC_SC_F32 || pc == MC_SC_F64) {
+                mc_error(ctx, pat,
+                         "match subject is an integer but this case pattern is floating point");
+                failed = 1;
+                break;
+            }
+            if (mc_emit_match_compare(ctx, slot_off, constant, is_float, case_labels[i]) != 0) {
+                failed = 1;
+                break;
+            }
+        }
+    }
+    if (failed) { free(case_labels); return -1; }
+    if (default_case) {
+        if (mc_emit_jmp_label(ctx, l_default) != 0) { free(case_labels); return -1; }
+    } else {
+        if (mc_emit_jmp_label(ctx, l_end) != 0) { free(case_labels); return -1; }
+    }
+
+    /* Arm bodies: no fall-through; `break` exits the match. */
+    saved_break = ctx->break_label;
+    ctx->break_label = l_end;
+    for (i = 0; i < case_count && !failed; i++) {
+        ASTNode *cn = stmt->data.match_stmt.cases ? stmt->data.match_stmt.cases[i] : NULL;
+        if (mc_bind_label(ctx, case_labels[i]) != 0) { failed = 1; break; }
+        if (mc_emit_match_arm_body(ctx, cn) != 0) { failed = 1; break; }
+        if (mc_emit_jmp_label(ctx, l_end) != 0) { failed = 1; break; }
+    }
+    if (!failed && default_case) {
+        if (mc_bind_label(ctx, l_default) != 0) failed = 1;
+        else if (mc_emit_match_arm_body(ctx, default_case) != 0) failed = 1;
+    }
+    if (!failed && mc_bind_label(ctx, l_end) != 0) failed = 1;
+    ctx->break_label = saved_break;
+    free(case_labels);
+    return failed ? -1 : 0;
 }
 
 static int mc_emit_stmt_a64(McCtx *ctx, ASTNode *stmt) {
@@ -10619,8 +10857,7 @@ static int mc_emit_stmt_a64(McCtx *ctx, ASTNode *stmt) {
                                 "whole switch would be silently dropped); use `if`/`while`");
             return -1;
         case AST_MATCH_STMT:
-            mc_error(ctx, stmt, "'match' is not implemented by this backend (SD-8)");
-            return -1;
+            return mc_emit_match_stmt(ctx, stmt);
         case AST_GUARD_STMT:
             mc_error(ctx, stmt, "'guard' is not implemented by this backend (SD-8: the "
                                 "guard and its else-branch would be silently dropped)");
@@ -14156,6 +14393,11 @@ static int mc_emit_expr(McCtx *ctx, ASTNode *expr) {
             return mc_emit_mov_acc_imm(ctx, 0);
         }
         }
+        case AST_MATCH_STMT:
+            mc_error(ctx, expr,
+                     "'match' is a statement, not an expression; assign/print inside "
+                     "each arm instead");
+            return -1;
         default:
             return mc_emit_mov_acc_imm(ctx, 0);
     }
@@ -15483,8 +15725,7 @@ static int mc_emit_stmt_inner(McCtx *ctx, ASTNode *stmt) {
                                 "whole switch would be silently dropped); use `if`/`while`");
             return -1;
         case AST_MATCH_STMT:
-            mc_error(ctx, stmt, "'match' is not implemented by this backend (SD-8)");
-            return -1;
+            return mc_emit_match_stmt(ctx, stmt);
         case AST_GUARD_STMT:
             mc_error(ctx, stmt, "'guard' is not implemented by this backend (SD-8: the "
                                 "guard and its else-branch would be silently dropped)");
@@ -16901,6 +17142,48 @@ int codegen_generate(CodeGenerator *gen, ASTNode *ast) {
             mc_ctx_free(&mc);
             aetb_gen_destroy(aetb);
             return 1;
+        }
+    }
+
+    /* Enum ordinals: `\Case` is the documented shorthand in a match arm, so the
+     * enum cases become compile-time constants (0, 1, ... unless the declaration
+     * gives an explicit ordinal, after which numbering continues from it). */
+    for (i = 0; i < ast->data.program.decl_count; i++) {
+        ASTNode *decl = ast->data.program.declarations[i];
+        uint64_t ordinal = 0;
+        int k;
+        if (!decl || decl->type != AST_ENUM_DECL) continue;
+        for (k = 0; k < decl->data.enum_decl.case_count; k++) {
+            const char *cname = decl->data.enum_decl.case_names ?
+                                    decl->data.enum_decl.case_names[k] : NULL;
+            ASTNode *cvalue = decl->data.enum_decl.case_values ?
+                                  decl->data.enum_decl.case_values[k] : NULL;
+            char ename[512];
+            int n;
+            if (!cname) continue;
+            n = snprintf(ename, sizeof(ename), "\\%s", cname);
+            if (n < 0 || (size_t)n >= sizeof(ename)) continue;
+            if (cvalue) {
+                if (mc_eval_const_expr(&mc, cvalue, &ordinal) != 0) {
+                    snprintf(gen->error, sizeof(gen->error),
+                             "Enum '%s' case '%s' ordinal is not a compile-time constant "
+                             "(line %d)",
+                             decl->data.enum_decl.name ? decl->data.enum_decl.name : "?",
+                             cname, decl->line);
+                    mc_ctx_free(&mc);
+                    aetb_gen_destroy(aetb);
+                    return 1;
+                }
+            }
+            if (!mc_find_symbol(mc.const_symbols, mc.const_symbol_count, ename)) {
+                if (mc_add_const_symbol(&mc, ename, "UInt64", ordinal) != 0) {
+                    strcpy(gen->error, "Failed to register enum constant");
+                    mc_ctx_free(&mc);
+                    aetb_gen_destroy(aetb);
+                    return 1;
+                }
+            }
+            ordinal++;
         }
     }
 

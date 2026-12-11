@@ -1,0 +1,31 @@
+// `match` is an AE-style dispatch statement with `=>` arms. C-style `->` is not
+// part of the language (and is globally rejected by the lexer), and C-style
+// `switch` does not exist. This fixture locks the emitted dispatch shape and
+// enum ordinals; run_compiler_tests.sh/e0_assert assert the equality tests and
+// branch forms on x86-64 and AArch64, and the macOS test runs it.
+enum Match/State {
+    case Idle
+    case Busy
+    case Done
+    case Next
+}
+
+@entry
+func kernel/entry() {
+    hardware {
+        var x: UInt64 = 2
+        match x {
+            case 0 => { x = 1 }
+            case 1, 2 => { x = 3 }
+            default => { x = 5 }
+        }
+        var st: UInt64 = \Next
+        match st {
+            case \Idle => { x = 1 }
+            case \Busy => { x = 2 }
+            case \Done => { x = 3 }
+            default => { x = 4 }
+        }
+        hardware\isa\hlt()
+    }
+}

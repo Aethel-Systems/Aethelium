@@ -19,7 +19,7 @@
 | SD-5 | 顶层无初值标量全局不可读 | **已修** | `e0_assert scalar-global` | `scalar-global-unreadable` |
 | SD-6 | `.hda` `contract/pt@0x30` 恒 0（零调用者 setter） | **已修** | `e0_assert hda-entry` + `e0_assert emit-setters-live` | `hda-contract-entry-zero`、`hda-setter-loses-its-caller` |
 | SD-7 | 零尾段（PulseMemory/BSS）**无人声明**（D-79） | **已修** | `e0_assert zero-tail` + `scan_silent_defects` SD-7 | `zero-tail-size-zero`、`zero-tail-offset-plus-one`、`aki-pulse-alias-dropped` |
-| SD-8 | `continue` 被编成**空操作** | **已修** | `e0_assert continue-loop`/`for-loop` + 负语料 ×3 + `scan_silent_defects` SD-8 | `continue-becomes-noop`、`break-outside-loop-silent`、`for-loop-silently-dropped` |
+| SD-8 | `continue` 被编成**空操作** | **已修**（`for`/`match` 已实现） | `e0_assert continue-loop`/`for-loop`/`match` + 负语料 ×3 + `scan_silent_defects` SD-8 | `continue-becomes-noop`、`break-outside-loop-silent`、`for-loop-silently-dropped`、`match-arms-dropped` |
 | SD-9 | `hardware{}` 块内 `return` 被"静默降级" | **实测证伪**（块内控制流本就正确发射） | `e0_assert hardware-return` + 正语料 `hardware_return.ae` + `scan_silent_defects` SD-9 清点 | `hardware-block-body-dropped` |
 | SD-12 | 契约头注释"前导 `/` 化石"（`[8] "/AEFS/ANC"`） | **已修**（数值本就正确）+ 新增门禁 | `check_layout_comment_lengths.py` + `e0_assert layout-comment-lengths` | `layout-comment-fossil-restored` |
 | SD-11 | `&(E as ptr<S>)\field[…]` 取到**内容**而非**地址** | **已修**（所有者裁定：取地址；规范已补写进手册） | `e0_assert cast-field-addr` + 正语料 `cast_field_addr.ae` + `scan_silent_defects` SD-11 段 | `cast-field-addr-evaluates-value` |
@@ -528,6 +528,7 @@ RESULT: PASS
 | `continue-becomes-noop`（SD-8） | `continue-loop` | `backward-jump target distribution is [1, 1, 1, 1, 1], expected [1, 1, 2, 2, 2]` |
 | `break-outside-loop-silent`（SD-8） | `continue-loop` | `break_outside_loop.ae compiled successfully -- the statement is still silently dropped` |
 | `for-loop-silently-dropped`（SD-8，已实现） | `for-loop` | `expected 12 backward loop edges, found 0 -- the iterator loop is not emitted as a loop` |
+| `match-arms-dropped`（SD-8，已实现） | `match` | `x86-64 dispatch incomplete: cmp rcx,rax=0, je=0 (expected >=6 each for the six case patterns)` |
 | `hardware-block-body-dropped`（SD-9） | `hardware-return` | `the first function does not start with the block-internal return 0x5A5A5A5A …` |
 | `cast-precedence-reverted`（SD-10） | `cast-add` | `the six-writing fixture failed to compile`（新的悬空运算符 guard 报 SD-10 解析错误） |
 | `cast-field-addr-evaluates-value`（SD-11） | `cast-field-addr` | `w1 &(cast)\id[0] LOADED the field content instead of taking its address` |
@@ -611,8 +612,8 @@ EightCC 立即数字节扫描，已确认 5 个意图仍在）。
 6. **未跑**：`python3 script/checkHdw.py`（需要 QEMU + gdbstub 的完整运行环境）。
    本轮只做了它的**静态那一半**的等价检查：修复后的 `Keybd.hda` 仍携带
    PioB/PioW/PlsB/PlsU/PlsA 五个 EightCC 立即数（逐字节扫描确认）。
-7. **SD-8 的边界**：`for`/`switch`/`match`/`guard`/`defer`/`asm{}`/`bytes{}` 是**硬报错**而不是
-   实现；aarch64 的 `pbit`/`metal{}`/`win{}` 同样登记为"不发射"。8. **未跑**：`AethelOS` 的 `test-aki` / `test-boot` / `test-determinism` 等门禁。
+7. **SD-8 的边界**：`switch`/`guard`/`defer`/`asm{}`/`bytes{}` 仍是**硬报错**；`for` 与
+   `match` 已实现并在两个后端发射；aarch64 的 `pbit`/`metal{}`/`win{}` 同样登记为"不发射"。8. **未跑**：`AethelOS` 的 `test-aki` / `test-boot` / `test-determinism` 等门禁。
    本轮只承诺并验证了 `make all` 成功；门禁红/绿与重锁应由 `AethelOS` 所有者线执行。
 
 ---
@@ -745,8 +746,9 @@ S1/MODULE name=Acli.aeb    phys=0x… size=0x0000000000002cfc
 | :--- | :--- | :--- |
 | `continue` | **空操作**（跳转到下一条指令） | 真跳转到**最内层**循环头 |
 | `break`（循环外） | 静默 `return 0` | **硬报错** |
-| `for` | **整条循环消失**（两个后端都没有 case） | **硬报错**并点名用 `while` |
-| `switch` / `match` / `guard` / `defer` | 整段静默消失 | **硬报错** |
+| `for` | **整条循环消失**（两个后端都没有 case） | **已实现**：`for i in a..b` / `a..<b`，两后端发射 |
+| `match` | 整段静默消失 | **已实现**：`case p =>` 常量分派，两后端发射（`->` 不是臂分隔符） |
+| `switch` / `guard` / `defer` | 整段静默消失 | **硬报错** |
 | `asm{}` / `bytes{}` | 只有旧文本汇编路径发射，二进制后端静默丢弃 | **硬报错** |
 | `sys{}`（x86） | **静默丢弃**（`in_sys_block` 从未建立 ⇒ 块内 `ntoskrnl/*` 调用不会被认成 IAT 导入） | **已实现**（补上与另一侧完全相同的发射） |
 | `pbit`（aarch64）/ `metal{}` / `win{}` | 该后端静默丢弃 | **硬报错**（如实登记，无 aarch64 消费者） |
@@ -824,9 +826,11 @@ S1/MODULE name=Acli.aeb    phys=0x… size=0x0000000000002cfc
 * **已修**：x86 的 `sys{...}`（WSYS 宿主原语块）此前只有按 aarch64 命名的那个发射器有实现，
   本后端静默丢弃 —— 已补上相同实现；`examples/helloDriver.ae` 的
   `--emit wsys` 现在**真的**发射块里的 `ntoskrnl/DbgPrint`；
-* **如实登记（未实现，硬报错）**：`for`、`switch`、`match`、`guard`、`defer`、
-  `asm{}`、`bytes{}`（真实源码 0 使用，语料里各有一条负例锁定"必须报错"）；
-  aarch64 的 `pbit`/`metal{}`/`win{}`（无 aarch64 消费者，登记）。
+* **如实登记（未实现，硬报错）**：`switch`、`guard`、`defer`、`asm{}`、`bytes{}`
+  （真实源码 0 使用，语料里各有一条负例锁定"必须报错"）；aarch64 的
+  `pbit`/`metal{}`/`win{}`（无 aarch64 消费者，登记）。
+* **已实现**：`for`（整数区间）与 `match`（`case ... =>` 常量分派，含枚举简写）在
+  x86-64/AArch64 上发射；`e0_assert for-loop`/`match` 与 macOS 运行时测试锁定。
 
 ### 11b.6 字节影响与重锁
 

@@ -531,15 +531,16 @@ def scan_zero_tail_declared(root: str) -> None:
 CF_UNEMITTED = (
     (r"^\s*for\s*\(", "C-style for(;;)"),
     (r"^\s*switch(?![-\w/])", "switch statement"),
-    (r"^\s*match(?![-\w/])", "match statement"),
     (r"^\s*guard(?![-\w/])", "guard statement"),
     (r"^\s*defer(?![-\w/])", "defer block"),
     (r"^\s*asm\s*\{", "inline asm block"),
     (r"^\s*bytes\s*\{", "inline bytes block"),
 )
 CF_TRANSFER = ((r"^\s*continue\b", "continue"), (r"^\s*break\b", "break"))
-# AE-style iterator loops are emitted now: count them (asserted by e0 for-loop).
+# Emitted control flow is a census: AE-style iterator loops and `match`
+# (asserted by e0 for-loop / e0 match).
 CF_ITERATOR = ((r"^\s*for\s+[A-Za-z][^\n]*\bin\b", "for loop"),)
+CF_MATCH = ((r"^\s*match(?![-\w/])", "match statement"),)
 
 
 def scan_control_flow(root: str, label: str) -> None:
@@ -568,6 +569,12 @@ def scan_control_flow(root: str, label: str) -> None:
                 record(INFO, p,
                        f"SD-8 control-flow {rp}: {n}x integer `{what}` -- emitted as a "
                        f"counted loop (asserted by e0_assert for-loop)")
+        for rx, what in CF_MATCH:
+            n = len(re.findall(rx, src, re.M))
+            if n:
+                record(INFO, p,
+                       f"SD-8 control-flow {rp}: {n}x `{what}` -- emitted as a `=>` "
+                       f"dispatch (asserted by e0_assert match)")
 
 
 # ---------------------------------------------------------------------------
