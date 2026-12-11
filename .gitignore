@@ -68,3 +68,8 @@ Thumbs.db
 Aethelium.md
 # Nested tool build outputs (all levels)
 build/
+
+# Portable layout: the AELibrary checkout installed at <install-root>/Library
+# by setup.sh / setup.bat, and per-project external-library caches.
+/Library
+/.aethelium/
