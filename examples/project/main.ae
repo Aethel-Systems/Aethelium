@@ -1,0 +1,54 @@
+// macOS demo: CORE imports, an [External] package, a real dylib and match.
+import CORE\String
+import CORE\Collections\Ring
+import CORE\IO\File        // Darwin override from Library.aecf [Target/Darwin]
+import demoKit
+import demoKit\Math
+
+use "macdemo"
+
+@link(dylib: \macdemo, symbol: "demo_add")
+extern func demo/add(a: Int32, b: Int32) : Int32
+
+@link(dylib: \macdemo, symbol: "demo_scale")
+extern func demo/scale(a: Int32, b: Int32) : Int32
+
+enum State {
+    case Idle
+    case Done
+}
+
+@entry
+func app/start() : Int32 {
+    if demo/add(2, 3) != 5 { return 1 }
+    if demo/scale(2, 3) != 6 { return 2 }
+    if Demo/Value() != 40 { return 3 }
+    if Demo/Max(7, 3) != 7 { return 4 }
+
+    var text: [2]UInt8
+    text[0] = 65 as UInt8
+    text[1] = 0 as UInt8
+    if Str/Len(&text[0]) != 1 { return 5 }
+
+    var ring: Core/Ring
+    var storage: [4]UInt8
+    Ring/Init(&ring, &storage[0], 4)
+    if !Ring/Push(&ring, 65 as UInt8) { return 6 }
+
+    var state: UInt64 = \Done
+    var matched: UInt64 = 0
+    match state {
+        case \Idle => { matched = 1 }
+        case \Done => { matched = 2 }
+        default => { matched = 3 }
+    }
+    if matched != 2 { return 7 }
+
+    print("dylib add:", demo/add(2, 3) as UInt64)
+    print("dylib scale:", demo/scale(2, 3) as UInt64)
+    print("package value:", Demo/Value())
+    print("package max:", Demo/Max(7, 3))
+    print("match result:", matched)
+    print("project demo ok")
+    return 0
+}

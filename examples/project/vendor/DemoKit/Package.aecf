@@ -1,0 +1,8 @@
+// A third-party package root. The required Package.aecf owns its module map.
+> [Package]
+[Name]: [DemoKit]
+[Version]: [1.0]
+
+> [Module]
+[demoKit]: [Value.ae]
+[demoKit\Math]: [Math.ae]

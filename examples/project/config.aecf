@@ -1,0 +1,24 @@
+// Project manifest for examples/project.
+// `aethelc build` reads this file; inputs and outputs are never command-line
+// arguments. Every relative path is resolved against this directory.
+> [Basic]
+[Version]: [1.0]
+
+> [Build/macos]
+[Format]: [macos]
+[Output]: [>:build-demo]
+[File]: [main.ae]
+
+> [Build/windows]
+[Format]: [exe]
+[Output]: [>:build-demo.exe]
+[File]: [win.ae]
+
+> [External]
+// A git/HTTPS URL is accepted too: [demoKit]: [https://example.invalid/DemoKit]
+[demoKit]: [>:vendor-DemoKit]
+
+// One AECB blueprint owns both real native-library contracts.
+> [AECB]
+[macdemo]: [>:demo.aecb]
+[windemo]: [>:demo.aecb]

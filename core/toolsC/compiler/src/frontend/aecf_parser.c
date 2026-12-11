@@ -34,7 +34,8 @@ typedef enum {
     SEC_WEAVE,
     SEC_LIBRARY,
     SEC_AECB,
-    SEC_EXTERNAL
+    SEC_EXTERNAL,
+    SEC_BUILD
 } SectionType;
 
 typedef enum {
@@ -205,6 +206,7 @@ void aecf_config_init(AecfConfig *config) {
     config->srv_mode_behavior = -1;
     config->aecb_capacity = 0;
     config->external_capacity = 0;
+    config->active_build = NULL;
 }
 
 void aecf_config_destroy(AecfConfig *config) {
@@ -236,6 +238,68 @@ void aecf_config_destroy(AecfConfig *config) {
     }
     free(config->external_names);
     free(config->external_urls);
+    for (int i = 0; i < config->build_count; i++) {
+        AecfBuildProfile *b = config->builds[i];
+        if (!b) continue;
+        free(b->name);
+        free(b->format);
+        free(b->output);
+        free(b->isa);
+        free(b->mode);
+        free(b->blueprint);
+        for (int j = 0; j < b->input_count; j++) free(b->inputs[j]);
+        free(b->inputs);
+        free(b);
+    }
+    free(config->builds);
+}
+
+
+static AecfBuildProfile *build_profile_new(AecfConfig *config, const char *name) {
+    AecfBuildProfile *b;
+    int i;
+    if (!config || !name || !name[0]) return NULL;
+    for (i = 0; i < config->build_count; i++) {
+        if (config->builds[i] && strcasecmp(config->builds[i]->name, name) == 0) {
+            fprintf(stderr, "[AECF] Error: duplicate build profile '%s'\n", name);
+            exit(1);
+        }
+    }
+    if (config->build_count >= config->build_capacity) {
+        int next = config->build_capacity ? config->build_capacity * 2 : 8;
+        AecfBuildProfile **nb = (AecfBuildProfile **)realloc(
+            config->builds, (size_t)next * sizeof(AecfBuildProfile *));
+        if (!nb) {
+            fprintf(stderr, "[FATAL] Out of memory extending build profiles\n");
+            exit(1);
+        }
+        config->builds = nb;
+        config->build_capacity = next;
+    }
+    b = (AecfBuildProfile *)calloc(1, sizeof(*b));
+    if (!b) {
+        fprintf(stderr, "[FATAL] Out of memory creating build profile\n");
+        exit(1);
+    }
+    b->name = strdup(name);
+    b->opt_level = -1;
+    config->builds[config->build_count++] = b;
+    return b;
+}
+
+static void build_profile_add_input(AecfBuildProfile *b, const char *path) {
+    if (!b || !path) return;
+    if (b->input_count >= b->input_capacity) {
+        int next = b->input_capacity ? b->input_capacity * 2 : 4;
+        char **ni = (char **)realloc(b->inputs, (size_t)next * sizeof(char *));
+        if (!ni) {
+            fprintf(stderr, "[FATAL] Out of memory extending build inputs\n");
+            exit(1);
+        }
+        b->inputs = ni;
+        b->input_capacity = next;
+    }
+    b->inputs[b->input_count++] = strdup(path);
 }
 
 static void process_key_value(SectionType current_section, const char *k, const char *v, AecfConfig *config, int line) {
@@ -324,6 +388,43 @@ static void process_key_value(SectionType current_section, const char *k, const 
             config_named_add(&config->external_names, &config->external_urls,
                              &config->external_count, &config->external_capacity, k, path);
             free(path);
+        }
+    } else if (current_section == SEC_BUILD) {
+        AecfBuildProfile *b = config->active_build;
+        if (!b) {
+            fprintf(stderr, "[AECF] Error: build key '%s' outside a [Build/...] section\n", k);
+            exit(1);
+        }
+        if (strcasecmp(k, "Format") == 0 || strcasecmp(k, "Emit") == 0 ||
+            strcasecmp(k, "Target-Format") == 0) {
+            char *trans = strdup(v);
+            free(b->format);
+            b->format = trans;
+        } else if (strcasecmp(k, "Output") == 0) {
+            char *trans = aecf_translate_path_at(v, config->config_dir);
+            free(b->output);
+            b->output = trans ? trans : strdup(v);
+        } else if (strcasecmp(k, "File") == 0 || strcasecmp(k, "Input") == 0) {
+            char *trans = aecf_translate_path_at(v, config->config_dir);
+            build_profile_add_input(b, trans ? trans : v);
+            free(trans);
+        } else if (strcasecmp(k, "Isa") == 0) {
+            free(b->isa);
+            b->isa = strdup(v);
+        } else if (strcasecmp(k, "Machine/Bits") == 0) {
+            b->machine_bits = atoi(v);
+        } else if (strcasecmp(k, "Mode") == 0) {
+            free(b->mode);
+            b->mode = strdup(v);
+        } else if (strcasecmp(k, "Optimize") == 0) {
+            b->opt_level = atoi(v);
+        } else if (strcasecmp(k, "Blueprint") == 0) {
+            char *trans = aecf_translate_path_at(v, config->config_dir);
+            free(b->blueprint);
+            b->blueprint = trans ? trans : strdup(v);
+        } else {
+            fprintf(stderr, "[AECF] Error: unknown [Build] key '%s'\n", k);
+            exit(1);
         }
     } else if (current_section == SEC_EXPAND) {
         if (strcasecmp(k, "isa") == 0) config->isa = strdup(v);
@@ -452,6 +553,12 @@ int aecf_parse_file(const char *filename, AecfConfig *config) {
             else if (strcasecmp(sec_name, "Library") == 0) current_section = SEC_LIBRARY;
             else if (strcasecmp(sec_name, "AECB") == 0) current_section = SEC_AECB;
             else if (strcasecmp(sec_name, "External") == 0) current_section = SEC_EXTERNAL;
+            else if (strcasecmp(sec_name, "Build") == 0 ||
+                     (strncasecmp(sec_name, "Build/", 6) == 0 && sec_name[6] != '\0')) {
+                const char *build_name = (sec_name[5] == '/') ? sec_name + 6 : "default";
+                config->active_build = build_profile_new(config, build_name);
+                current_section = SEC_BUILD;
+            }
             else {
                 fprintf(stderr, "[AECF] Warning: Unknown section '%s' at line %d\n", sec_name, line_num);
                 current_section = SEC_NONE;

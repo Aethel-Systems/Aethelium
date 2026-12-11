@@ -1,0 +1,8 @@
+import demoKit
+
+func Demo/Max(a: UInt64, b: UInt64) : UInt64 {
+    if a > b {
+        return a
+    }
+    return b
+}

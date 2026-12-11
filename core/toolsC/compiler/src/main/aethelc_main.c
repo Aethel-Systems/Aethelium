@@ -1521,6 +1521,7 @@ static void print_usage(const char *prog) {
     fprintf(stderr, "  Verify:  %s /verify-let-contract:<input.let>\n", prog);
     fprintf(stderr, "  Dump:    %s /dump-reloc-dna:<input.let> [/o:<output.txt>]\n", prog);
     fprintf(stderr, "  ISO:     %s /iso /o:<output.iso> /kernel:<kernel> /efi:<boot.efi> [/size:<MB>]\n", prog);
+    fprintf(stderr, "  Build:   %s build [/config:<config.aecf>] [/v]\n", prog);
     fprintf(stderr, "\nOutput Formats:\n");
     fprintf(stderr, "  /emit:<aetb|let|aki|srv|hda|efi|pe|exe|bin|rom|macho|macos|im4p|wsys>\n");
     fprintf(stderr, "\nBare-metal Mach-O (Apple Silicon) Options:\n");
@@ -1573,6 +1574,7 @@ static void print_usage(const char *prog) {
     fprintf(stderr, "  Verify:  %s --verify-let-contract <input.let>\n", prog);
     fprintf(stderr, "  Dump:    %s --dump-reloc-dna <input.let> [-o <output.txt>]\n", prog);
     fprintf(stderr, "  ISO:     %s --iso -o <output.iso> --kernel <kernel> --efi <boot.efi> [--size <MB>]\n", prog);
+    fprintf(stderr, "  Build:   %s build [--config <config.aecf>] [-v]\n", prog);
     fprintf(stderr, "\nOutput Formats:\n");
     fprintf(stderr, "  --emit aetb|aeb|let|aki|srv|hda|efi|pe|exe|bin|rom|macho|macos|im4p|wsys\n");
     fprintf(stderr, "                       aeb = standalone loadable AETB core (D-45; byte-identical to aetb)\n");
@@ -1627,13 +1629,9 @@ static void print_usage(const char *prog) {
 #endif
 }
 
-static int parse_args(int argc, char **argv, CompilerOptions *opts) {
-    if (argc < 2) {
-        print_usage(argv[0]);
-        return 1;
-    }
-    
-    // 初始化选项
+static void compiler_options_init(CompilerOptions *opts) {
+    if (!opts) return;
+    memset(opts, 0, sizeof(*opts));
     opts->input_count = 0;
     opts->output_file = "a.out";
     opts->entry_point = "main";
@@ -1688,6 +1686,15 @@ static int parse_args(int argc, char **argv, CompilerOptions *opts) {
     opts->srv_sip_policy = 0;          /* 缺省 = 默认拒绝（fail-closed），可显式给出 */
     opts->srv_privilege_level = 0;     /* 缺省 = 最低权限等级 */
     opts->srv_mode_behavior = 2;       /* 缺省 = 共有（与既有 .srv 行为一致） */
+}
+
+static int parse_args(int argc, char **argv, CompilerOptions *opts) {
+    if (argc < 2) {
+        print_usage(argv[0]);
+        return 1;
+    }
+    
+    compiler_options_init(opts);
     
     for (int i = 1; i < argc; i++) {
 #ifdef _WIN32
@@ -4641,9 +4648,186 @@ static char *discover_project_config(const CompilerOptions *opts) {
     return NULL;
 }
 
+
+/* ------------------------------------------------------------------------- */
+/* `aethelc build`: config.aecf drives every input, output and target.        */
+/* ------------------------------------------------------------------------- */
+
+static void print_build_usage(const char *prog) {
+    fprintf(stderr,
+            "Aethelium project build\n"
+            "Usage: %s build [--config <config.aecf>] [-v]\n"
+            "\n"
+            "Reads > [Build/<name>] profiles from config.aecf (the current\n"
+            "directory by default) and executes each one.  Inputs, outputs and\n"
+            "formats come from the manifest; no source/output arguments are used.\n",
+            prog);
+}
+
+static int build_copy_profile_inputs(CompilerOptions *opts, AecfBuildProfile *b) {
+    int i;
+    if (!opts || !b) return -1;
+    if (b->input_count > MAX_INPUT_FILES) {
+        fprintf(stderr, "Error: build profile '%s' has too many inputs (max %d)\n",
+                b->name, MAX_INPUT_FILES);
+        return -1;
+    }
+    opts->input_count = 0;
+    for (i = 0; i < b->input_count; i++) {
+        opts->input_files[opts->input_count++] = b->inputs[i];
+    }
+    return 0;
+}
+
+static int build_prepare_output(const char *output) {
+    char dir[4096];
+    if (!output || !output[0]) return -1;
+    snprintf(dir, sizeof(dir), "%s", output);
+    path_parent_inplace(dir);
+    if (!dir[0] || strcmp(dir, ".") == 0) return 0;
+    return ensure_directory(dir);
+}
+
+static int run_one_build(AecfConfig *cfg, const char *config_path,
+                         AecfBuildProfile *b, int verbose) {
+    CompilerOptions opts;
+    int rc;
+    const char *output = b ? b->output : cfg->output_file;
+    const char *format = b ? b->format : cfg->target_format;
+
+    if (!output || !output[0]) {
+        fprintf(stderr, "Error: build profile '%s' has no [Output]\n",
+                b ? b->name : "default");
+        return 1;
+    }
+    compiler_options_init(&opts);
+    opts.project_config = cfg;
+    opts.config_file = config_path;
+    opts.verbose = verbose;
+    opts.debug = verbose;
+    if (b) {
+        if (build_copy_profile_inputs(&opts, b) != 0) return 1;
+        if (b->format) opts.emit_format = b->format;
+        if (b->isa) {
+            opts.isa = b->isa;
+            opts.isa_explicit = 1;
+        }
+        if (b->machine_bits > 0) opts.machine_bits = b->machine_bits;
+        if (b->mode) opts.mode = b->mode;
+        if (b->opt_level >= 0) opts.optimize_level = b->opt_level;
+        if (b->blueprint) opts.aecb_file = b->blueprint;
+    } else {
+        int i;
+        if (cfg->input_count > MAX_INPUT_FILES) {
+            fprintf(stderr, "Error: project has too many inputs (max %d)\n", MAX_INPUT_FILES);
+            return 1;
+        }
+        for (i = 0; i < cfg->input_count; i++) {
+            opts.input_files[opts.input_count++] = cfg->input_files[i];
+        }
+    }
+    if (!format && cfg->target_format) format = cfg->target_format;
+    if (format) {
+        opts.emit_format = format;
+        opts.output_format = format;
+    }
+    if (!opts.aecb_file && cfg->weave_blueprint) opts.aecb_file = cfg->weave_blueprint;
+    if (cfg->isa && !opts.isa_explicit) opts.isa = cfg->isa;
+    if (cfg->machine_bits > 0) opts.machine_bits = cfg->machine_bits;
+    if (cfg->mode && (!b || !b->mode)) opts.mode = cfg->mode;
+    if (cfg->opt_level >= 0 && (!b || b->opt_level < 0)) opts.optimize_level = cfg->opt_level;
+    if (cfg->freestanding) opts.freestanding = 1;
+    if (cfg->rom_mode) opts.rom_mode = 1;
+    opts.output_file = output;
+    if (!opts.isa) opts.isa = "x86";
+    if (opts.machine_bits == 0) opts.machine_bits = 64;
+    if (!opts.mode) opts.mode = "sandbox";
+    if (opts.optimize_level < 0) opts.optimize_level = 2;
+
+    if (opts.input_count == 0) {
+        fprintf(stderr, "Error: build profile '%s' has no [File] inputs\n",
+                b ? b->name : "default");
+        return 1;
+    }
+    if (build_prepare_output(output) != 0) {
+        fprintf(stderr, "Error: cannot create output directory for '%s'\n", output);
+        return 1;
+    }
+    fprintf(stderr, "[BUILD] %s: %d input(s) -> %s%s%s%s\n",
+            b ? b->name : "default", opts.input_count, output,
+            format ? " (" : "", format ? format : "", format ? ")" : "");
+    rc = run_compiler(&opts);
+    if (rc != 0) {
+        fprintf(stderr, "Error: build profile '%s' failed\n", b ? b->name : "default");
+        return 1;
+    }
+    return 0;
+}
+
+static int run_build_command(int argc, char **argv) {
+    const char *config_path = "config.aecf";
+    int verbose = 0;
+    int i;
+    AecfConfig cfg;
+    int rc = 0;
+
+    for (i = 2; i < argc; i++) {
+        if (strcmp(argv[i], "--config") == 0 || strcmp(argv[i], "-c") == 0) {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "Error: --config needs a path\n");
+                return 1;
+            }
+            config_path = argv[++i];
+        } else if (strncmp(argv[i], "/config:", 8) == 0) {
+            config_path = argv[i] + 8;
+        } else if (strcmp(argv[i], "-v") == 0 || strcmp(argv[i], "--verbose") == 0 ||
+                   strcmp(argv[i], "/v") == 0) {
+            verbose = 1;
+        } else if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0 ||
+                   strcmp(argv[i], "/?") == 0 || strcmp(argv[i], "/help") == 0) {
+            print_build_usage(argv[0]);
+            return 0;
+        } else {
+            fprintf(stderr, "Error: unknown build option '%s'\n", argv[i]);
+            print_build_usage(argv[0]);
+            return 1;
+        }
+    }
+    if (access(config_path, R_OK) != 0) {
+        fprintf(stderr,
+                "Error: cannot read project manifest '%s'. Run `aethelc build` from the "
+                "project root or pass --config.\n", config_path);
+        return 1;
+    }
+    aecf_config_init(&cfg);
+    if (aecf_parse_file(config_path, &cfg) != 0) {
+        aecf_config_destroy(&cfg);
+        return 1;
+    }
+    if (cfg.build_count == 0) {
+        fprintf(stderr,
+                "[BUILD] no > [Build/<name>] profiles in %s; using the top-level "
+                "[Basic]/[Project] configuration\n", config_path);
+        rc = run_one_build(&cfg, config_path, NULL, verbose);
+    } else {
+        for (i = 0; i < cfg.build_count; i++) {
+            if (run_one_build(&cfg, config_path, cfg.builds[i], verbose) != 0) {
+                rc = 1;
+                break;
+            }
+        }
+    }
+    aecf_config_destroy(&cfg);
+    return rc;
+}
+
 int main(int argc, char **argv) {
     if (argc > 0 && argv[0]) g_argv0 = argv[0];
     CompilerOptions opts = {0}; // [修改后] 安全地初始化全部字段为0或NULL
+
+    if (argc >= 2 && strcmp(argv[1], "build") == 0) {
+        return run_build_command(argc, argv);
+    }
 
     if (parse_args(argc, argv, &opts) != 0) {
         return 1;

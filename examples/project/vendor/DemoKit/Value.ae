@@ -1,0 +1,3 @@
+func Demo/Value() : UInt64 {
+    return 40
+}

@@ -26,6 +26,22 @@
 #include <stdint.h>
 #include <stddef.h>
 
+/* One `> [Build/<name>]` section: a complete, named compilation action.
+ * `aethelc build` walks these in declaration order. */
+typedef struct {
+    char *name;
+    char *format;           /* macos, exe, efi, rom, ... */
+    char *output;
+    char **inputs;
+    int input_count;
+    int input_capacity;
+    char *isa;
+    int machine_bits;
+    char *mode;
+    int opt_level;          /* -1 = inherit / default */
+    char *blueprint;        /* optional [Blueprint] for --aecb */
+} AecfBuildProfile;
+
 typedef struct {
     char *target_format;    /* e.g., "exe", "aki", "rom" */
     char *version;
@@ -79,6 +95,12 @@ typedef struct {
     char **external_urls;
     int external_count;
     int external_capacity;
+
+    /* `> [Build/<name>]` profiles for `aethelc build`. */
+    AecfBuildProfile **builds;
+    int build_count;
+    int build_capacity;
+    AecfBuildProfile *active_build;   /* parser state only */
 } AecfConfig;
 
 void aecf_config_init(AecfConfig *config);

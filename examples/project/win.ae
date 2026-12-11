@@ -1,0 +1,26 @@
+// Windows demo: the same project manifest, a real DLL and a real PE import.
+import CORE\Error
+import demoKit
+
+use "windemo"
+
+@link(dll: \windemo, symbol: "demo_add")
+extern func demo/add(a: Int32, b: Int32) : Int32
+
+@link(dll: \windemo, symbol: "demo_scale")
+extern func demo/scale(a: Int32, b: Int32) : Int32
+
+@entry
+func app/start() : Int32 {
+    if demo/add(2, 3) != 5 { return 1 }
+    if demo/scale(2, 3) != 6 { return 2 }
+    if Demo/Value() != 40 { return 3 }
+    if Demo/Max(7, 3) != 7 { return 4 }
+
+    print("dll add:", demo/add(2, 3) as UInt64)
+    print("dll scale:", demo/scale(2, 3) as UInt64)
+    print("package value:", Demo/Value())
+    print("package max:", Demo/Max(7, 3))
+    print("project demo ok")
+    return 0
+}

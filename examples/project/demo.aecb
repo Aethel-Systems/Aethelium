@@ -1,0 +1,22 @@
+// Real binary-library contracts consumed by `use` in main.ae and win.ae.
+> [Blueprint] : \examples\project\demo
+
+// macOS: a real dylib built from native/demo.c.
+[Dylib/macdemo]: [native/libdemo.dylib]
+[Export/macdemo/add]: [demo_add]
+[Export/macdemo/scale]: [demo_scale]
+
+// Windows: a real DLL built from the same native/demo.c.
+[Dll/windemo]: [native/demo.dll]
+[Export/windemo/add]: [demo_add]
+[Export/windemo/scale]: [demo_scale]
+
+// Fact exposure: library names, paths and export symbols enter [Strings].
+> [Strings] {
+    [At]: [0x8000]
+    [Align]: [0x10]
+}
+
+// Fact expressions are available to blueprint fields.
+[Field]: [0x100, u64, libraries\count]
+[Field]: [0x108, u64, exports\count]
