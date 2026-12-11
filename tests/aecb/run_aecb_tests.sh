@@ -1,4 +1,18 @@
 #!/usr/bin/env bash
+# Copyright (C) 2024-2026 Aethel-Systems. All rights reserved.
+#
+# This program is free software: you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation, either version 3 of the License, or
+# (at your option) any later version.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+# GNU General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program. If not, see <https://www.gnu.org/licenses/>.
 # =============================================================================
 # tests/aecb/run_aecb_tests.sh -- generic .aecb weaver gate.
 #
@@ -15,9 +29,9 @@ set -u
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 AETHELC="${1:-$ROOT/build/output/aethelc}"
-AELIB="${AELibraryPATH:-$ROOT/../AELibrary}"
+AELIB="$ROOT/Library"
 if [ ! -f "$AELIB/Library.aecf" ]; then
-    echo "FAIL: AELibrary not found at $AELIB (set AELibraryPATH)" >&2
+    echo "FAIL: core library not found at $AELIB; run ./setup.sh" >&2
     exit 1
 fi
 OUT="$(mktemp -d "${TMPDIR:-/tmp}/aethelium-aecb-tests.XXXXXX")"
