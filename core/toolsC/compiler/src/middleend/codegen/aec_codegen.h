@@ -66,6 +66,37 @@ typedef struct {
     uint32_t index;
 } CodegenImport;
 
+/* Hosted/binary library contract registered by `use` (from an AECB
+ * declaration).  `kind`: 1 dynamic, 2 static.  `platform`: 1 Darwin,
+ * 2 Windows, 0 any.  Static libraries carry their blob bytes and a symbol
+ * table; codegen appends every blob to ActFlow and patches static calls. */
+typedef struct {
+    const char *library;
+    const char *name;        /* Aethelium-visible name */
+    const char *symbol;      /* binary symbol */
+    uint64_t offset;
+    int has_offset;
+} CodegenHostExport;
+
+typedef struct {
+    const char *logical;
+    const char *path;        /* dylib install name / DLL name / static file */
+    const char *dll_name;    /* PE loader name (may equal path) */
+    int kind;
+    int platform;
+    uint8_t *blob;
+    size_t blob_size;
+    CodegenHostExport *exports;
+    size_t export_count;
+    size_t export_capacity;
+} CodegenHostLibrary;
+
+typedef struct {
+    uint32_t code_offset;    /* offset of the FF 15 instruction in ActFlow */
+    const char *dll;
+    const char *symbol;
+} CodegenPeImportCall;
+
 typedef struct CodegenRuntime CodegenRuntime;
 
 typedef struct {
@@ -96,6 +127,26 @@ typedef struct {
     const AetheliumAbiProfile *abi_profile;
     CodegenRuntime *runtime;
 } CodeGenerator;
+
+int codegen_register_host_library(CodeGenerator *gen, const char *logical,
+                                  const char *path, int kind, int platform,
+                                  const char *dll_name);
+int codegen_register_host_export(CodeGenerator *gen, const char *library,
+                                 const char *name, const char *symbol,
+                                 uint64_t offset, int has_offset);
+int codegen_register_static_blob(CodeGenerator *gen, const char *library,
+                                 const uint8_t *data, size_t size);
+const CodegenHostLibrary *codegen_host_libraries(CodeGenerator *gen, size_t *count);
+const CodegenPeImportCall *codegen_pe_import_calls(CodeGenerator *gen, size_t *count);
+int codegen_has_static_libraries(CodeGenerator *gen);
+
+/* Append every static blob to ActFlow (16-byte aligned), then patch the
+ * recorded static calls (AArch64 BL / x86-64 rel32).  On success `*out_data`
+ * is an owned buffer and `*out_size` its size; the caller frees it. */
+int codegen_blend_static_blobs(CodeGenerator *gen, const uint8_t *code, size_t code_size,
+                               uint8_t **out_data, size_t *out_size,
+                               char *err, size_t err_size);
+
 
 /**
  * 创建代码生成器

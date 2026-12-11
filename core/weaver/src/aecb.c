@@ -60,6 +60,8 @@
 #define MAX_BLOB 32
 #define MAX_AUTO_FIELD 64
 #define MAX_BITFIELD 1024
+#define MAX_LIBRARIES 32
+#define MAX_EXPORTS 256
 
 typedef struct {
     char *name;
@@ -132,8 +134,13 @@ typedef struct {
     uint32_t *symbol_name;
     uint32_t *import_symbol;
     uint32_t *import_dylib;
+    uint32_t *library_name;
+    uint32_t *library_path;
+    uint32_t *export_symbol;
     size_t symbol_count;
     size_t import_count;
+    size_t library_count;
+    size_t export_count;
 } AecbStringTable;
 
 typedef struct {
@@ -169,6 +176,20 @@ typedef struct {
     char *expr, *message;
 } Assertion;
 
+typedef struct {
+    char *name;
+    char *path;
+    AecbLibraryKind kind;
+} LibraryDecl;
+
+typedef struct {
+    char *library;
+    char *name;
+    char *symbol;
+    uint64_t offset;
+    int has_offset;
+} ExportDecl;
+
 struct AecbDocument {
     char *name, *output, *runtime, *abi, *isa;
     int bits, be;
@@ -201,6 +222,10 @@ struct AecbDocument {
     int has_symbols;
     int has_imports;
     int has_strings;
+    LibraryDecl libraries[MAX_LIBRARIES];
+    int library_count;
+    ExportDecl exports[MAX_EXPORTS];
+    int export_count;
 };
 
 /* ------------------------------------------------------------------------- */
@@ -530,7 +555,84 @@ static uint64_t resolve(Eval *e, const char *name, int *ok) {
     if (!strcmp(name, "loop\\count")) return e->loop_count;
     if (!strcmp(name, "symbols\\count")) return (uint64_t)e->symbol_count;
     if (!strcmp(name, "imports\\count")) return (uint64_t)e->import_count;
+    if (!strcmp(name, "libraries\\count")) return (uint64_t)e->doc->library_count;
+    if (!strcmp(name, "exports\\count")) return (uint64_t)e->doc->export_count;
     if (!strcmp(name, "strings\\size")) return e->strings_size;
+    if (!strncmp(name, "library\\", 8)) {
+        const char *rest = name + 8;
+        const char *bs = strchr(rest, '\\');
+        char libname[128];
+        const char *member;
+        int i;
+        size_t n;
+        if (!bs) { eerr(e, "malformed library expression"); *ok = 0; return 0; }
+        n = (size_t)(bs - rest);
+        if (n >= sizeof(libname)) n = sizeof(libname) - 1;
+        memcpy(libname, rest, n);
+        libname[n] = '\0';
+        member = bs + 1;
+        for (i = 0; i < e->doc->library_count; i++) {
+            LibraryDecl *lib = &e->doc->libraries[i];
+            if (strcasecmp(lib->name, libname)) continue;
+            /* Path/name are materialized by [Strings]; the expression is the
+             * offset inside that table (0 when no [Strings] section exists). */
+            if (!strcmp(member, "path")) {
+                return (e->doc->strings.library_path && (size_t)i < e->doc->strings.library_count)
+                           ? e->doc->strings.library_path[i] : 0;
+            }
+            if (!strcmp(member, "name/offset")) {
+                return (e->doc->strings.library_name && (size_t)i < e->doc->strings.library_count)
+                           ? e->doc->strings.library_name[i] : 0;
+            }
+            if (!strcmp(member, "kind")) return (uint64_t)lib->kind;
+            if (!strcmp(member, "index")) return (uint64_t)i;
+            eerr(e, "unknown library member '%s'", member);
+            *ok = 0;
+            return 0;
+        }
+        *ok = 0;
+        return 0;
+    }
+    if (!strncmp(name, "export\\", 7)) {
+        const char *rest = name + 7;
+        const char *last = strrchr(rest, '\\');
+        char libname[128];
+        char expname[256];
+        const char *member;
+        const char *slash;
+        size_t n;
+        int i;
+        if (!last) { eerr(e, "malformed export expression"); *ok = 0; return 0; }
+        slash = strchr(rest, '/');
+        if (!slash || slash > last) { eerr(e, "malformed export expression"); *ok = 0; return 0; }
+        n = (size_t)(slash - rest);
+        if (n >= sizeof(libname)) n = sizeof(libname) - 1;
+        memcpy(libname, rest, n);
+        libname[n] = '\0';
+        n = (size_t)(last - slash - 1);
+        if (n >= sizeof(expname)) n = sizeof(expname) - 1;
+        memcpy(expname, slash + 1, n);
+        expname[n] = '\0';
+        member = last + 1;
+        for (i = 0; i < e->doc->export_count; i++) {
+            ExportDecl *ex = &e->doc->exports[i];
+            if (strcasecmp(ex->library, libname) || strcasecmp(ex->name, expname)) continue;
+            if (!strcmp(member, "symbol")) {
+                return (e->doc->strings.export_symbol && (size_t)i < e->doc->strings.export_count)
+                           ? e->doc->strings.export_symbol[i] : 0;
+            }
+            if (!strcmp(member, "offset")) {
+                if (!ex->has_offset) { eerr(e, "export '%s' has no static offset", ex->name); *ok = 0; }
+                return ex->offset;
+            }
+            if (!strcmp(member, "index")) return (uint64_t)i;
+            eerr(e, "unknown export member '%s'", member);
+            *ok = 0;
+            return 0;
+        }
+        *ok = 0;
+        return 0;
+    }
     if (!strncmp(name, "symbol\\", 7)) {
         const char *m = name + 7;
         const CodegenSymbol *sym;
@@ -1072,9 +1174,155 @@ static int parse_zone(AecbDocument *doc, Segment *s, const char *name,
     return 0;
 }
 
+
+static char *aecb_resolve_source_path(AecbDocument *doc, const char *value) {
+    char *translated = translate_path(value);
+    char *joined;
+    char resolved[4096];
+    if (!translated) return NULL;
+    if (translated[0] == '/' || (isalpha((unsigned char)translated[0]) && translated[1] == ':')) {
+        return translated;
+    }
+    joined = join_dir(doc->source_dir, translated);
+    free(translated);
+    if (!joined) return NULL;
+#ifdef _WIN32
+    if (_fullpath(resolved, joined, sizeof(resolved))) {
+        free(joined);
+        return dupstr(resolved);
+    }
+#else
+    if (realpath(joined, resolved)) {
+        free(joined);
+        return dupstr(resolved);
+    }
+#endif
+    return joined;
+}
+
+static int aecb_add_library(AecbDocument *doc, const char *name, const char *value,
+                            AecbLibraryKind kind, AecbParserCtx *p) {
+    int i;
+    LibraryDecl *lib;
+    if (!name || !name[0]) { perr(p, "library name is empty"); return -1; }
+    for (i = 0; i < doc->library_count; i++) {
+        if (!strcasecmp(doc->libraries[i].name, name)) {
+            perr(p, "duplicate library '%s'", name);
+            return -1;
+        }
+    }
+    if (doc->library_count >= MAX_LIBRARIES) {
+        perr(p, "too many library declarations");
+        return -1;
+    }
+    lib = &doc->libraries[doc->library_count++];
+    memset(lib, 0, sizeof(*lib));
+    lib->name = dupstr(name);
+    lib->kind = kind;
+    if (kind == AECB_LIBRARY_DLL) {
+        /* A PE import names the DLL as the loader sees it, not a host path. */
+        char *trans = translate_path(value);
+        char *base = trans ? strrchr(trans, '/') : NULL;
+        char *back = trans ? strrchr(trans, '\\') : NULL;
+        if (back && (!base || back > base)) base = back;
+        lib->path = dupstr(base ? base + 1 : (trans ? trans : value));
+        free(trans);
+    } else {
+        lib->path = aecb_resolve_source_path(doc, value);
+    }
+    if (!lib->name || !lib->path) return -1;
+    return 0;
+}
+
+static int aecb_export_parts(const char *key, const char *prefix,
+                             char *library, size_t library_size,
+                             char *name, size_t name_size) {
+    const char *rest;
+    const char *slash;
+    size_t n;
+    if (!key || !prefix || strncmp(key, prefix, strlen(prefix)) != 0) return -1;
+    rest = key + strlen(prefix);
+    slash = strchr(rest, '/');
+    if (!slash || slash == rest) return -1;
+    n = (size_t)(slash - rest);
+    if (n >= library_size) n = library_size - 1;
+    memcpy(library, rest, n);
+    library[n] = '\0';
+    snprintf(name, name_size, "%s", slash + 1);
+    return name[0] ? 0 : -1;
+}
+
+static int aecb_add_export(AecbDocument *doc, const char *library, const char *name,
+                           const char *value, int offset_only, AecbParserCtx *p) {
+    int i;
+    ExportDecl *ex = NULL;
+    for (i = 0; i < doc->export_count; i++) {
+        if (!strcasecmp(doc->exports[i].library, library) &&
+            !strcasecmp(doc->exports[i].name, name)) {
+            ex = &doc->exports[i];
+            break;
+        }
+    }
+    if (!ex) {
+        if (doc->export_count >= MAX_EXPORTS) {
+            perr(p, "too many export declarations");
+            return -1;
+        }
+        ex = &doc->exports[doc->export_count++];
+        memset(ex, 0, sizeof(*ex));
+        ex->library = dupstr(library);
+        ex->name = dupstr(name);
+        if (!ex->library || !ex->name) return -1;
+    }
+    if (offset_only) {
+        uint64_t off;
+        if (parse_u64(value, &off)) {
+            perr(p, "invalid static offset '%s' for '%s'", value, name);
+            return -1;
+        }
+        ex->offset = off;
+        ex->has_offset = 1;
+    } else {
+        free(ex->symbol);
+        ex->symbol = dupstr(value);
+        if (!ex->symbol) return -1;
+    }
+    return 0;
+}
+
 static int process_key(AecbParserCtx *p, const char *key, const char *value) {
     AecbDocument *doc = p->doc;
     uint64_t v;
+    if (!strncasecmp(key, "Dylib/", 6)) {
+        if (p->ctx != 0) { perr(p, "Dylib declarations belong at the document root"); return -1; }
+        return aecb_add_library(doc, key + 6, value, AECB_LIBRARY_DYLIB, p);
+    }
+    if (!strncasecmp(key, "Dll/", 4)) {
+        if (p->ctx != 0) { perr(p, "Dll declarations belong at the document root"); return -1; }
+        return aecb_add_library(doc, key + 4, value, AECB_LIBRARY_DLL, p);
+    }
+    if (!strncasecmp(key, "Static/", 7)) {
+        if (p->ctx != 0) { perr(p, "Static declarations belong at the document root"); return -1; }
+        return aecb_add_library(doc, key + 7, value, AECB_LIBRARY_STATIC, p);
+    }
+    if (!strncasecmp(key, "Export/", 7)) {
+        char lib[128], name[256];
+        if (p->ctx != 0) { perr(p, "Export declarations belong at the document root"); return -1; }
+        if (aecb_export_parts(key, "Export/", lib, sizeof(lib), name, sizeof(name)) != 0) {
+            perr(p, "malformed Export key '%s' (expected Export/<library>/<name>)", key);
+            return -1;
+        }
+        return aecb_add_export(doc, lib, name, value, 0, p);
+    }
+    if (!strncasecmp(key, "StaticOffset/", 13)) {
+        char lib[128], name[256];
+        if (p->ctx != 0) { perr(p, "StaticOffset declarations belong at the document root"); return -1; }
+        if (aecb_export_parts(key, "StaticOffset/", lib, sizeof(lib), name, sizeof(name)) != 0) {
+            perr(p, "malformed StaticOffset key '%s'", key);
+            return -1;
+        }
+        return aecb_add_export(doc, lib, name, value, 1, p);
+    }
     if (!strncasecmp(key, "Zone/", 5)) {
         if (p->ctx != 2 || p->seg < 0) { perr(p, "Zone outside Segment"); return -1; }
         return parse_zone(doc, &doc->segs[p->seg], key + 5, value, p);
@@ -1439,6 +1687,37 @@ AecbDocument *aecb_parse_file(const char *path, char *err, size_t err_size) {
         aecb_destroy(doc);
         return NULL;
     }
+    {
+        int i;
+        for (i = 0; i < doc->export_count; i++) {
+            ExportDecl *ex = &doc->exports[i];
+            LibraryDecl *lib = NULL;
+            int j;
+            for (j = 0; j < doc->library_count; j++) {
+                if (!strcasecmp(doc->libraries[j].name, ex->library)) {
+                    lib = &doc->libraries[j];
+                    break;
+                }
+            }
+            if (!lib) {
+                if (err && err_size) {
+                    snprintf(err, err_size, "export '%s' names unknown library '%s'",
+                             ex->name, ex->library);
+                }
+                aecb_destroy(doc);
+                return NULL;
+            }
+            if (lib->kind != AECB_LIBRARY_STATIC && ex->has_offset) {
+                if (err && err_size) {
+                    snprintf(err, err_size,
+                             "StaticOffset is only valid for a [Static] library ('%s')",
+                             ex->library);
+                }
+                aecb_destroy(doc);
+                return NULL;
+            }
+        }
+    }
     if (!doc->name) doc->name = dupstr("custom");
     if (!doc->runtime) doc->runtime = dupstr("none");
     if (!doc->isa) doc->isa = dupstr("arm64");
@@ -1547,10 +1826,17 @@ static int build_symbol_strings(AecbDocument *doc, const CodegenSymbol *syms,
     size_t i;
     doc->strings.symbol_count = nsym;
     doc->strings.import_count = nimp;
+    doc->strings.library_count = (size_t)doc->library_count;
+    doc->strings.export_count = (size_t)doc->export_count;
     doc->strings.symbol_name = nsym ? (uint32_t *)calloc(nsym, sizeof(uint32_t)) : NULL;
     doc->strings.import_symbol = nimp ? (uint32_t *)calloc(nimp, sizeof(uint32_t)) : NULL;
     doc->strings.import_dylib = nimp ? (uint32_t *)calloc(nimp, sizeof(uint32_t)) : NULL;
-    if ((nsym && !doc->strings.symbol_name) || (nimp && (!doc->strings.import_symbol || !doc->strings.import_dylib)))
+    doc->strings.library_name = doc->library_count ? (uint32_t *)calloc((size_t)doc->library_count, sizeof(uint32_t)) : NULL;
+    doc->strings.library_path = doc->library_count ? (uint32_t *)calloc((size_t)doc->library_count, sizeof(uint32_t)) : NULL;
+    doc->strings.export_symbol = doc->export_count ? (uint32_t *)calloc((size_t)doc->export_count, sizeof(uint32_t)) : NULL;
+    if ((nsym && !doc->strings.symbol_name) || (nimp && (!doc->strings.import_symbol || !doc->strings.import_dylib)) ||
+        (doc->library_count && (!doc->strings.library_name || !doc->strings.library_path)) ||
+        (doc->export_count && !doc->strings.export_symbol))
         return -1;
     for (i = 0; i < nsym; i++) {
         if (string_append(&buf, &len, &cap, syms[i].name, &doc->strings.symbol_name[i]) != 0) {
@@ -1560,6 +1846,20 @@ static int build_symbol_strings(AecbDocument *doc, const CodegenSymbol *syms,
     for (i = 0; i < nimp; i++) {
         if (string_append(&buf, &len, &cap, imps[i].symbol, &doc->strings.import_symbol[i]) != 0 ||
             string_append(&buf, &len, &cap, imps[i].dylib, &doc->strings.import_dylib[i]) != 0) {
+            free(buf); return -1;
+        }
+    }
+    for (i = 0; i < (size_t)doc->library_count; i++) {
+        if (string_append(&buf, &len, &cap, doc->libraries[i].name,
+                          &doc->strings.library_name[i]) != 0 ||
+            string_append(&buf, &len, &cap, doc->libraries[i].path,
+                          &doc->strings.library_path[i]) != 0) {
+            free(buf); return -1;
+        }
+    }
+    for (i = 0; i < (size_t)doc->export_count; i++) {
+        if (string_append(&buf, &len, &cap, doc->exports[i].symbol,
+                          &doc->strings.export_symbol[i]) != 0) {
             free(buf); return -1;
         }
     }
@@ -2258,6 +2558,46 @@ const char *aecb_abi_path(const AecbDocument *d) { return d ? d->abi : NULL; }
 const char *aecb_isa(const AecbDocument *d) { return d ? d->isa : NULL; }
 int aecb_bits(const AecbDocument *d) { return d ? d->bits : 0; }
 
+size_t aecb_library_count(const AecbDocument *d) {
+    return d ? (size_t)d->library_count : 0;
+}
+
+const AecbLibrary *aecb_libraries(const AecbDocument *d) {
+    return d ? (const AecbLibrary *)d->libraries : NULL;
+}
+
+const AecbLibrary *aecb_find_library(const AecbDocument *d, const char *name) {
+    int i;
+    if (!d || !name) return NULL;
+    for (i = 0; i < d->library_count; i++) {
+        if (!strcasecmp(d->libraries[i].name, name)) {
+            return (const AecbLibrary *)&d->libraries[i];
+        }
+    }
+    return NULL;
+}
+
+size_t aecb_export_count(const AecbDocument *d) {
+    return d ? (size_t)d->export_count : 0;
+}
+
+const AecbExport *aecb_exports(const AecbDocument *d) {
+    return d ? (const AecbExport *)d->exports : NULL;
+}
+
+const AecbExport *aecb_find_export(const AecbDocument *d, const char *library,
+                                   const char *name) {
+    int i;
+    if (!d || !library || !name) return NULL;
+    for (i = 0; i < d->export_count; i++) {
+        if (!strcasecmp(d->exports[i].library, library) &&
+            !strcasecmp(d->exports[i].name, name)) {
+            return (const AecbExport *)&d->exports[i];
+        }
+    }
+    return NULL;
+}
+
 void aecb_destroy(AecbDocument *d) {
     int i, j;
     if (!d) return;
@@ -2272,6 +2612,19 @@ void aecb_destroy(AecbDocument *d) {
     for (i = 0; i < d->blob_count; i++) free(d->blobs[i].data);
     free(d->strings.at_expr); free(d->strings.align_expr); free(d->strings.data);
     free(d->strings.symbol_name); free(d->strings.import_symbol); free(d->strings.import_dylib);
+    free(d->strings.library_name); free(d->strings.library_path); free(d->strings.export_symbol);
+    {
+        int li, ei;
+        for (li = 0; li < d->library_count; li++) {
+            free(d->libraries[li].name);
+            free(d->libraries[li].path);
+        }
+        for (ei = 0; ei < d->export_count; ei++) {
+            free(d->exports[ei].library);
+            free(d->exports[ei].name);
+            free(d->exports[ei].symbol);
+        }
+    }
     for (i = 0; i < d->bit_count; i++) free(d->bitfields[i].expr);
     for (i = 0; i < d->repeat.field_count; i++) free(d->repeat.fields[i].expr);
     free(d->repeat.at_expr); free(d->repeat.count_expr); free(d->repeat.stride_expr);

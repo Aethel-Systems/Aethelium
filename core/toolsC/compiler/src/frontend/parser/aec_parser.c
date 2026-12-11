@@ -305,9 +305,14 @@ static char *parse_import_module_spec(Parser *parser) {
             case TK_STRING:
                 /* 合法的模块标记，继续累积 */ 
                 break;
+            case TK_BACKSLASH:
+                /* `\` is the module-hierarchy separator: CORE\String,
+                 * CORE\Collections\Ring.  It is translated to `/` only when
+                 * the manifest is consulted; `.` is never a separator. */
+                break;
             case TK_SLASH:
                 /* 正斜杠属于 Unix 路径分隔符，在 AethelOS 导入中禁止 */
-                error(parser, "Forward slash '/' is forbidden in import path");
+                error(parser, "Forward slash '/' is forbidden in import path; use '\\'");
                 return NULL;
             default:
                 error(parser, "Invalid token in import module spec");

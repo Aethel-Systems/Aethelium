@@ -19,7 +19,8 @@
 # ============================================================================
 
 .PHONY: all build-dirs compilerCore check-platform clean distclean help status FORCE \
-        test test-compiler test-isa test-e0 test-layout test-mutation tools aefstool aefstool-test
+        test test-compiler test-isa test-e0 test-layout test-mutation test-macos test-aecb test-core \
+        test-import test-dynamic test-setup tools aefstool aefstool-test
 
 ifeq ($(OS),Windows_NT)
 export UNAME_S := Windows_NT
@@ -190,6 +191,7 @@ COMPILER_C_SEMANTIC := $(COMPILER_C_FRONTEND_DIR)/semantic_checker.c
 COMPILER_C_SILICON_SEM := $(COMPILER_C_FRONTEND_DIR)/silicon_semantics.c
 COMPILER_C_IMPORT_RESOLVER := $(COMPILER_C_FRONTEND_DIR)/import_resolver.c
 COMPILER_C_AECF_PARSER := $(COMPILER_C_FRONTEND_DIR)/aecf_parser.c
+COMPILER_C_ARTIFACT_SYMBOLS := $(COMPILER_C_FRONTEND_DIR)/artifact_symbols.c
 # E-0.2/E-0.3: the generated ICC/EightCC + ABI constant table (single source:
 # eightcc/eightcc.tsv + eightcc/icc_status.tsv; regenerate with
 # `tools/gen_abi_table.py --write`; `tools/gen_abi_table.py --check` is a gate).
@@ -228,7 +230,7 @@ COMPILER_C_FORMAT_IM4P := $(COMPILER_C_FORMATS_DIR)/im4p/im4p_generator.c
 COMPILER_C_WEAVER_SRCS := $(WEAVER_DIR)/src/abi_profile.c $(WEAVER_DIR)/src/sha256.c $(WEAVER_DIR)/src/macho_signature.c $(WEAVER_DIR)/src/macho_exec.c $(WEAVER_DIR)/src/aecb.c
 COMPILER_C_SRCS := $(COMPILER_C_MAIN) $(COMPILER_C_AETHELC) \
 	$(COMPILER_C_LEXER) $(COMPILER_C_UNIX_STRIKE) $(COMPILER_C_STRING_TABLE) $(COMPILER_C_STRING_TABLE_INTEGRATION) \
-	$(COMPILER_C_PREPROCESS) $(COMPILER_C_SEMANTIC) $(COMPILER_C_PARSER) $(COMPILER_C_SILICON_SEM) $(COMPILER_C_IMPORT_RESOLVER) $(COMPILER_C_AECF_PARSER) \
+	$(COMPILER_C_PREPROCESS) $(COMPILER_C_SEMANTIC) $(COMPILER_C_PARSER) $(COMPILER_C_SILICON_SEM) $(COMPILER_C_IMPORT_RESOLVER) $(COMPILER_C_AECF_PARSER) $(COMPILER_C_ARTIFACT_SYMBOLS) \
 	$(COMPILER_C_ABI_TABLE) \
 	$(COMPILER_C_HARDWARE_LAYER) $(COMPILER_C_HARDWARE_GATES) \
 	$(COMPILER_C_CODEGEN) $(COMPILER_C_BINARY_FMT) $(COMPILER_C_SILICON_CODEGEN) $(COMPILER_C_ZERO_COPY_VIEW) $(COMPILER_C_BUILTIN_PRINT) \
@@ -476,7 +478,7 @@ aefstool-test: $(AEFSTOOL_OUT)
 # =============================================================================
 PYTHON ?= python3
 
-test: test-compiler test-macos test-aecb test-core
+test: test-compiler test-macos test-aecb test-core test-import test-dynamic test-setup
 
 test-compiler: $(COMPILER_CORE)
 	@chmod +x tests/run_compiler_tests.sh tests/gen_isa_corpus.py tests/isa_golden.py \
@@ -506,10 +508,26 @@ test-aecb: $(COMPILER_CORE)
 	@tests/aecb/run_aecb_tests.sh $(COMPILER_CORE)
 
 # AELibrary is the first-class core library; portable modules run on the
-# native macOS target, with the runtime/ABI loaded from AELibrary/Library.aecf.
+# native macOS target, with the runtime/ABI loaded from <install>/Library.
 test-core: $(COMPILER_CORE)
 	@chmod +x tests/core/run_core_tests.sh
 	@tests/core/run_core_tests.sh $(COMPILER_CORE)
+
+# Project imports: CORE manifest resolution, [External] packages, cycles and
+# the deprecated --lib compatibility path.
+test-import: $(COMPILER_CORE)
+	@chmod +x tests/import/run_import_tests.sh
+	@tests/import/run_import_tests.sh $(COMPILER_CORE)
+
+# Real binary-library contracts: custom dylib, PE import table, static blob.
+test-dynamic: $(COMPILER_CORE)
+	@chmod +x tests/dynamic/run_dynamic_tests.sh
+	@tests/dynamic/run_dynamic_tests.sh $(COMPILER_CORE)
+
+# Portable setup scripts: syntax, English-only output and fail-closed offline.
+test-setup: $(COMPILER_CORE)
+	@chmod +x tests/setup/run_setup_tests.sh
+	@tests/setup/run_setup_tests.sh $(COMPILER_CORE)
 
 # ISA byte-level golden only (fast; same independent NASM reference).
 test-isa: $(COMPILER_CORE)

@@ -61,11 +61,30 @@ typedef struct {
 
     /* [Weave]/[Blueprint]: generic aecb blueprint path (AECF project key). */
     char *weave_blueprint;
+
+    /* Directory of the manifest.  Every relative path in this AECF is resolved
+     * against it, so a project can be built from any cwd. */
+    char *config_dir;
+
+    /* [AECB] name -> .aecb blueprint.  `use "name"` resolves through this
+     * table before falling back to the legacy raw-artifact path form. */
+    char **aecb_names;
+    char **aecb_paths;
+    int aecb_count;
+    int aecb_capacity;
+
+    /* [External] alias -> package root (directory or URL).  The root MUST hold
+     * Package.aecf; that manifest owns the importable module names. */
+    char **external_names;
+    char **external_urls;
+    int external_count;
+    int external_capacity;
 } AecfConfig;
 
 void aecf_config_init(AecfConfig *config);
 int aecf_parse_file(const char *filename, AecfConfig *config);
 void aecf_config_destroy(AecfConfig *config);
 char *aecf_translate_path(const char *raw_path);
+char *aecf_translate_path_at(const char *raw_path, const char *base_dir);
 
 #endif /* AECF_PARSER_H */

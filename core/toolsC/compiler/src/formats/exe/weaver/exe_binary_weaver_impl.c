@@ -330,6 +330,24 @@ static EXE_Import_Library *get_or_create_import_library(EXE_Binary_Weaver_Contex
     return &ctx->imports[ctx->import_library_count++];
 }
 
+int EXE_Weaver_GetImportIatRva(const EXE_Binary_Weaver_Context *ctx,
+                               const char *dll_name,
+                               const char *function_name,
+                               uint32_t *out_iat_rva) {
+    uint32_t i, j;
+    if (!ctx || !dll_name || !function_name || !out_iat_rva) return -1;
+    for (i = 0; i < ctx->import_library_count; ++i) {
+        if (strcmp(ctx->imports[i].dll_name, dll_name) != 0) continue;
+        for (j = 0; j < ctx->imports[i].function_count; ++j) {
+            if (strcmp(ctx->imports[i].functions[j].function_name, function_name) == 0) {
+                *out_iat_rva = ctx->imports[i].functions[j].iat_rva;
+                return 0;
+            }
+        }
+    }
+    return -1;
+}
+
 int EXE_Weaver_AddImport(EXE_Binary_Weaver_Context *ctx,
                          const char *dll_name,
                          const char *function_name,

@@ -32,7 +32,9 @@ typedef enum {
     SEC_PROJECT,
     SEC_EXPAND,
     SEC_WEAVE,
-    SEC_LIBRARY
+    SEC_LIBRARY,
+    SEC_AECB,
+    SEC_EXTERNAL
 } SectionType;
 
 typedef enum {
@@ -89,48 +91,103 @@ static void strip_comments(char *line) {
     }
 }
 
-char *aecf_translate_path(const char *raw_path) {
-    if (!raw_path) return NULL;
+static int aecf_path_is_url(const char *s) {
+    if (!s) return 0;
+    if (strstr(s, "://") != NULL) return 1;
+    if (strncmp(s, "git@", 4) == 0) return 1;
+    if (strncmp(s, "ssh:", 4) == 0) return 1;
+    return 0;
+}
 
-    char *result = malloc(4096);
-    if (!result) {
-        fprintf(stderr, "[FATAL] Out of memory during path translation\n");
-        exit(1);
-    }
-    result[0] = '\0';
+static int aecf_path_is_absolute(const char *s) {
+    if (!s || !s[0]) return 0;
+    if (s[0] == '/' || s[0] == '\\') return 1;
+    if (isalpha((unsigned char)s[0]) && s[1] == ':') return 1;
+    return 0;
+}
 
+char *aecf_translate_path_at(const char *raw_path, const char *base_dir) {
+    char tmp[4096];
+    char joined[8192];
     const char *rest = NULL;
+    size_t n = 0, i;
+    if (!raw_path) return NULL;
+    tmp[0] = '\0';
+
     if (strncmp(raw_path, ">:home-", 7) == 0) {
         const char *home = getenv("HOME");
         if (!home) home = getenv("USERPROFILE");
         if (!home) home = ".";
-        strcpy(result, home);
-        strcat(result, "/");
+        snprintf(tmp, sizeof(tmp), "%s/", home);
         rest = raw_path + 7;
     } else if (strncmp(raw_path, ">|-", 3) == 0) {
 #ifdef _WIN32
-        strcpy(result, "C:/");
+        snprintf(tmp, sizeof(tmp), "C:/");
 #else
-        strcpy(result, "/");
+        snprintf(tmp, sizeof(tmp), "/");
 #endif
         rest = raw_path + 3;
     } else if (strncmp(raw_path, ">:", 2) == 0) {
         rest = raw_path + 2;
     } else {
-        strcpy(result, raw_path);
-        return result;
+        if (aecf_path_is_url(raw_path) || aecf_path_is_absolute(raw_path)) {
+            char *out = strdup(raw_path);
+            return out;
+        }
+        if (base_dir && base_dir[0]) {
+            snprintf(joined, sizeof(joined), "%s/%s", base_dir, raw_path);
+            return strdup(joined);
+        }
+        return strdup(raw_path);
     }
 
-    size_t len = strlen(result);
-    for (size_t i = 0; rest[i] != '\0' && len < 4095; i++) {
-        if (rest[i] == '-') {
-            result[len++] = '/';
-        } else {
-            result[len++] = rest[i];
+    n = strlen(tmp);
+    for (i = 0; rest[i] != '\0' && n + 1 < sizeof(tmp); i++) {
+        tmp[n++] = (rest[i] == '-') ? '/' : rest[i];
+    }
+    tmp[n] = '\0';
+    if (tmp[0] == '/' || aecf_path_is_absolute(tmp)) {
+        return strdup(tmp);
+    }
+    if (base_dir && base_dir[0]) {
+        snprintf(joined, sizeof(joined), "%s/%s", base_dir, tmp);
+        return strdup(joined);
+    }
+    return strdup(tmp);
+}
+
+char *aecf_translate_path(const char *raw_path) {
+    return aecf_translate_path_at(raw_path, NULL);
+}
+
+static void config_named_add(char ***names, char ***values, int *count, int *cap,
+                             const char *name, const char *value) {
+    int i;
+    for (i = 0; i < *count; i++) {
+        if (strcasecmp((*names)[i], name) == 0) {
+            fprintf(stderr, "[AECF] Error: duplicate declaration '%s'\n", name);
+            exit(1);
         }
     }
-    result[len] = '\0';
-    return result;
+    if (*count >= *cap) {
+        int next = *cap ? *cap * 2 : 8;
+        char **nn = (char **)realloc(*names, (size_t)next * sizeof(char *));
+        char **nv = (char **)realloc(*values, (size_t)next * sizeof(char *));
+        if (!nn || !nv) {
+            fprintf(stderr, "[FATAL] Out of memory extending AECF table\n");
+            exit(1);
+        }
+        *names = nn;
+        *values = nv;
+        *cap = next;
+    }
+    (*names)[*count] = strdup(name);
+    (*values)[*count] = strdup(value);
+    if (!(*names)[*count] || !(*values)[*count]) {
+        fprintf(stderr, "[FATAL] Out of memory storing AECF declaration\n");
+        exit(1);
+    }
+    (*count)++;
 }
 
 void aecf_config_init(AecfConfig *config) {
@@ -146,6 +203,8 @@ void aecf_config_init(AecfConfig *config) {
      * command line (or the documented default) can still win. */
     config->srv_privilege_level = -1;
     config->srv_mode_behavior = -1;
+    config->aecb_capacity = 0;
+    config->external_capacity = 0;
 }
 
 void aecf_config_destroy(AecfConfig *config) {
@@ -164,6 +223,19 @@ void aecf_config_destroy(AecfConfig *config) {
     free(config->srv_domain);
     free(config->srv_function);
     free(config->weave_blueprint);
+    free(config->config_dir);
+    for (int i = 0; i < config->aecb_count; i++) {
+        free(config->aecb_names[i]);
+        free(config->aecb_paths[i]);
+    }
+    free(config->aecb_names);
+    free(config->aecb_paths);
+    for (int i = 0; i < config->external_count; i++) {
+        free(config->external_names[i]);
+        free(config->external_urls[i]);
+    }
+    free(config->external_names);
+    free(config->external_urls);
 }
 
 static void process_key_value(SectionType current_section, const char *k, const char *v, AecfConfig *config, int line) {
@@ -190,14 +262,17 @@ static void process_key_value(SectionType current_section, const char *k, const 
 
     if (current_section == SEC_BASIC) {
         if (strcasecmp(k, "Version") == 0) {
+            free(config->version);
             config->version = strdup(v);
         } else if (strcasecmp(k, "Output") == 0) {
-            char *trans = aecf_translate_path(v);
+            char *trans = aecf_translate_path_at(v, config->config_dir);
+            free(config->output_file);
             config->output_file = trans ? trans : strdup(v);
         }
     } else if (current_section == SEC_PROJECT) {
         if (strcasecmp(k, "ico") == 0) {
-            char *trans = aecf_translate_path(v);
+            char *trans = aecf_translate_path_at(v, config->config_dir);
+            free(config->icon_path);
             config->icon_path = trans ? trans : strdup(v);
         }
     } else if (current_section == SEC_LIBRARY) {
@@ -206,12 +281,49 @@ static void process_key_value(SectionType current_section, const char *k, const 
                 config->use_lib = 1;
             }
         } else if (strcasecmp(k, "model") == 0) {
+            free(config->lib_model);
             config->lib_model = strdup(v);
         }
     } else if (current_section == SEC_WEAVE) {
         if (strcasecmp(k, "Blueprint") == 0) {
-            char *trans = aecf_translate_path(v);
+            char *trans = aecf_translate_path_at(v, config->config_dir);
+            free(config->weave_blueprint);
             config->weave_blueprint = trans ? trans : strdup(v);
+        }
+    } else if (current_section == SEC_AECB) {
+        char *trans = aecf_translate_path_at(v, config->config_dir);
+        char *path = trans ? trans : strdup(v);
+        if (!path) {
+            fprintf(stderr, "[FATAL] Out of memory storing [AECB] entry\n");
+            exit(1);
+        }
+        {
+            FILE *probe = fopen(path, "rb");
+            if (!probe) {
+                fprintf(stderr, "[AECF] Error: [AECB] '%s' points to unreadable file '%s'\n",
+                        k, path);
+                free(path);
+                exit(1);
+            }
+            fclose(probe);
+        }
+        config_named_add(&config->aecb_names, &config->aecb_paths,
+                         &config->aecb_count, &config->aecb_capacity, k, path);
+        free(path);
+    } else if (current_section == SEC_EXTERNAL) {
+        if (aecf_path_is_url(v)) {
+            config_named_add(&config->external_names, &config->external_urls,
+                             &config->external_count, &config->external_capacity, k, v);
+        } else {
+            char *trans = aecf_translate_path_at(v, config->config_dir);
+            char *path = trans ? trans : strdup(v);
+            if (!path) {
+                fprintf(stderr, "[FATAL] Out of memory storing [External] entry\n");
+                exit(1);
+            }
+            config_named_add(&config->external_names, &config->external_urls,
+                             &config->external_count, &config->external_capacity, k, path);
+            free(path);
         }
     } else if (current_section == SEC_EXPAND) {
         if (strcasecmp(k, "isa") == 0) config->isa = strdup(v);
@@ -234,7 +346,38 @@ static void process_key_value(SectionType current_section, const char *k, const 
 }
 
 int aecf_parse_file(const char *filename, AecfConfig *config) {
-    FILE *f = fopen(filename, "r");
+    FILE *f;
+    {
+        char resolved[4096];
+        char dirbuf[4096];
+#ifdef _WIN32
+        if (_fullpath(resolved, filename, sizeof(resolved))) {
+            snprintf(dirbuf, sizeof(dirbuf), "%s", resolved);
+        } else {
+            snprintf(dirbuf, sizeof(dirbuf), "%s", filename);
+        }
+#else
+        if (realpath(filename, resolved)) {
+            snprintf(dirbuf, sizeof(dirbuf), "%s", resolved);
+        } else {
+            snprintf(dirbuf, sizeof(dirbuf), "%s", filename);
+        }
+#endif
+        {
+            char *slash = strrchr(dirbuf, '/');
+            char *backslash = strrchr(dirbuf, '\\');
+            if (backslash && (!slash || backslash > slash)) slash = backslash;
+            if (slash) {
+                if (slash == dirbuf) dirbuf[1] = '\0';
+                else *slash = '\0';
+            } else {
+                snprintf(dirbuf, sizeof(dirbuf), ".");
+            }
+        }
+        free(config->config_dir);
+        config->config_dir = strdup(dirbuf);
+    }
+    f = fopen(filename, "r");
     if (!f) {
         fprintf(stderr, "[AECF] Error: Cannot open config file '%s'\n", filename);
         return -1;
@@ -307,6 +450,8 @@ int aecf_parse_file(const char *filename, AecfConfig *config) {
             else if (strcasecmp(sec_name, "Expand") == 0) current_section = SEC_EXPAND;
             else if (strcasecmp(sec_name, "Weave") == 0) current_section = SEC_WEAVE;
             else if (strcasecmp(sec_name, "Library") == 0) current_section = SEC_LIBRARY;
+            else if (strcasecmp(sec_name, "AECB") == 0) current_section = SEC_AECB;
+            else if (strcasecmp(sec_name, "External") == 0) current_section = SEC_EXTERNAL;
             else {
                 fprintf(stderr, "[AECF] Warning: Unknown section '%s' at line %d\n", sec_name, line_num);
                 current_section = SEC_NONE;
@@ -336,7 +481,7 @@ int aecf_parse_file(const char *filename, AecfConfig *config) {
         if (in_block) {
             if (current_section == SEC_PROJECT && strcasecmp(block_name, "file") == 0) {
                 /* Project/file 块下每一行都是一个文件路径 */
-                char *trans = aecf_translate_path(tline);
+                char *trans = aecf_translate_path_at(tline, config->config_dir);
                 char *final_path = trans ? trans : strdup(tline);
                 if (final_path) {
                     if (config->input_count >= config->input_capacity) {

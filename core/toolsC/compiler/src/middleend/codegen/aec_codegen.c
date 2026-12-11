@@ -1835,8 +1835,17 @@ typedef struct {
 typedef struct {
     char *name;      /* Aethelium declaration name */
     char *symbol;    /* C symbol without ABI prefix */
-    char *dylib;     /* logical dylib name, usually "System" */
+    char *dylib;     /* logical library name, usually "System" */
+    int mode;        /* 1 dynamic, 2 static */
+    int platform;    /* 1 Darwin, 2 Windows, 0 any */
 } McExternDecl;
+
+typedef struct {
+    uint32_t code_offset;
+    uint32_t rel_width;
+    uint32_t library_index;
+    uint64_t symbol_offset;
+} McStaticCall;
 
 typedef struct {
     uint64_t code_off;
@@ -1874,6 +1883,18 @@ struct CodegenRuntime {
     CodegenImport *imports;
     size_t import_count;
     size_t import_cap;
+
+    CodegenHostLibrary *libraries;
+    size_t library_count;
+    size_t library_cap;
+
+    CodegenPeImportCall *pe_imports;
+    size_t pe_import_count;
+    size_t pe_import_cap;
+
+    McStaticCall *static_calls;
+    size_t static_call_count;
+    size_t static_call_cap;
 };
 
 static void codegen_runtime_free(CodegenRuntime *rt) {
@@ -1898,6 +1919,26 @@ static void codegen_runtime_free(CodegenRuntime *rt) {
         free((void *)rt->imports[i].dylib);
     }
     free(rt->imports);
+    for (i = 0; i < rt->library_count; i++) {
+        size_t j;
+        free((void *)rt->libraries[i].logical);
+        free((void *)rt->libraries[i].path);
+        free((void *)rt->libraries[i].dll_name);
+        free(rt->libraries[i].blob);
+        for (j = 0; j < rt->libraries[i].export_count; j++) {
+            free((void *)rt->libraries[i].exports[j].library);
+            free((void *)rt->libraries[i].exports[j].name);
+            free((void *)rt->libraries[i].exports[j].symbol);
+        }
+        free(rt->libraries[i].exports);
+    }
+    free(rt->libraries);
+    for (i = 0; i < rt->pe_import_count; i++) {
+        free((void *)rt->pe_imports[i].dll);
+        free((void *)rt->pe_imports[i].symbol);
+    }
+    free(rt->pe_imports);
+    free(rt->static_calls);
     free(rt);
 }
 
@@ -1955,6 +1996,292 @@ static int codegen_runtime_add_import(CodegenRuntime *rt, const char *symbol,
     return 0;
 }
 
+
+static CodegenHostLibrary *codegen_runtime_find_library(CodegenRuntime *rt,
+                                                        const char *name) {
+    size_t i;
+    if (!rt || !name) return NULL;
+    for (i = 0; i < rt->library_count; i++) {
+        if (rt->libraries[i].logical &&
+            strcasecmp(rt->libraries[i].logical, name) == 0) {
+            return &rt->libraries[i];
+        }
+    }
+    return NULL;
+}
+
+static CodegenHostExport *codegen_library_find_export(CodegenHostLibrary *lib,
+                                                      const char *name) {
+    size_t i;
+    char prefixed[512];
+    const char *alt = NULL;
+    if (!lib || !name) return NULL;
+    if (name[0] == '_') {
+        alt = name + 1;
+    } else if (strlen(name) + 1 < sizeof(prefixed)) {
+        prefixed[0] = '_';
+        strcpy(prefixed + 1, name);
+        alt = prefixed;
+    }
+    for (i = 0; i < lib->export_count; i++) {
+        if (lib->exports[i].name && strcasecmp(lib->exports[i].name, name) == 0) return &lib->exports[i];
+        if (lib->exports[i].symbol && strcmp(lib->exports[i].symbol, name) == 0) return &lib->exports[i];
+        if (alt && lib->exports[i].name && strcasecmp(lib->exports[i].name, alt) == 0) return &lib->exports[i];
+        if (alt && lib->exports[i].symbol && strcmp(lib->exports[i].symbol, alt) == 0) return &lib->exports[i];
+    }
+    return NULL;
+}
+
+static int codegen_runtime_add_pe_import(CodegenRuntime *rt, uint32_t code_off,
+                                         const char *dll, const char *symbol) {
+    CodegenPeImportCall *grown;
+    CodegenPeImportCall *c;
+    size_t i;
+    if (!rt || !dll || !symbol) return -1;
+    for (i = 0; i < rt->pe_import_count; i++) {
+        if (rt->pe_imports[i].code_offset == code_off) return 0;
+    }
+    if (rt->pe_import_count >= rt->pe_import_cap) {
+        size_t cap = rt->pe_import_cap ? rt->pe_import_cap * 2 : 16;
+        grown = (CodegenPeImportCall *)realloc(rt->pe_imports, cap * sizeof(*grown));
+        if (!grown) return -1;
+        rt->pe_imports = grown;
+        rt->pe_import_cap = cap;
+    }
+    c = &rt->pe_imports[rt->pe_import_count++];
+    c->code_offset = code_off;
+    c->dll = strdup(dll);
+    c->symbol = strdup(symbol);
+    if (!c->dll || !c->symbol) return -1;
+    return 0;
+}
+
+static int codegen_runtime_add_static_call(CodegenRuntime *rt, uint32_t code_off,
+                                           uint32_t rel_width, uint32_t library_index,
+                                           uint64_t symbol_offset) {
+    McStaticCall *grown;
+    McStaticCall *c;
+    if (!rt) return -1;
+    if (rt->static_call_count >= rt->static_call_cap) {
+        size_t cap = rt->static_call_cap ? rt->static_call_cap * 2 : 16;
+        grown = (McStaticCall *)realloc(rt->static_calls, cap * sizeof(*grown));
+        if (!grown) return -1;
+        rt->static_calls = grown;
+        rt->static_call_cap = cap;
+    }
+    c = &rt->static_calls[rt->static_call_count++];
+    c->code_offset = code_off;
+    c->rel_width = rel_width;
+    c->library_index = library_index;
+    c->symbol_offset = symbol_offset;
+    return 0;
+}
+
+int codegen_register_host_library(CodeGenerator *gen, const char *logical,
+                                  const char *path, int kind, int platform,
+                                  const char *dll_name) {
+    CodegenRuntime *rt;
+    CodegenHostLibrary *lib;
+    if (!gen || !gen->runtime || !logical || !path) return -1;
+    rt = gen->runtime;
+    if (codegen_runtime_find_library(rt, logical)) return 0;
+    if (rt->library_count >= rt->library_cap) {
+        size_t cap = rt->library_cap ? rt->library_cap * 2 : 8;
+        CodegenHostLibrary *nl = (CodegenHostLibrary *)realloc(rt->libraries, cap * sizeof(*nl));
+        if (!nl) return -1;
+        rt->libraries = nl;
+        rt->library_cap = cap;
+    }
+    lib = &rt->libraries[rt->library_count];
+    memset(lib, 0, sizeof(*lib));
+    lib->logical = strdup(logical);
+    lib->path = strdup(path);
+    lib->dll_name = strdup(dll_name ? dll_name : path);
+    lib->kind = kind;
+    lib->platform = platform;
+    if (!lib->logical || !lib->path || !lib->dll_name) return -1;
+    rt->library_count++;
+    return 0;
+}
+
+int codegen_register_host_export(CodeGenerator *gen, const char *library,
+                                 const char *name, const char *symbol,
+                                 uint64_t offset, int has_offset) {
+    CodegenRuntime *rt;
+    CodegenHostLibrary *lib;
+    CodegenHostExport *ex;
+    if (!gen || !gen->runtime || !library || !name) return -1;
+    rt = gen->runtime;
+    lib = codegen_runtime_find_library(rt, library);
+    if (!lib) return -1;
+    if (lib->export_count >= lib->export_capacity) {
+        size_t cap = lib->export_capacity ? lib->export_capacity * 2 : 8;
+        CodegenHostExport *ne = (CodegenHostExport *)realloc(lib->exports, cap * sizeof(*ne));
+        if (!ne) return -1;
+        lib->exports = ne;
+        lib->export_capacity = cap;
+    }
+    ex = &lib->exports[lib->export_count];
+    memset(ex, 0, sizeof(*ex));
+    ex->library = strdup(library);
+    ex->name = strdup(name);
+    ex->symbol = symbol ? strdup(symbol) : NULL;
+    ex->offset = offset;
+    ex->has_offset = has_offset;
+    lib->export_count++;
+    return 0;
+}
+
+int codegen_register_static_blob(CodeGenerator *gen, const char *library,
+                                 const uint8_t *data, size_t size) {
+    CodegenRuntime *rt;
+    CodegenHostLibrary *lib;
+    if (!gen || !gen->runtime || !library || !data) return -1;
+    rt = gen->runtime;
+    lib = codegen_runtime_find_library(rt, library);
+    if (!lib) return -1;
+    free(lib->blob);
+    lib->blob = (uint8_t *)malloc(size ? size : 1);
+    if (!lib->blob) return -1;
+    if (size) memcpy(lib->blob, data, size);
+    lib->blob_size = size;
+    return 0;
+}
+
+
+static void mc_write_u32le_at(uint8_t *data, size_t size, size_t off, uint32_t v) {
+    if (!data || off + 4 > size) return;
+    data[off + 0] = (uint8_t)(v & 0xFF);
+    data[off + 1] = (uint8_t)((v >> 8) & 0xFF);
+    data[off + 2] = (uint8_t)((v >> 16) & 0xFF);
+    data[off + 3] = (uint8_t)((v >> 24) & 0xFF);
+}
+
+int codegen_blend_static_blobs(CodeGenerator *gen, const uint8_t *code, size_t code_size,
+                               uint8_t **out_data, size_t *out_size,
+                               char *err, size_t err_size) {
+    CodegenRuntime *rt;
+    size_t *offsets = NULL;
+    size_t total, i;
+    uint8_t *out = NULL;
+    if (err && err_size) err[0] = '\0';
+    if (!gen || !gen->runtime || !code || !out_data || !out_size) return -1;
+    rt = gen->runtime;
+    {
+        size_t si;
+        int has_static = 0;
+        for (si = 0; si < rt->library_count; si++) {
+            if (rt->libraries[si].kind == 2) { has_static = 1; break; }
+        }
+        if (!has_static) {
+            *out_data = NULL;
+            *out_size = 0;
+            return 0;
+        }
+    }
+    offsets = (size_t *)calloc(rt->library_count, sizeof(size_t));
+    if (!offsets) return -1;
+    total = code_size;
+    for (i = 0; i < rt->library_count; i++) {
+        CodegenHostLibrary *lib = &rt->libraries[i];
+        if (lib->kind != 2) continue;
+        if (!lib->blob || lib->blob_size == 0) {
+            if (err) snprintf(err, err_size, "static library '%s' has no blob bytes",
+                              lib->logical ? lib->logical : "?");
+            free(offsets);
+            return -1;
+        }
+        total = (total + 15u) & ~(size_t)15u;
+        offsets[i] = total;
+        total += lib->blob_size;
+    }
+    if (total > 64u * 1024u * 1024u) {
+        if (err) snprintf(err, err_size, "static blobs exceed the 64 MiB image limit");
+        free(offsets);
+        return -1;
+    }
+    out = (uint8_t *)calloc(1, total ? total : 1);
+    if (!out) { free(offsets); return -1; }
+    memcpy(out, code, code_size);
+    for (i = 0; i < rt->library_count; i++) {
+        CodegenHostLibrary *lib = &rt->libraries[i];
+        if (lib->kind != 2 || !lib->blob) continue;
+        memcpy(out + offsets[i], lib->blob, lib->blob_size);
+    }
+    for (i = 0; i < rt->static_call_count; i++) {
+        McStaticCall *c = &rt->static_calls[i];
+        CodegenHostLibrary *lib;
+        int64_t target;
+        if (c->library_index >= rt->library_count) {
+            if (err) snprintf(err, err_size, "static call references an unknown library");
+            free(offsets); free(out); return -1;
+        }
+        lib = &rt->libraries[c->library_index];
+        if (lib->kind != 2 || !lib->blob) {
+            if (err) snprintf(err, err_size, "static call references '%s', which is not a static blob",
+                              lib->logical ? lib->logical : "?");
+            free(offsets); free(out); return -1;
+        }
+        target = (int64_t)offsets[c->library_index] + (int64_t)c->symbol_offset;
+        if ((size_t)c->code_offset + 4 > total) {
+            if (err) snprintf(err, err_size, "static call site is outside ActFlow");
+            free(offsets); free(out); return -1;
+        }
+        if (c->rel_width == 26) {
+            int64_t disp = target - (int64_t)c->code_offset;
+            int64_t imm;
+            if (disp & 3) {
+                if (err) snprintf(err, err_size, "static call to unaligned AArch64 address");
+                free(offsets); free(out); return -1;
+            }
+            imm = disp >> 2;
+            if (imm < -(1 << 25) || imm >= (1 << 25)) {
+                if (err) snprintf(err, err_size, "static call is out of AArch64 BL range");
+                free(offsets); free(out); return -1;
+            }
+            mc_write_u32le_at(out, total, c->code_offset,
+                              (uint32_t)(0x94000000u | ((uint32_t)imm & 0x03FFFFFFu)));
+        } else if (c->rel_width == 4) {
+            int64_t disp = target - (int64_t)(c->code_offset + 4);
+            if (disp < INT32_MIN || disp > INT32_MAX) {
+                if (err) snprintf(err, err_size, "static call is out of x86-64 rel32 range");
+                free(offsets); free(out); return -1;
+            }
+            mc_write_u32le_at(out, total, c->code_offset, (uint32_t)(int32_t)disp);
+        } else {
+            if (err) snprintf(err, err_size, "unsupported static call width %u", c->rel_width);
+            free(offsets); free(out); return -1;
+        }
+    }
+    free(offsets);
+    *out_data = out;
+    *out_size = total;
+    return 0;
+}
+
+const CodegenHostLibrary *codegen_host_libraries(CodeGenerator *gen, size_t *count) {
+    if (count) *count = 0;
+    if (!gen || !gen->runtime) return NULL;
+    if (count) *count = gen->runtime->library_count;
+    return gen->runtime->libraries;
+}
+
+int codegen_has_static_libraries(CodeGenerator *gen) {
+    size_t i;
+    if (!gen || !gen->runtime) return 0;
+    for (i = 0; i < gen->runtime->library_count; i++) {
+        if (gen->runtime->libraries[i].kind == 2) return 1;
+    }
+    return 0;
+}
+
+const CodegenPeImportCall *codegen_pe_import_calls(CodeGenerator *gen, size_t *count) {
+    if (count) *count = 0;
+    if (!gen || !gen->runtime) return NULL;
+    if (count) *count = gen->runtime->pe_import_count;
+    return gen->runtime->pe_imports;
+}
+
 static McExternDecl *codegen_runtime_find_extern(CodegenRuntime *rt, const char *name) {
     size_t i;
     if (!rt || !name) return NULL;
@@ -1967,7 +2294,8 @@ static McExternDecl *codegen_runtime_find_extern(CodegenRuntime *rt, const char 
 }
 
 static int codegen_runtime_add_extern(CodegenRuntime *rt, const char *name,
-                                      const char *symbol, const char *dylib) {
+                                      const char *symbol, const char *dylib,
+                                      int mode, int platform) {
     McExternDecl *grown;
     McExternDecl *e;
     if (!rt || !name || !symbol || !dylib) return -1;
@@ -1984,6 +2312,8 @@ static int codegen_runtime_add_extern(CodegenRuntime *rt, const char *name,
     e->name = strdup(name);
     e->symbol = strdup(symbol);
     e->dylib = strdup(dylib);
+    e->mode = mode;
+    e->platform = platform;
     if (!e->name || !e->symbol || !e->dylib) {
         free(e->name); free(e->symbol); free(e->dylib);
         return -1;
@@ -2037,17 +2367,54 @@ static int codegen_runtime_add_zone_fixup(CodegenRuntime *rt, uint64_t code_off,
     return 0;
 }
 
-/* Parse @link(dylib: \System, symbol: \write) into its two fields. */
+/* Copy an @link value, removing one layer of quotes.  Binary symbols often
+ * contain `_`, which is forbidden in Aethelium identifiers; quoting the symbol
+ * keeps the lexer out of the way without weakening the language rule. */
+static void mc_link_copy_value(char *dst, size_t dst_size,
+                               const char *v0, const char *v1) {
+    while (v0 < v1 && isspace((unsigned char)*v0)) v0++;
+    while (v1 > v0 && isspace((unsigned char)v1[-1])) v1--;
+    if (v1 - v0 >= 2 && ((v0[0] == '"' && v1[-1] == '"') ||
+                         (v0[0] == '\'' && v1[-1] == '\''))) {
+        v0++;
+        v1--;
+    }
+    {
+        size_t n = (size_t)(v1 - v0);
+        if (n >= dst_size) n = dst_size - 1;
+        memcpy(dst, v0, n);
+        dst[n] = '\0';
+    }
+}
+
+/* Parse @link(dylib: \System, symbol: \write) into its fields.
+ *
+ * Accepted keys:
+ *   dylib:   Darwin logical dylib / install name
+ *   dll:     Windows loader name (user32 / user32.dll)
+ *   library: platform-neutral logical library
+ *   static:  static-library logical name (the blob is appended to ActFlow)
+ *   symbol:  binary symbol
+ */
 static int mc_parse_link_attribute(const char *attr, char *dylib, size_t dylib_size,
-                                   char *symbol, size_t symbol_size) {
+                                   char *symbol, size_t symbol_size,
+                                   int *out_mode, int *out_platform) {
     const char *open;
     const char *p;
+    char logical[128];
+    int mode = 1;
+    int platform = 0;
     if (!attr || !dylib || !symbol || dylib_size == 0 || symbol_size == 0) return -1;
     if (strncasecmp(attr, "@link", 5) != 0) return -1;
     dylib[0] = '\0';
     symbol[0] = '\0';
+    logical[0] = '\0';
     open = strchr(attr, '(');
-    if (!open) return 0; /* @link with no arguments: defaults apply */
+    if (!open) {
+        if (out_mode) *out_mode = mode;
+        if (out_platform) *out_platform = platform;
+        return 0;
+    }
     p = open + 1;
     while (*p && *p != ')') {
         const char *comma = strchr(p, ',');
@@ -2075,19 +2442,27 @@ static int mc_parse_link_attribute(const char *attr, char *dylib, size_t dylib_s
             if (v0 < v1 && *v0 == '\\') v0++;
             while (v0 < v1 && isspace((unsigned char)*v0)) v0++;
             if (strcasecmp(key, "dylib") == 0) {
-                size_t n = (size_t)(v1 - v0);
-                if (n >= dylib_size) n = dylib_size - 1;
-                memcpy(dylib, v0, n);
-                dylib[n] = '\0';
+                mc_link_copy_value(dylib, dylib_size, v0, v1);
+                platform = 1;
+            } else if (strcasecmp(key, "dll") == 0) {
+                mc_link_copy_value(dylib, dylib_size, v0, v1);
+                platform = 2;
+            } else if (strcasecmp(key, "library") == 0) {
+                mc_link_copy_value(dylib, dylib_size, v0, v1);
+            } else if (strcasecmp(key, "static") == 0) {
+                mc_link_copy_value(logical, sizeof(logical), v0, v1);
+                mode = 2;
             } else if (strcasecmp(key, "symbol") == 0) {
-                size_t n = (size_t)(v1 - v0);
-                if (n >= symbol_size) n = symbol_size - 1;
-                memcpy(symbol, v0, n);
-                symbol[n] = '\0';
+                mc_link_copy_value(symbol, symbol_size, v0, v1);
             }
         }
         p = comma ? comma + 1 : end;
     }
+    if (mode == 2 && logical[0]) {
+        snprintf(dylib, dylib_size, "%s", logical);
+    }
+    if (out_mode) *out_mode = mode;
+    if (out_platform) *out_platform = platform;
     return 0;
 }
 
@@ -2099,6 +2474,8 @@ static int codegen_collect_externs(CodeGenerator *gen, ASTNode *ast) {
         const char *name;
         char dylib[128];
         char symbol[AETHEL_ABI_SYMBOL_MAX];
+        int mode = 1;
+        int platform = 0;
         int a;
         if (!decl || decl->type != AST_FUNC_DECL || !decl->data.func_decl.is_extern) continue;
         name = decl->data.func_decl.name;
@@ -2110,15 +2487,20 @@ static int codegen_collect_externs(CodeGenerator *gen, ASTNode *ast) {
                 strncasecmp(decl->data.func_decl.attributes[a], "@link", 5) == 0) {
                 char parsed_dylib[128];
                 char parsed_symbol[AETHEL_ABI_SYMBOL_MAX];
+                int parsed_mode = 1;
+                int parsed_platform = 0;
                 if (mc_parse_link_attribute(decl->data.func_decl.attributes[a],
                                             parsed_dylib, sizeof(parsed_dylib),
-                                            parsed_symbol, sizeof(parsed_symbol)) == 0) {
+                                            parsed_symbol, sizeof(parsed_symbol),
+                                            &parsed_mode, &parsed_platform) == 0) {
                     if (parsed_dylib[0]) snprintf(dylib, sizeof(dylib), "%s", parsed_dylib);
                     if (parsed_symbol[0]) snprintf(symbol, sizeof(symbol), "%s", parsed_symbol);
+                    mode = parsed_mode;
+                    platform = parsed_platform;
                 }
             }
         }
-        if (codegen_runtime_add_extern(gen->runtime, name, symbol, dylib) != 0) {
+        if (codegen_runtime_add_extern(gen->runtime, name, symbol, dylib, mode, platform) != 0) {
             snprintf(gen->error, sizeof(gen->error), "out of memory collecting extern '%s'", name);
             return -1;
         }
@@ -16298,6 +16680,108 @@ static int mc_resolve_calls(McCtx *ctx) {
              * 保留例外：EXE/WSYS 这类宿主目标确实存在由链接器/加载器解析的
              * 外部符号，故仍然登记外部重定位。
              */
+            {
+                McExternDecl *ext = codegen_runtime_find_extern(ctx->runtime, target_name);
+                if (ext) {
+                    CodegenHostLibrary *lib = codegen_runtime_find_library(ctx->runtime, ext->dylib);
+                    if (ext->mode == 2 || (lib && lib->kind == 2)) {
+                        CodegenHostExport *ex;
+                        if (lib && lib->kind == 2 && ext->mode != 2) {
+                            mc_error(ctx, NULL,
+                                     "library '%s' is static; declare the call with "
+                                     "`@link(static: \\%s, symbol: ...)`",
+                                     ext->dylib, ext->dylib);
+                            return -1;
+                        }
+                        size_t lib_index;
+                        if (!lib) {
+                            mc_error(ctx, NULL,
+                                     "static symbol '%s' uses library '%s', but no `use` declaration "
+                                     "registered that AECB static contract",
+                                     target_name, ext->dylib);
+                            return -1;
+                        }
+                        ex = codegen_library_find_export(lib, ext->symbol ? ext->symbol : ext->name);
+                        if (!ex || !ex->has_offset) {
+                            mc_error(ctx, NULL,
+                                     "static symbol '%s' has no [StaticOffset/%s/%s] in its AECB",
+                                     target_name, lib->logical ? lib->logical : "?", target_name);
+                            return -1;
+                        }
+                        lib_index = (size_t)(lib - ctx->runtime->libraries);
+                        if (codegen_runtime_add_static_call(ctx->runtime, (uint32_t)rel_off,
+                                                            (uint32_t)rel_width,
+                                                            (uint32_t)lib_index,
+                                                            ex->offset) != 0) {
+                            mc_error(ctx, NULL, "out of memory recording static call to '%s'", target_name);
+                            return -1;
+                        }
+                        continue;
+                    }
+                    if (lib && lib->kind == 1) {
+                        if (ext->mode == 2) {
+                            mc_error(ctx, NULL,
+                                     "library '%s' is dynamic; use `@link(dylib: ...)` or "
+                                     "`@link(dll: ...)`, not static",
+                                     ext->dylib);
+                            return -1;
+                        }
+                        if (ctx->target_format == MC_TF_MACOS) {
+                            if (codegen_runtime_add_call(ctx->runtime, (uint32_t)rel_off,
+                                                         (uint32_t)rel_width,
+                                                         ext->symbol, ext->dylib) != 0) {
+                                mc_error(ctx, NULL, "out of memory recording host call to '%s'", target_name);
+                                return -1;
+                            }
+                            continue;
+                        }
+                        if (ctx->target_format == FORMAT_EXE || ctx->target_format == FORMAT_WSYS) {
+                            if (rel_width != 4 || rel_off == 0 || ctx->code.data == NULL ||
+                                ctx->code.data[rel_off - 1] != 0xE8) {
+                                mc_error(ctx, NULL,
+                                         "PE import call '%s' is not a 6-byte x86-64 call site",
+                                         target_name);
+                                return -1;
+                            }
+                            /* E8 rel32 -> FF 15 rel32: call qword ptr [rip+disp32].
+                             * The PE weaver fills disp32 with the final IAT RVA. */
+                            ctx->code.data[rel_off - 1] = 0xFF;
+                            ctx->code.data[rel_off] = 0x15;
+                            if (codegen_runtime_add_pe_import(ctx->runtime, (uint32_t)(rel_off - 1),
+                                                              lib->dll_name ? lib->dll_name : ext->dylib,
+                                                              ext->symbol) != 0) {
+                                mc_error(ctx, NULL, "out of memory recording PE import '%s'", target_name);
+                                return -1;
+                            }
+                            continue;
+                        }
+                        if (ctx->target_format == MC_TF_AECB) {
+                            mc_error(ctx, NULL,
+                                     "AECB image calls dynamic symbol '%s'; use a [Static] blob "
+                                     "or target --format macos/--format exe",
+                                     target_name);
+                            return -1;
+                        }
+                    }
+                    if (ctx->target_format == MC_TF_MACOS) {
+                        /* ABI-owned runtime libraries (System) need no `use`. */
+                        if (codegen_runtime_add_call(ctx->runtime, (uint32_t)rel_off,
+                                                     (uint32_t)rel_width,
+                                                     ext->symbol, ext->dylib) != 0) {
+                            mc_error(ctx, NULL, "out of memory recording host call to '%s'", target_name);
+                            return -1;
+                        }
+                        continue;
+                    }
+                    if (ctx->target_format == FORMAT_EXE || ctx->target_format == FORMAT_WSYS) {
+                        mc_error(ctx, NULL,
+                                 "Windows extern '%s' is not bound: add `use \"%s\"` with an "
+                                 "AECB [Dll/%s] declaration, or use an explicit @link(dll: ...)",
+                                 target_name, ext->dylib ? ext->dylib : "?", ext->dylib ? ext->dylib : "?");
+                        return -1;
+                    }
+                }
+            }
             if (ctx->target_format == MC_TF_AECB) {
                 mc_error(ctx, NULL,
                          "AECB image calls undefined symbol '%s'; external host imports "

@@ -276,6 +276,11 @@ int EXE_Weaver_Finalize(EXE_Binary_Weaver_Context *ctx,
                         uint32_t *out_size);
 int EXE_Weaver_WriteToFile(EXE_Binary_Weaver_Context *ctx,
                            const char *output_path);
+int EXE_Weaver_GetImportIatRva(const EXE_Binary_Weaver_Context *ctx,
+                               const char *dll_name,
+                               const char *function_name,
+                               uint32_t *out_iat_rva);
+
 int EXE_Weaver_AddImport(EXE_Binary_Weaver_Context *ctx,
                          const char *dll_name,
                          const char *function_name,

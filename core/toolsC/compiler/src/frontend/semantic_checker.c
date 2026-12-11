@@ -195,6 +195,35 @@ static int classify_import(const char *module, int is_rimport, SemanticImportKin
         return 1;
     }
 
+    /*
+     * Project imports: `CORE\<module>` for the installed core library and
+     * `<alias>` / `<alias>\<module>` for packages declared in config.aecf.
+     * `.` is never a separator; `/` is a Unix path and stays forbidden.
+     * Resolution (which manifest owns the name) is the driver's job, not the
+     * semantic checker's.
+     */
+    {
+        int saw_sep = 0;
+        int segment_len = 0;
+        for (i = 0; module[i] != '\0'; i++) {
+            char c = module[i];
+            if (c == '\\') {
+                if (segment_len == 0) return 0;
+                saw_sep = 1;
+                segment_len = 0;
+                continue;
+            }
+            if (c == '/' || c == '.' || c == '>' || c == ':' || c == '[' || c == ']') return 0;
+            if (!(isalnum((unsigned char)c) || c == '-' || c == '_')) return 0;
+            segment_len++;
+        }
+        if (segment_len == 0) return 0;
+        if (saw_sep || (!gt_count && !dash_count)) {
+            *kind = SEM_IMPORT_PATH;
+            return 1;
+        }
+    }
+
     for (i = 0; module[i] != '\0'; i++) {
         if (module[i] == '>') gt_count++;
         else if (module[i] == '-') dash_count++;
@@ -268,7 +297,7 @@ static void analyze_import(const ASTNode *node, SemanticContext *ctx) {
 
     if (!classify_import(module, node->data.import_stmt.is_rimport, &kind)) {
         set_error(ctx,
-                  "Invalid import syntax '%s' at line %d. Allowed: [intent:xx], dir>file>symbol, dir-sub-file, dir/branch",
+                  "Invalid import syntax '%s' at line %d. Allowed: CORE\\<module>, <package-alias>, or <package-alias>\\<module>",
                   module ? module : "",
                   node->line);
         return;

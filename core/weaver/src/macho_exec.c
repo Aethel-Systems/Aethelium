@@ -240,6 +240,20 @@ static int find_import(const MachoImport *imp, uint32_t count, const char *sym,
     return -1;
 }
 
+static const CodegenHostLibrary *find_host_library(CodeGenerator *gen, const char *name) {
+    size_t n = 0, i;
+    const CodegenHostLibrary *libs;
+    if (!gen || !name) return NULL;
+    libs = codegen_host_libraries(gen, &n);
+    for (i = 0; i < n; i++) {
+        if (libs[i].logical && strcmp(libs[i].logical, name) == 0 &&
+            libs[i].kind == 1 && libs[i].platform != 2) {
+            return &libs[i];
+        }
+    }
+    return NULL;
+}
+
 static void put_section(Mb *cmds, const char *sect, const char *seg,
                         uint64_t addr, uint64_t size, uint32_t offset,
                         uint32_t align_pow, uint32_t flags,
@@ -427,6 +441,20 @@ int macho_exec_emit(CodeGenerator *gen,
             goto cleanup;
         }
     }
+    {
+        size_t hn = 0, hi;
+        const CodegenHostLibrary *libs = codegen_host_libraries(gen, &hn);
+        for (hi = 0; hi < hn; hi++) {
+            if (libs[hi].kind != 1) continue;
+            if (libs[hi].platform != 0 && libs[hi].platform != 1) continue;
+            if (!libs[hi].logical || !libs[hi].path) continue;
+            if (find_dylib(dylibs, dylib_count, libs[hi].logical) >= 0) continue;
+            if (add_dylib(dylibs, &dylib_count, libs[hi].logical, libs[hi].path) != 0) {
+                set_err(err, err_size, "macho: cannot record used dylib '%s'", libs[hi].logical);
+                goto cleanup;
+            }
+        }
+    }
 
     if (call_count > MACHO_MAX_IMPORTS) {
         set_err(err, err_size, "macho: %zu imports exceed the %u-import limit",
@@ -451,7 +479,8 @@ int macho_exec_emit(CodeGenerator *gen,
         }
         di = find_dylib(dylibs, dylib_count, dylib_name);
         if (di < 0) {
-            const char *path = aethel_abi_profile_dylib_path(abi, dylib_name);
+            const CodegenHostLibrary *host = find_host_library(gen, dylib_name);
+            const char *path = host ? host->path : aethel_abi_profile_dylib_path(abi, dylib_name);
             if (!path) {
                 if (dylib_name[0] == '/' || dylib_name[0] == '@') {
                     path = dylib_name;

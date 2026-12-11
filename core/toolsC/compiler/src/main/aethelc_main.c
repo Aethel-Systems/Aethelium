@@ -47,6 +47,7 @@
 #include "aec_parser.h"
 #include "semantic_checker.h"
 #include "../frontend/import_resolver.h"
+#include "../frontend/artifact_symbols.h"
 #include "../frontend/aecf_parser.h"
 #include "abi_profile.h"
 #include "../frontend/abi_table.h"
@@ -68,6 +69,7 @@
 #include "../formats/macho/macho_weaver.h"
 #include "macho_exec.h"
 #include "aecb.h"
+#include "sha256.h"
 #include "../formats/im4p/im4p_generator.h"
 #include "../middleend/builtin_print.h"
 #include <stdio.h>
@@ -83,9 +85,19 @@
 #endif
 #include <sys/stat.h>
 #ifdef _WIN32
+#include <windows.h>
+#include <direct.h>
 #include <io.h>
 #include <fcntl.h>
 #define strcasecmp _stricmp
+#define mkdir(path) _mkdir(path)
+#else
+#include <limits.h>
+#endif
+#include <errno.h>
+#include <strings.h>
+#ifdef __APPLE__
+#include <mach-o/dyld.h>
 #endif
 
 #define MAX_INPUT_FILES 128
@@ -242,54 +254,112 @@ static int file_is_readable(const char *path) {
     return path && access(path, R_OK) == 0;
 }
 
-/* AELibrary is the language's first-class core library.  Resolution is a
- * compiler mechanism; the library's own Library.aecf owns the target facts. */
-static int find_aelibrary_root(char *out, size_t out_size) {
-    const char *env = getenv("AELibraryPATH");
-    char cwd[1024];
-    char exe_dir[1024];
-    char candidate[2048];
-    char *slash;
+/* The executable's own location is the installation anchor.  The core library
+ * is always <install-root>/Library -- never a cwd guess and never an
+ * environment variable.  This is what makes the portable repository work
+ * after setup.sh/setup.bat has put the AELibrary checkout there. */
+static int aethel_executable_path(char *out, size_t out_size) {
     if (!out || out_size == 0) return -1;
-    if (!env || !env[0]) env = getenv("AELibraryPath");
-    if (env && env[0]) {
-        snprintf(candidate, sizeof(candidate), "%s/Library.aecf", env);
-        if (file_is_readable(candidate)) {
-            snprintf(out, out_size, "%s", env);
-            return 0;
+    out[0] = '\0';
+#ifdef _WIN32
+    {
+        DWORD n = GetModuleFileNameA(NULL, out, (DWORD)out_size);
+        if (n == 0 || n >= out_size) {
+            snprintf(out, out_size, "%s", g_argv0 ? g_argv0 : "aethelc.exe");
         }
+        return 0;
     }
-    if (getcwd(cwd, sizeof(cwd))) {
-        const char *rels[] = { "AELibrary", "../AELibrary", "../../AELibrary" };
+#elif defined(__APPLE__)
+    {
+        char raw[PATH_MAX];
+        uint32_t size = (uint32_t)sizeof(raw);
+        char resolved[PATH_MAX];
+        if (_NSGetExecutablePath(raw, &size) == 0 && realpath(raw, resolved)) {
+            snprintf(out, out_size, "%s", resolved);
+        } else if (g_argv0 && realpath(g_argv0, resolved)) {
+            snprintf(out, out_size, "%s", resolved);
+        } else {
+            snprintf(out, out_size, "%s", g_argv0 ? g_argv0 : "aethelc");
+        }
+        return 0;
+    }
+#else
+    {
+        char raw[4096];
+        ssize_t n = readlink("/proc/self/exe", raw, sizeof(raw) - 1);
+        if (n > 0) {
+            raw[n] = '\0';
+            snprintf(out, out_size, "%s", raw);
+        } else if (g_argv0 && realpath(g_argv0, raw)) {
+            snprintf(out, out_size, "%s", raw);
+        } else {
+            snprintf(out, out_size, "%s", g_argv0 ? g_argv0 : "aethelc");
+        }
+        return 0;
+    }
+#endif
+}
+
+static void path_parent_inplace(char *path) {
+    char *slash;
+    char *backslash;
+    if (!path || !path[0]) return;
+    slash = strrchr(path, '/');
+    backslash = strrchr(path, '\\');
+    if (backslash && (!slash || backslash > slash)) slash = backslash;
+    if (!slash) {
+        path[0] = '\0';
+        return;
+    }
+    if (slash == path) {
+        path[1] = '\0';
+        return;
+    }
+    *slash = '\0';
+}
+
+/* Locate the AELibrary root that belongs to this compiler installation.
+ * Search order is entirely installation-relative: the executable's directory,
+ * its parents (build/output -> build -> install root), and the conventional
+ * lib/share install prefixes. */
+static int find_aelibrary_root(char *out, size_t out_size) {
+    char exe[4096];
+    char dir[4096];
+    char candidate[8192];
+    int depth;
+    if (!out || out_size == 0) return -1;
+    out[0] = '\0';
+    if (aethel_executable_path(exe, sizeof(exe)) != 0 || !exe[0]) {
+        snprintf(exe, sizeof(exe), "%s", g_argv0 ? g_argv0 : "aethelc");
+    }
+    snprintf(dir, sizeof(dir), "%s", exe);
+    path_parent_inplace(dir);
+
+    for (depth = 0; depth < 6 && dir[0]; depth++) {
+        const char *suffixes[] = {
+            "/Library/Library.aecf",
+            "/lib/aethelium/Library/Library.aecf",
+            "/share/aethelium/Library/Library.aecf",
+            "/local/lib/aethelium/Library/Library.aecf"
+        };
         size_t i;
-        for (i = 0; i < sizeof(rels)/sizeof(rels[0]); i++) {
-            snprintf(candidate, sizeof(candidate), "%s/%s/Library.aecf", cwd, rels[i]);
+        for (i = 0; i < sizeof(suffixes) / sizeof(suffixes[0]); i++) {
+            const char *suffix = suffixes[i];
+            size_t need = strlen(dir) + strlen(suffix) + 1;
+            if (need > sizeof(candidate)) continue;
+            snprintf(candidate, sizeof(candidate), "%s%s", dir, suffix);
             if (file_is_readable(candidate)) {
-                snprintf(out, out_size, "%s/%s", cwd, rels[i]);
+                char root_dir[4096];
+                snprintf(root_dir, sizeof(root_dir), "%s", candidate);
+                path_parent_inplace(root_dir);
+                snprintf(out, out_size, "%s", root_dir);
                 return 0;
             }
         }
-    }
-    snprintf(exe_dir, sizeof(exe_dir), "%s", g_argv0 ? g_argv0 : "");
-    slash = strrchr(exe_dir, '/');
-    if (slash) {
-        *slash = '\0';
-        {
-            const char *rels[] = { "../AELibrary", "../../AELibrary",
-                                   "../../../AELibrary", "../../../../AELibrary" };
-            size_t i;
-            for (i = 0; i < sizeof(rels)/sizeof(rels[0]); i++) {
-                snprintf(candidate, sizeof(candidate), "%s/%s/Library.aecf", exe_dir, rels[i]);
-                if (file_is_readable(candidate)) {
-                    snprintf(out, out_size, "%s/%s", exe_dir, rels[i]);
-                    return 0;
-                }
-            }
-        }
+        path_parent_inplace(dir);
     }
     return -1;
 }
-
 static int library_manifest_lookup(const char *root, const char *target,
                                    const char *key, char *out, size_t out_size) {
     char path[2048], line[1024];
@@ -343,6 +413,243 @@ static int library_manifest_lookup(const char *root, const char *target,
     }
     fclose(f);
     return -1;
+}
+
+
+/* ------------------------------------------------------------------------- */
+/* AECF / Library manifest module map                                         */
+/* ------------------------------------------------------------------------- */
+/*
+ * AELibrary is the core library and its Library.aecf owns the *logical* module
+ * names.  `CORE\String` never becomes a filesystem path by string surgery:
+ * CORE is only a prefix, and `String` is looked up here.
+ *
+ *   > [Module]
+ *   [String]: [Core/String.ae]
+ *
+ *   > [Target/Darwin]
+ *   [Module/IO/File]: [Darwin/Core/IO/File.ae]
+ *
+ * Target entries override global entries.  A third-party package uses the same
+ * [Module] / [Target/X] shape in its Package.aecf, so one resolver serves both.
+ */
+#define MANIFEST_MAX_MODULES 512
+
+typedef struct {
+    char name[256];
+    char path[2048];
+} ManifestModuleEntry;
+
+static char *manifest_trim(char *s) {
+    char *end;
+    if (!s) return s;
+    while (*s && isspace((unsigned char)*s)) s++;
+    if (!*s) return s;
+    end = s + strlen(s) - 1;
+    while (end > s && isspace((unsigned char)*end)) end--;
+    end[1] = '\0';
+    return s;
+}
+
+static void manifest_strip_comment(char *line) {
+    char *p;
+    if (!line) return;
+    for (p = line; (p = strstr(p, "//")) != NULL; p += 2) {
+        if (p == line || isspace((unsigned char)p[-1])) { *p = '\0'; return; }
+    }
+}
+
+static int manifest_bracket(const char *line, char *out, size_t out_size) {
+    const char *open = line;
+    const char *close;
+    size_t n;
+    if (!line || !out || out_size == 0) return -1;
+    while (*open && isspace((unsigned char)*open)) open++;
+    if (*open != '[') return -1;
+    close = strchr(open, ']');
+    if (!close) return -1;
+    n = (size_t)(close - open - 1);
+    if (n >= out_size) n = out_size - 1;
+    memcpy(out, open + 1, n);
+    out[n] = '\0';
+    {
+        char *t = manifest_trim(out);
+        if (t != out) memmove(out, t, strlen(t) + 1);
+    }
+    return 0;
+}
+
+/* Translate one AECF path value against a manifest directory.  `>` routing is
+ * the AethelOS spelling; raw paths are accepted for third-party manifests. */
+static int manifest_resolve_path(const char *raw, const char *base_dir,
+                                 char *out, size_t out_size) {
+    char tmp[4096];
+    char joined[4096];
+    const char *rest = NULL;
+    size_t i, n = 0;
+    if (!raw || !out || out_size == 0) return -1;
+    out[0] = '\0';
+    if (!strncmp(raw, ">:home-", 7)) {
+        const char *home = getenv("HOME");
+        if (!home) home = getenv("USERPROFILE");
+        if (!home) home = ".";
+        snprintf(tmp, sizeof(tmp), "%s/", home);
+        rest = raw + 7;
+    } else if (!strncmp(raw, ">|-", 3)) {
+        snprintf(tmp, sizeof(tmp), "/");
+        rest = raw + 3;
+    } else if (!strncmp(raw, ">:", 2)) {
+        tmp[0] = '\0';
+        rest = raw + 2;
+    } else {
+        snprintf(tmp, sizeof(tmp), "%s", raw);
+    }
+    if (rest) {
+        n = strlen(tmp);
+        for (i = 0; rest[i] && n + 1 < sizeof(tmp); i++) {
+            tmp[n++] = (rest[i] == '-') ? '/' : rest[i];
+        }
+        tmp[n] = '\0';
+    }
+    if (tmp[0] == '\0') return -1;
+    if (tmp[0] == '/' || (isalpha((unsigned char)tmp[0]) && tmp[1] == ':')) {
+        snprintf(out, out_size, "%s", tmp);
+        return 0;
+    }
+    if (base_dir && base_dir[0]) {
+        snprintf(joined, sizeof(joined), "%s/%s", base_dir, tmp);
+    } else {
+        snprintf(joined, sizeof(joined), "%s", tmp);
+    }
+    snprintf(out, out_size, "%s", joined);
+    return 0;
+}
+
+/* Return the target spelling used in Library.aecf / Package.aecf. */
+static const char *manifest_target_name(int target_format, const void *aecb_doc) {
+    switch (target_format) {
+        case FORMAT_MACOS: return "Darwin";
+        case FORMAT_EXE:
+        case FORMAT_WSYS: return "Windows";
+        case FORMAT_EFI:
+        case FORMAT_PE: return "UEFI";
+        case FORMAT_AECB: {
+            const AecbDocument *doc = (const AecbDocument *)aecb_doc;
+            const char *runtime = doc ? aecb_runtime(doc) : NULL;
+            if (runtime && strcasecmp(runtime, "darwin") == 0) return "Darwin";
+            if (runtime && strcasecmp(runtime, "windows") == 0) return "Windows";
+            return "Linux";
+        }
+        default: return "Linux";
+    }
+}
+
+static int manifest_module_lookup(const char *manifest_path, const char *target,
+                                  const char *logical, char *out, size_t out_size) {
+    FILE *f;
+    char line[4096];
+    char base_dir[2048];
+    char section[256];
+    int in_module = 0;
+    int in_target = 0;
+    ManifestModuleEntry *entries;
+    size_t count = 0;
+    size_t i;
+    int rc = -1;
+    if (!manifest_path || !logical || !out || out_size == 0) return -1;
+    out[0] = '\0';
+    entries = (ManifestModuleEntry *)calloc(MANIFEST_MAX_MODULES, sizeof(*entries));
+    if (!entries) return -1;
+    snprintf(base_dir, sizeof(base_dir), "%s", manifest_path);
+    path_parent_inplace(base_dir);
+    f = fopen(manifest_path, "r");
+    if (!f) { free(entries); return -1; }
+    while (fgets(line, sizeof(line), f)) {
+        char *t;
+        manifest_strip_comment(line);
+        t = manifest_trim(line);
+        if (!*t) continue;
+        if (*t == '>') {
+            char name[256];
+            if (manifest_bracket(t + 1, name, sizeof(name)) != 0) continue;
+            in_module = (strcasecmp(name, "Module") == 0);
+            in_target = (!strncasecmp(name, "Target/", 7) &&
+                         strcasecmp(name + 7, target) == 0);
+            snprintf(section, sizeof(section), "%s", name);
+            continue;
+        }
+        if (!in_module && !in_target) continue;
+        {
+            char *colon = strchr(t, ':');
+            char *k;
+            char *v;
+            char key[256];
+            char path[2048];
+            if (!colon) continue;
+            *colon = '\0';
+            k = manifest_trim(t);
+            v = manifest_trim(colon + 1);
+            if (*k != '[') continue;
+            if (manifest_bracket(k, key, sizeof(key)) != 0) continue;
+            if (in_target) {
+                size_t kn = strlen(key);
+                size_t ki;
+                for (ki = 0; ki < kn; ki++) if (key[ki] == '\\') key[ki] = '/';
+                if (strncasecmp(key, "Module/", 7) != 0) continue;
+                memmove(key, key + 7, strlen(key + 7) + 1);
+            } else {
+                size_t kn = strlen(key);
+                size_t ki;
+                for (ki = 0; ki < kn; ki++) if (key[ki] == '\\') key[ki] = '/';
+            }
+            {
+                char raw[2048];
+                char *rawp = v;
+                size_t rn;
+                if (*rawp == '[') {
+                    char *close = strrchr(rawp, ']');
+                    if (!close) continue;
+                    rawp++;
+                    rn = (size_t)(close - rawp);
+                } else {
+                    rn = strlen(rawp);
+                }
+                if (rn >= sizeof(raw)) rn = sizeof(raw) - 1;
+                memcpy(raw, rawp, rn);
+                raw[rn] = '\0';
+                {
+                    char *rt = manifest_trim(raw);
+                    if (rt != raw) memmove(raw, rt, strlen(rt) + 1);
+                }
+                if (manifest_resolve_path(raw, base_dir, path, sizeof(path)) != 0) continue;
+            }
+            /* Target overrides win; keep the first entry per name. */
+            {
+                int found = 0;
+                for (i = 0; i < count; i++) {
+                    if (strcasecmp(entries[i].name, key) == 0) { found = 1; break; }
+                }
+                if (!found && count < MANIFEST_MAX_MODULES) {
+                    snprintf(entries[count].name, sizeof(entries[count].name), "%s", key);
+                    snprintf(entries[count].path, sizeof(entries[count].path), "%s", path);
+                    count++;
+                } else if (found && in_target) {
+                    snprintf(entries[i].path, sizeof(entries[i].path), "%s", path);
+                }
+            }
+        }
+    }
+    fclose(f);
+    for (i = 0; i < count; i++) {
+        if (strcasecmp(entries[i].name, logical) == 0) {
+            snprintf(out, out_size, "%s", entries[i].path);
+            rc = 0;
+            break;
+        }
+    }
+    free(entries);
+    (void)section;
+    return rc;
 }
 
 static int resolve_tool_ae_file(const char *relative, char *out, size_t out_size) {
@@ -454,6 +761,30 @@ static int exe_code_contains_marker(const uint8_t *code, size_t code_size, uint3
         if (value == marker) return 1;
     }
     return 0;
+}
+
+static void exe_import_dll_name(const char *in, char *out, size_t out_size) {
+    const char *base;
+    size_t n;
+    if (!out || out_size == 0) return;
+    out[0] = '\0';
+    if (!in || !in[0]) return;
+    base = strrchr(in, '/');
+    base = base ? base + 1 : in;
+    base = strrchr(base, '\\') ? strrchr(base, '\\') + 1 : base;
+    n = strlen(base);
+    if (n + 5 > out_size) n = out_size - 5;
+    memcpy(out, base, n);
+    out[n] = '\0';
+    if (!strchr(out, '.')) strncat(out, ".dll", out_size - strlen(out) - 1);
+}
+
+static void write_u32le_at(uint8_t *data, size_t size, size_t off, uint32_t v) {
+    if (!data || off + 4 > size) return;
+    data[off + 0] = (uint8_t)(v & 0xFF);
+    data[off + 1] = (uint8_t)((v >> 8) & 0xFF);
+    data[off + 2] = (uint8_t)((v >> 16) & 0xFF);
+    data[off + 3] = (uint8_t)((v >> 24) & 0xFF);
 }
 
 static int exe_code_uses_gui_imports(const uint8_t *code, size_t code_size) {
@@ -933,6 +1264,7 @@ typedef struct {
     uint64_t macho_phys_base;   /* --base <addr>: Mach-O 物理基址 (default: 0x800000000) */
     const char *im4p_identifier; /* --is im4p <name>: IM4P 标识符名称 (default: "krnl") */
     const char *config_file;     /* --config 或 /config */
+    AecfConfig *project_config;  /* parsed config.aecf (imports / [External] / [AECB]) */
     /* E-0.3 ABI 前置模块（ICC/EightCC + ABI 常量唯一来源） */
     int no_abi_prelude;          /* --no-abi-prelude: 不隐式编译 ABI 前置模块 */
     const char *dump_abi_prelude; /* --dump-abi-prelude <path|->: 导出内嵌前置模块文本 */
@@ -1088,18 +1420,10 @@ static int append_lib_directory_recursive(CompilerOptions *opts, const char *dir
     return 0;
 }
 
-static int append_env_library_path(CompilerOptions *opts, const char *lib_spec) {
-    const char *lib_root;
+static int append_library_path_under(CompilerOptions *opts, const char *lib_root,
+                                     const char *lib_spec) {
     char *resolved;
-    if (!opts || !lib_spec || lib_spec[0] == '\0') return -1;
-    lib_root = getenv("AELibraryPATH");
-    if (!lib_root || lib_root[0] == '\0') {
-        lib_root = getenv("AELibraryPath");
-    }
-    if (!lib_root || lib_root[0] == '\0') {
-        fprintf(stderr, "Error: --lib requires environment variable AELibraryPATH\n");
-        return -1;
-    }
+    if (!opts || !lib_root || !lib_root[0] || !lib_spec || lib_spec[0] == '\0') return -1;
     resolved = join_lib_root_path(lib_root, lib_spec);
     if (!resolved) return -1;
     if (path_is_directory(resolved)) {
@@ -1108,11 +1432,41 @@ static int append_env_library_path(CompilerOptions *opts, const char *lib_spec) 
         return rc;
     }
     if (path_is_regular_file(resolved) && path_has_ae_suffix(resolved)) {
-        return compiler_append_input_file(opts, resolved);
+        int rc = compiler_append_input_file(opts, resolved);
+        free(resolved);
+        return rc;
     }
-    fprintf(stderr, "Error: --lib target '%s' was not found under AELibraryPATH\n", lib_spec);
+    fprintf(stderr, "Error: library target '%s' was not found under %s\n", lib_spec, lib_root);
     free(resolved);
     return -1;
+}
+
+static int append_env_library_path(CompilerOptions *opts, const char *lib_spec) {
+    const char *lib_root = NULL;
+    char install_root[1024];
+    if (!opts || !lib_spec || lib_spec[0] == '\0') return -1;
+    fprintf(stderr,
+            "[AECF] warning: --lib is deprecated and kept only for compatibility; "
+            "use `import CORE\\<module>` (or an [External] package) instead.\n");
+
+    /* --lib is the ONLY place an environment variable still wins, so existing
+     * builds keep working.  Without it, use the installed core library. */
+    lib_root = getenv("AELibraryPATH");
+    if (!lib_root || lib_root[0] == '\0') {
+        lib_root = getenv("AELibraryPath");
+    }
+    if (!lib_root || lib_root[0] == '\0') {
+        if (find_aelibrary_root(install_root, sizeof(install_root)) == 0) {
+            lib_root = install_root;
+        }
+    }
+    if (!lib_root || lib_root[0] == '\0') {
+        fprintf(stderr, "Error: --lib requires a core library: install it at "
+                        "<install-root>/Library (run setup.sh/setup.bat) or set "
+                        "AELibraryPATH for legacy compatibility.\n");
+        return -1;
+    }
+    return append_library_path_under(opts, lib_root, lib_spec);
 }
 
 static int parse_u64(const char *text, uint64_t *out) {
@@ -2144,6 +2498,683 @@ static uint8_t default_reloc_width_for_bits(int machine_bits) {
     return 64;
 }
 
+/* Canonicalize a file path for dedupe and comparison. */
+static int canonical_file_path(const char *in, char *out, size_t out_size) {
+    char resolved[4096];
+    if (!in || !out || out_size == 0) return -1;
+#ifdef _WIN32
+    if (_fullpath(resolved, in, sizeof(resolved))) {
+        snprintf(out, out_size, "%s", resolved);
+        return 0;
+    }
+#else
+    if (realpath(in, resolved)) {
+        snprintf(out, out_size, "%s", resolved);
+        return 0;
+    }
+#endif
+    snprintf(out, out_size, "%s", in);
+    return 0;
+}
+
+/* ------------------------------------------------------------------------- */
+/* Project import resolver                                                    */
+/* ------------------------------------------------------------------------- */
+
+static int module_prefix(const char *module, const char *prefix) {
+    size_t n;
+    if (!module || !prefix) return 0;
+    n = strlen(prefix);
+    return strncasecmp(module, prefix, n) == 0;
+}
+
+/* The source spelling uses backslashes for hierarchy; manifests and disk use
+ * forward slashes.  `.` is never a separator. */
+static int module_logical_name(const char *module, const char *prefix,
+                               char *out, size_t out_size) {
+    size_t i, n = 0;
+    const char *p = module;
+    if (!module || !out || out_size == 0) return -1;
+    if (prefix && prefix[0]) {
+        size_t plen = strlen(prefix);
+        if (!module_prefix(module, prefix)) return -1;
+        p = module + plen;
+    }
+    if (!*p) return -1;
+    for (i = 0; p[i]; i++) {
+        char c = p[i];
+        if (c == '.') return -1;
+        if (c == '\\') c = '/';
+        if (n + 1 >= out_size) return -1;
+        out[n++] = c;
+    }
+    out[n] = '\0';
+    return 0;
+}
+
+static int aecf_find_external(const AecfConfig *aecf, const char *alias,
+                              const char **value) {
+    int i;
+    if (!aecf || !alias || !value) return -1;
+    for (i = 0; i < aecf->external_count; i++) {
+        if (strcasecmp(aecf->external_names[i], alias) == 0) {
+            *value = aecf->external_urls[i];
+            return 0;
+        }
+    }
+    return -1;
+}
+
+static int aecf_find_aecb(const AecfConfig *aecf, const char *name,
+                          const char **path) {
+    int i;
+    if (!aecf || !name || !path) return -1;
+    for (i = 0; i < aecf->aecb_count; i++) {
+        if (strcasecmp(aecf->aecb_names[i], name) == 0) {
+            *path = aecf->aecb_paths[i];
+            return 0;
+        }
+    }
+    return -1;
+}
+
+static int ensure_directory(const char *path) {
+    char tmp[4096];
+    char *p;
+    if (!path || !path[0]) return -1;
+    snprintf(tmp, sizeof(tmp), "%s", path);
+    for (p = tmp + 1; *p; p++) {
+        if (*p == '/' || *p == '\\') {
+            char saved = *p;
+            *p = '\0';
+#ifdef _WIN32
+            if (mkdir(tmp) != 0 && errno != EEXIST) return -1;
+#else
+            if (mkdir(tmp, 0755) != 0 && errno != EEXIST) return -1;
+#endif
+            *p = saved;
+        }
+    }
+#ifdef _WIN32
+    return (mkdir(tmp) != 0 && errno != EEXIST) ? -1 : 0;
+#else
+    return (mkdir(tmp, 0755) != 0 && errno != EEXIST) ? -1 : 0;
+#endif
+}
+
+static char *shell_quote(const char *s) {
+    size_t i, n = 0;
+    char *out;
+    if (!s) return NULL;
+    out = (char *)malloc(strlen(s) * 4 + 3);
+    if (!out) return NULL;
+    out[n++] = '\'';
+    for (i = 0; s[i]; i++) {
+        if (s[i] == '\'') {
+            memcpy(out + n, "'\\''", 4);
+            n += 4;
+        } else {
+            out[n++] = s[i];
+        }
+    }
+    out[n++] = '\'';
+    out[n] = '\0';
+    return out;
+}
+
+static int command_succeeded(int rc) {
+    if (rc == -1) return 0;
+#ifdef _WIN32
+    return rc == 0;
+#else
+    if (WIFEXITED(rc) && WEXITSTATUS(rc) == 0) return 1;
+    return 0;
+#endif
+}
+
+static void sha256_hex(const char *text, char out[65]) {
+    uint8_t digest[AETHEL_SHA256_DIGEST_SIZE];
+    size_t i;
+    aethel_sha256((const uint8_t *)text, strlen(text), digest);
+    for (i = 0; i < AETHEL_SHA256_DIGEST_SIZE; i++) {
+        snprintf(out + i * 2, 3, "%02x", digest[i]);
+    }
+    out[64] = '\0';
+}
+
+/* Download/cache one [External] URL.  git is the primary transport; a GitHub
+ * codeload zip is the fallback.  The cache is content-addressed by URL and is
+ * reused without touching the network, so repeat builds work offline. */
+static int external_url_root(const AecfConfig *aecf, const char *url,
+                             char *out, size_t out_size) {
+    char digest[65];
+    char cache_dir[4096];
+    char cache_root[4096];
+    char probe[8192];
+    char tmp[4096];
+    char command[16384];
+    const char *base;
+    if (!aecf || !aecf->config_dir || !url || !out || out_size == 0) return -1;
+    sha256_hex(url, digest);
+    snprintf(cache_dir, sizeof(cache_dir), "%s/.aethelium/cache", aecf->config_dir);
+    snprintf(cache_root, sizeof(cache_root), "%s/%s", cache_dir, digest);
+    snprintf(probe, sizeof(probe), "%s/Package.aecf", cache_root);
+    if (file_is_readable(probe)) {
+        snprintf(out, out_size, "%s", cache_root);
+        return 0;
+    }
+    if (ensure_directory(cache_dir) != 0) {
+        fprintf(stderr, "[AECF] Error: cannot create external cache '%s'\n", cache_dir);
+        return -1;
+    }
+    if (path_is_directory(cache_root)) {
+        char rmcmd[16384];
+        char *qr = shell_quote(cache_root);
+        if (qr) { snprintf(rmcmd, sizeof(rmcmd), "rm -rf %s", qr); (void)system(rmcmd); free(qr); }
+    }
+    snprintf(tmp, sizeof(tmp), "%s.tmp.%ld", cache_root, (long)getpid());
+    if (ensure_directory(tmp) != 0) {
+        fprintf(stderr, "[AECF] Error: cannot create temporary fetch directory '%s'\n", tmp);
+        return -1;
+    }
+    {
+        char rmcmd[16384];
+        char *qt0 = shell_quote(tmp);
+        if (qt0) { snprintf(rmcmd, sizeof(rmcmd), "rm -rf %s", qt0); (void)system(rmcmd); free(qt0); }
+    }
+    {
+        char *q = shell_quote(url);
+        char *qt = shell_quote(tmp);
+        if (!q || !qt) { free(q); free(qt); return -1; }
+        snprintf(command, sizeof(command), "git clone --depth 1 -- %s %s", q, qt);
+        free(q); free(qt);
+    }
+    if (command_succeeded(system(command))) {
+        if (rename(tmp, cache_root) != 0) {
+            /* A concurrent builder may have won the race; reuse it if valid. */
+            snprintf(probe, sizeof(probe), "%s/Package.aecf", cache_root);
+            if (!file_is_readable(probe)) {
+                fprintf(stderr, "[AECF] Error: cannot publish external cache '%s'\n", cache_root);
+                return -1;
+            }
+        }
+    } else {
+        /* GitHub codeload fallback. */
+        const char *gh = NULL;
+        char owner_repo[1024];
+        char zip_url[2048];
+        char zip_path[4096];
+        int ok = 0;
+        if (strncmp(url, "https://github.com/", 19) == 0) gh = url + 19;
+        else if (strncmp(url, "http://github.com/", 18) == 0) gh = url + 18;
+        if (gh) {
+            size_t n = strlen(gh);
+            while (n > 0 && (gh[n - 1] == '/' || gh[n - 1] == '\n')) n--;
+            if (n >= 4 && strcmp(gh + n - 4, ".git") == 0) n -= 4;
+            if (n > 0 && n < sizeof(owner_repo)) {
+                memcpy(owner_repo, gh, n);
+                owner_repo[n] = '\0';
+                snprintf(zip_path, sizeof(zip_path), "%s.zip", tmp);
+                {
+                    const char *branches[] = { "main", "master" };
+                    size_t bi;
+                    for (bi = 0; bi < 2 && !ok; bi++) {
+                        char *qz = NULL;
+                        char *qzp = NULL;
+                        snprintf(zip_url, sizeof(zip_url),
+                                 "https://codeload.github.com/%s/zip/refs/heads/%s",
+                                 owner_repo, branches[bi]);
+                        qz = shell_quote(zip_url);
+                        qzp = shell_quote(zip_path);
+                        if (qz && qzp) {
+                            snprintf(command, sizeof(command),
+                                     "curl -fL --retry 2 -o %s %s || wget -q -O %s %s",
+                                     qzp, qz, qzp, qz);
+                            if (command_succeeded(system(command))) {
+                                char unzip_cmd[16384];
+                                char *qu = shell_quote(tmp);
+                                char *qzp2 = shell_quote(zip_path);
+                                if (qu && qzp2) {
+                                    snprintf(unzip_cmd, sizeof(unzip_cmd),
+                                             "unzip -q -o %s -d %s", qzp2, qu);
+                                    if (command_succeeded(system(unzip_cmd))) ok = 1;
+                                }
+                                free(qu); free(qzp2);
+                            }
+                        }
+                        free(qz); free(qzp);
+                    }
+                }
+                if (ok) {
+                    /* The zip expands to <repo>-<branch>/; flatten it. */
+                    DIR *d = opendir(tmp);
+                    if (d) {
+                        struct dirent *ent;
+                        char only[4096] = {0};
+                        int dirs = 0;
+                        while ((ent = readdir(d)) != NULL) {
+                            if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) continue;
+                            if (ent->d_type == DT_DIR) {
+                                dirs++;
+                                snprintf(only, sizeof(only), "%s/%s", tmp, ent->d_name);
+                            }
+                        }
+                        closedir(d);
+                        if (dirs == 1) {
+                            char promote[4096];
+                            snprintf(promote, sizeof(promote), "%s.promote", tmp);
+                            if (rename(only, promote) == 0) {
+                                char rmcmd[16384];
+                                char *qt = shell_quote(tmp);
+                                if (qt) {
+                                    snprintf(rmcmd, sizeof(rmcmd), "rm -rf %s", qt);
+                                    (void)system(rmcmd);
+                                    free(qt);
+                                }
+                                if (rename(promote, tmp) != 0) ok = 0;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if (ok) {
+            if (rename(tmp, cache_root) != 0) {
+                snprintf(probe, sizeof(probe), "%s/Package.aecf", cache_root);
+                if (!file_is_readable(probe)) {
+                    fprintf(stderr, "[AECF] Error: cannot publish external cache '%s'\n", cache_root);
+                    return -1;
+                }
+            }
+        } else {
+            char rmcmd[16384];
+            char *qt = shell_quote(tmp);
+            if (qt) { snprintf(rmcmd, sizeof(rmcmd), "rm -rf %s", qt); (void)system(rmcmd); free(qt); }
+            fprintf(stderr,
+                    "[AECF] Error: cannot fetch external library '%s'. "
+                    "Provide a local directory or make the URL reachable.\n", url);
+            return -1;
+        }
+    }
+    base = cache_root;
+    snprintf(probe, sizeof(probe), "%s/Package.aecf", base);
+    if (!file_is_readable(probe)) {
+        fprintf(stderr, "[AECF] Error: external library '%s' has no Package.aecf at its root\n", url);
+        return -1;
+    }
+    snprintf(out, out_size, "%s", base);
+    return 0;
+}
+
+static int external_package_root(const AecfConfig *aecf, const char *value,
+                                 char *out, size_t out_size) {
+    char probe[8192];
+    if (!value || !out || out_size == 0) return -1;
+    if (strstr(value, "://") || strncmp(value, "git@", 4) == 0) {
+        return external_url_root(aecf, value, out, out_size);
+    }
+    snprintf(probe, sizeof(probe), "%s/Package.aecf", value);
+    if (!file_is_readable(probe)) {
+        fprintf(stderr,
+                "[AECF] Error: external library root '%s' must contain Package.aecf\n",
+                value);
+        return -1;
+    }
+    snprintf(out, out_size, "%s", value);
+    return 0;
+}
+
+static int resolve_external_import(const AecfConfig *aecf, const char *module,
+                                   const char *target, char *out, size_t out_size) {
+    char alias[256];
+    char logical[512];
+    char root[4096];
+    char manifest[8192];
+    const char *value = NULL;
+    const char *sep;
+    size_t alias_len;
+    if (!aecf || !module || !target || !out || out_size == 0) return -1;
+    sep = strchr(module, '\\');
+    alias_len = sep ? (size_t)(sep - module) : strlen(module);
+    if (alias_len == 0 || alias_len >= sizeof(alias)) return -1;
+    memcpy(alias, module, alias_len);
+    alias[alias_len] = '\0';
+    if (aecf_find_external(aecf, alias, &value) != 0) return -1;
+    if (external_package_root(aecf, value, root, sizeof(root)) != 0) return -1;
+    if (module_logical_name(module, NULL, logical, sizeof(logical)) != 0) {
+        fprintf(stderr, "invalid module name '%s' ('.' is forbidden; use the backslash separator)\n",
+                module);
+        return -1;
+    }
+    snprintf(manifest, sizeof(manifest), "%s/Package.aecf", root);
+    if (manifest_module_lookup(manifest, target, logical, out, out_size) != 0) {
+        fprintf(stderr,
+                "[AECF] Error: package '%s' does not declare module '%s' in Package.aecf\n",
+                alias, logical);
+        return -1;
+    }
+    return 0;
+}
+
+static int resolve_import_path(const AecfConfig *aecf, const char *module,
+                               const char *target, char *out, size_t out_size) {
+    char lib_root[1024];
+    char logical[512];
+    char manifest[4096];
+    if (!module || !out || out_size == 0) return -1;
+    out[0] = '\0';
+    if (module_prefix(module, "CORE\\")) {
+        if (module_logical_name(module, "CORE\\", logical, sizeof(logical)) != 0) {
+            fprintf(stderr, "Error: invalid CORE module '%s' (use CORE\\<name>)\n", module);
+            return -1;
+        }
+        if (find_aelibrary_root(lib_root, sizeof(lib_root)) != 0) {
+            fprintf(stderr,
+                    "Error: `%s` requires the core library at <install-root>/Library. "
+                    "Run setup.sh (macOS/Linux) or setup.bat (Windows).\n", module);
+            return -1;
+        }
+        snprintf(manifest, sizeof(manifest), "%s/Library.aecf", lib_root);
+        if (manifest_module_lookup(manifest, target, logical, out, out_size) != 0) {
+            fprintf(stderr,
+                    "Error: core module '%s' is not declared in Library.aecf [Module]. "
+                    "Add it to the AELibrary manifest.\n", logical);
+            return -1;
+        }
+        return 0;
+    }
+    if (resolve_external_import(aecf, module, target, out, out_size) == 0) {
+        return 0;
+    }
+    fprintf(stderr,
+            "Error: unresolved import '%s'. Source imports are `CORE\\<module>` or "
+            "an [External] package alias declared in config.aecf.\n", module);
+    return -1;
+}
+
+
+/* ------------------------------------------------------------------------- */
+/* `use "name"` -> AECB library contract                                      */
+/* ------------------------------------------------------------------------- */
+
+static int host_library_registered(CodeGenerator *gen, const char *name) {
+    size_t n = 0, i;
+    const CodegenHostLibrary *libs = codegen_host_libraries(gen, &n);
+    for (i = 0; i < n; i++) {
+        if (libs[i].logical && strcasecmp(libs[i].logical, name) == 0) return 1;
+    }
+    return 0;
+}
+
+static int read_whole_file(const char *path, uint8_t **out, size_t *out_size) {
+    FILE *f;
+    long size;
+    uint8_t *data;
+    if (!path || !out || !out_size) return -1;
+    *out = NULL;
+    *out_size = 0;
+    f = fopen(path, "rb");
+    if (!f) return -1;
+    fseek(f, 0, SEEK_END);
+    size = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    if (size < 0 || size > (long)(64u * 1024u * 1024u)) { fclose(f); return -1; }
+    data = (uint8_t *)malloc(size ? (size_t)size : 1);
+    if (!data) { fclose(f); return -1; }
+    if (size && fread(data, 1, (size_t)size, f) != (size_t)size) {
+        free(data); fclose(f); return -1;
+    }
+    fclose(f);
+    *out = data;
+    *out_size = (size_t)size;
+    return 0;
+}
+
+static int register_aecb_static(CodeGenerator *gen, const AecbDocument *doc,
+                                const AecbLibrary *lib, const char *name,
+                                char *err, size_t err_size) {
+    uint8_t *blob = NULL;
+    size_t blob_size = 0;
+    AethelArtifactSymbols syms;
+    size_t i;
+    int registered = 0;
+    if (read_whole_file(lib->path, &blob, &blob_size) != 0) {
+        snprintf(err, err_size, "cannot read static artifact '%s'", lib->path);
+        return -1;
+    }
+    if (artifact_collect_symbols(lib->path, 0, &syms, err, err_size) != 0) {
+        free(blob);
+        return -1;
+    }
+    if (codegen_register_host_library(gen, name, lib->path, 2, 0, NULL) != 0 ||
+        codegen_register_static_blob(gen, name, blob, blob_size) != 0) {
+        snprintf(err, err_size, "out of memory registering static library '%s'", name);
+        artifact_symbols_free(&syms);
+        free(blob);
+        return -1;
+    }
+    free(blob);
+    for (i = 0; i < aecb_export_count(doc); i++) {
+        const AecbExport *ex = aecb_exports(doc) + i;
+        uint64_t offset = ex->offset;
+        const AethelArtifactSymbol *sym;
+        if (strcasecmp(ex->library, name) != 0) continue;
+        if (!ex->has_offset) {
+            sym = artifact_find_symbol(&syms, ex->symbol ? ex->symbol : ex->name);
+            if (!sym) {
+                snprintf(err, err_size,
+                         "static export '%s' (symbol '%s') was not found in '%s'",
+                         ex->name, ex->symbol ? ex->symbol : "?", lib->path);
+                artifact_symbols_free(&syms);
+                return -1;
+            }
+            offset = sym->offset;
+        }
+        if (codegen_register_host_export(gen, name, ex->name,
+                                         ex->symbol ? ex->symbol : ex->name,
+                                         offset, 1) != 0) {
+            snprintf(err, err_size, "out of memory registering static export '%s'", ex->name);
+            artifact_symbols_free(&syms);
+            return -1;
+        }
+        registered++;
+    }
+    if (registered == 0) {
+        for (i = 0; i < syms.count; i++) {
+            if (codegen_register_host_export(gen, name, syms.items[i].name,
+                                             syms.items[i].name,
+                                             syms.items[i].offset, 1) != 0) {
+                snprintf(err, err_size, "out of memory registering static export '%s'",
+                         syms.items[i].name);
+                artifact_symbols_free(&syms);
+                return -1;
+            }
+        }
+    }
+    artifact_symbols_free(&syms);
+    return 0;
+}
+
+static int register_aecb_library(CodeGenerator *gen, const AecbDocument *doc,
+                                 const char *name, char *err, size_t err_size) {
+    const AecbLibrary *lib = aecb_find_library(doc, name);
+    size_t i;
+    if (!lib) {
+        snprintf(err, err_size,
+                 "the AECB declares no [Dylib/%s], [Dll/%s] or [Static/%s]",
+                 name, name, name);
+        return -1;
+    }
+    if (lib->kind == AECB_LIBRARY_STATIC) {
+        return register_aecb_static(gen, doc, lib, name, err, err_size);
+    }
+    if (host_library_registered(gen, name)) return 0;
+    if (codegen_register_host_library(gen, name, lib->path,
+                                      lib->kind == AECB_LIBRARY_DYLIB ? 1 : 1,
+                                      lib->kind == AECB_LIBRARY_DYLIB ? 1 : 2,
+                                      lib->kind == AECB_LIBRARY_DLL ? lib->path : NULL) != 0) {
+        snprintf(err, err_size, "out of memory registering library '%s'", name);
+        return -1;
+    }
+    for (i = 0; i < aecb_export_count(doc); i++) {
+        const AecbExport *ex = aecb_exports(doc) + i;
+        if (strcasecmp(ex->library, name) != 0) continue;
+        if (codegen_register_host_export(gen, name, ex->name,
+                                         ex->symbol ? ex->symbol : ex->name,
+                                         0, 0) != 0) {
+            snprintf(err, err_size, "out of memory registering export '%s'", ex->name);
+            return -1;
+        }
+    }
+    /* Explicit [Export/...] always wins.  When a dynamic library is a local
+     * file and has no explicit map, expose its real export table as a fallback
+     * (names only; the call site still provides the binary symbol via @link). */
+    {
+        int explicit = 0;
+        for (i = 0; i < aecb_export_count(doc); i++) {
+            if (strcasecmp(aecb_exports(doc)[i].library, name) == 0) { explicit = 1; break; }
+        }
+        if (!explicit && file_is_readable(lib->path)) {
+            AethelArtifactSymbols syms;
+            if (artifact_collect_symbols(lib->path, 1, &syms, err, err_size) == 0) {
+                for (i = 0; i < syms.count; i++) {
+                    const char *visible = syms.items[i].name;
+                    if (visible[0] == '_' && visible[1]) visible++;
+                    codegen_register_host_export(gen, name, visible,
+                                                 syms.items[i].name, 0, 0);
+                }
+                artifact_symbols_free(&syms);
+            }
+        }
+    }
+    return 0;
+}
+
+static int resolve_use_name(CompilerOptions *opts, CodeGenerator *gen,
+                            const char *name, const char *from_file) {
+    const char *aecb_path = NULL;
+    AecbDocument *doc = NULL;
+    char err[512];
+    char path[4096];
+    int rc = -1;
+
+    if (host_library_registered(gen, name)) return 0;
+    err[0] = '\0';
+    if (opts->project_config &&
+        aecf_find_aecb(opts->project_config, name, &aecb_path) == 0) {
+        doc = aecb_parse_file(aecb_path, err, sizeof(err));
+        if (!doc) {
+            fprintf(stderr, "[USE] Error: cannot parse AECB '%s': %s\n", aecb_path, err);
+            return -1;
+        }
+        if (register_aecb_library(gen, doc, name, err, sizeof(err)) != 0) {
+            fprintf(stderr, "[USE] Error: %s\n", err);
+            aecb_destroy(doc);
+            return -1;
+        }
+        aecb_destroy(doc);
+        if (opts->verbose) fprintf(stderr, "[USE] %s -> %s\n", name, aecb_path);
+        return 0;
+    }
+
+    /* Legacy/direct path fallback.  The name must look like a path or carry a
+     * known binary suffix; a bare unknown name is an error, never a guess. */
+    if (strstr(name, "/") || strstr(name, "\\")) {
+        char dirbuf[4096];
+        snprintf(dirbuf, sizeof(dirbuf), "%s", from_file ? from_file : "");
+        path_parent_inplace(dirbuf);
+        if (name[0] == '/' || (isalpha((unsigned char)name[0]) && name[1] == ':')) {
+            snprintf(path, sizeof(path), "%s", name);
+        } else {
+            snprintf(path, sizeof(path), "%s/%s", dirbuf[0] ? dirbuf : ".", name);
+        }
+    } else {
+        char dirbuf[4096];
+        snprintf(dirbuf, sizeof(dirbuf), "%s", from_file ? from_file : "");
+        path_parent_inplace(dirbuf);
+        if (name[0] == '/' || (isalpha((unsigned char)name[0]) && name[1] == ':')) {
+            snprintf(path, sizeof(path), "%s", name);
+        } else {
+            snprintf(path, sizeof(path), "%s/%s", dirbuf[0] ? dirbuf : ".", name);
+        }
+    }
+    {
+        size_t n = strlen(path);
+        int is_aecb = n >= 5 && strcasecmp(path + n - 5, ".aecb") == 0;
+        int is_dylib = n >= 6 && strcasecmp(path + n - 6, ".dylib") == 0;
+        int is_dll = n >= 4 && strcasecmp(path + n - 4, ".dll") == 0;
+        if (is_aecb) {
+            doc = aecb_parse_file(path, err, sizeof(err));
+            if (!doc) {
+                fprintf(stderr, "[USE] Error: cannot parse AECB '%s': %s\n", path, err);
+                return -1;
+            }
+            if (aecb_library_count(doc) == 1) {
+                const AecbLibrary *only = aecb_libraries(doc);
+                if (register_aecb_library(gen, doc, only->name, err, sizeof(err)) != 0) {
+                    fprintf(stderr, "[USE] Error: %s\n", err);
+                    aecb_destroy(doc);
+                    return -1;
+                }
+                rc = 0;
+            } else if (aecb_find_library(doc, name) != NULL) {
+                rc = register_aecb_library(gen, doc, name, err, sizeof(err));
+            } else {
+                fprintf(stderr,
+                        "[USE] Error: '%s' declares %d libraries; select one by name via "
+                        "config.aecf [AECB]\n", path, (int)aecb_library_count(doc));
+            }
+            aecb_destroy(doc);
+            return rc;
+        }
+        if (is_dylib || is_dll) {
+            const char *base = strrchr(path, '/');
+            char logical[256];
+            size_t ln;
+            base = base ? base + 1 : path;
+            ln = strlen(base);
+            if (is_dylib && ln > 6) ln -= 6;
+            else if (is_dll && ln > 4) ln -= 4;
+            if (ln >= sizeof(logical)) ln = sizeof(logical) - 1;
+            memcpy(logical, base, ln);
+            logical[ln] = '\0';
+            if (is_dll) {
+                char dllname[256];
+                snprintf(dllname, sizeof(dllname), "%s", base);
+                if (codegen_register_host_library(gen, logical, path, 1, 2, dllname) != 0) return -1;
+            } else {
+                if (codegen_register_host_library(gen, logical, path, 1, 1, NULL) != 0) return -1;
+            }
+            if (opts->verbose) fprintf(stderr, "[USE] %s -> %s\n", logical, path);
+            return 0;
+        }
+    }
+    {
+        size_t n = strlen(path);
+        int looks_like_path = strstr(name, "/") != NULL || strstr(name, "\\") != NULL;
+        int known_suffix = (n >= 4 && strcasecmp(path + n - 4, ".bin") == 0) ||
+                           (n >= 2 && strcasecmp(path + n - 2, ".o") == 0) ||
+                           (n >= 2 && strcasecmp(path + n - 2, ".a") == 0);
+        if (!looks_like_path && !known_suffix) {
+            fprintf(stderr,
+                    "[USE] Error: unresolved use '%s'. Declare it in config.aecf [AECB] "
+                    "or give a .bin/.o/.a/.dylib/.dll path.\n", name);
+            return -1;
+        }
+    }
+    /* Raw legacy artifact: only --aecb can place it, and the user is told to
+     * migrate to an AECB [Static] contract. */
+    if (opts->use_count < 64) {
+        fprintf(stderr,
+                "[USE] warning: '%s' is treated as a legacy raw artifact; declare it in "
+                "config.aecf [AECB] as a [Static] library instead\n", name);
+        opts->use_files[opts->use_count++] = strdup(path);
+        return 0;
+    }
+    fprintf(stderr, "[USE] Error: too many use artifacts\n");
+    return -1;
+}
+
 static int run_compiler(CompilerOptions *opts) {
     const char *effective_mode = opts->mode;
     const char *effective_target_mode = opts->target_mode;
@@ -2184,6 +3215,7 @@ static int run_compiler(CompilerOptions *opts) {
     /* 检测目标格式 */
     const char *output_file = opts->output_file;
     int target_format = FORMAT_AETB;  /* 默认 */
+    const char *import_target = "Linux";
     AecbDocument *aecb_doc = NULL;
     AecbArtifact use_items[64];
     char use_names[64][128];
@@ -2293,8 +3325,9 @@ static int run_compiler(CompilerOptions *opts) {
             if (find_aelibrary_root(lib_root, sizeof(lib_root)) != 0 ||
                 library_manifest_lookup(lib_root, target, "ABI",
                                         abi_rel, sizeof(abi_rel)) != 0) {
-                fprintf(stderr, "Error: AECB: AELibrary/%s ABI not found; "
-                                "set AELibraryPATH to the AELibrary checkout\n", target);
+                fprintf(stderr, "Error: core library is not installed: expected "
+                                "<install-root>/Library/Library.aecf. "
+                                "Run ./setup.sh (macOS/Linux) or setup.bat (Windows).\n");
                 aecb_destroy(aecb_doc);
                 return 1;
             }
@@ -2335,8 +3368,9 @@ static int run_compiler(CompilerOptions *opts) {
             if (find_aelibrary_root(lib_root, sizeof(lib_root)) != 0 ||
                 library_manifest_lookup(lib_root, "Darwin", "ABI",
                                         abi_rel, sizeof(abi_rel)) != 0) {
-                fprintf(stderr, "Error: AELibrary/Darwin ABI not found; "
-                                "set AELibraryPATH to the AELibrary checkout\n");
+                fprintf(stderr, "Error: core library is not installed: expected "
+                                "<install-root>/Library/Library.aecf. "
+                                "Run ./setup.sh (macOS/Linux) or setup.bat (Windows).\n");
                 return 1;
             }
             snprintf(abi_path, sizeof(abi_path), "%s/%s", lib_root, abi_rel);
@@ -2359,8 +3393,8 @@ static int run_compiler(CompilerOptions *opts) {
             if (find_aelibrary_root(lib_root, sizeof(lib_root)) != 0 ||
                 library_manifest_lookup(lib_root, "Darwin", "Runtime",
                                         runtime_rel, sizeof(runtime_rel)) != 0) {
-                fprintf(stderr, "Error: AELibrary/Darwin runtime not found; "
-                                "set AELibraryPATH to the AELibrary checkout\n");
+                fprintf(stderr, "Error: core library runtime is missing from "
+                                "<install-root>/Library. Re-run setup.\n");
                 return 1;
             }
             snprintf(runtime_path, sizeof(runtime_path), "%s/%s", lib_root, runtime_rel);
@@ -2409,6 +3443,9 @@ static int run_compiler(CompilerOptions *opts) {
         }
         printf("[INFO] 目标格式: %s\n", fmt_name);
     }
+
+    /* The manifest target spelling used by Library.aecf / Package.aecf. */
+    import_target = manifest_target_name(target_format, aecb_doc);
 
     if ((target_format == FORMAT_EFI ||
          target_format == FORMAT_PE ||
@@ -2745,66 +3782,54 @@ static int run_compiler(CompilerOptions *opts) {
         lexer_destroy(lexer);
         free(source);
 
-        /* 递归解析导入：仅收集，解析和编译留给上层构建系统通过输入列表提供
-         * （工业级：保留显式输入控制，避免隐式文件注入） */
+        /* Recursive imports are part of the compilation unit.  The worklist is
+         * `opts->input_files` itself: a resolved module is appended once, so a
+         * cycle is simply an already-listed file (no hang, no duplicate AST). */
         ImportList imports = {0};
         import_list_collect(file_ast, opts->input_files[file_idx], &imports);
-
-        /* 仅告警提示缺失输入，由调用层更新 mk 依赖；不进行隐式编译以保持可控性 */
         for (size_t ii = 0; ii < imports.count; ii++) {
-            char resolved[512];
-            char from_buf[512];
-            char root_buf[512];
-            char *from_dir = NULL;
-            char *root_dir = NULL;
+            char resolved[4096];
+            char canonical[4096];
+            int already_listed = 0;
 
-            strncpy(from_buf, imports.items[ii].from_file, sizeof(from_buf) - 1);
-            from_buf[sizeof(from_buf) - 1] = '\0';
-            if (from_buf[0]) {
-                from_dir = dirname(from_buf);
-            }
             if (imports.items[ii].is_use) {
-                char use_path[1024];
-                if (imports.items[ii].module[0] == '/')
-                    snprintf(use_path, sizeof(use_path), "%s", imports.items[ii].module);
-                else
-                    snprintf(use_path, sizeof(use_path), "%s/%s",
-                             from_dir ? from_dir : ".", imports.items[ii].module);
-                if (opts->use_count < 64)
-                    opts->use_files[opts->use_count++] = strdup(use_path);
-                else
-                    fprintf(stderr, "[WARN] too many use artifacts; ignored '%s'\n", use_path);
+                if (resolve_use_name(opts, gen, imports.items[ii].module,
+                                     imports.items[ii].from_file) != 0) {
+                    fprintf(stderr, "[FATAL] use failed in '%s': %s\n",
+                            imports.items[ii].from_file, imports.items[ii].module);
+                    frontend_failed = 1;
+                    break;
+                }
                 continue;
             }
-
-            if (opts->input_count > 0) {
-                strncpy(root_buf, opts->input_files[0], sizeof(root_buf) - 1);
-                root_buf[sizeof(root_buf) - 1] = '\0';
-                root_dir = dirname(root_buf);
+            if (resolve_import_path(opts->project_config, imports.items[ii].module,
+                                    import_target, resolved, sizeof(resolved)) != 0) {
+                fprintf(stderr, "[FATAL] import failed in '%s': %s\n",
+                        imports.items[ii].from_file, imports.items[ii].module);
+                frontend_failed = 1;
+                break;
             }
-
-            if (import_resolve_path(imports.items[ii].module,
-                                    from_dir,
-                                    root_dir,
-                                    resolved,
-                                    sizeof(resolved)) == 0) {
-                int already_listed = 0;
-                for (int k = 0; k < opts->input_count; k++) {
-                    if (strcmp(opts->input_files[k], resolved) == 0) {
-                        already_listed = 1;
-                        break;
-                    }
+            canonical_file_path(resolved, canonical, sizeof(canonical));
+            for (int k = 0; k < opts->input_count; k++) {
+                char other[4096];
+                canonical_file_path(opts->input_files[k], other, sizeof(other));
+                if (strcmp(other, canonical) == 0) {
+                    already_listed = 1;
+                    break;
                 }
-                if (!already_listed) {
-                    fprintf(stderr,
-                            "[WARN] Import '%s' resolved to '%s' (from %s) is not in build graph; add to input list for full compilation.\n",
-                            imports.items[ii].module, resolved, imports.items[ii].from_file);
+            }
+            if (!already_listed) {
+                if (opts->input_count >= MAX_INPUT_FILES) {
+                    fprintf(stderr, "Error: Too many input files after imports (max %d)\n",
+                            MAX_INPUT_FILES);
+                    frontend_failed = 1;
+                    break;
                 }
-            } else {
-                fprintf(stderr,
-                        "[WARN] Import '%s' (from %s) could not be resolved automatically; ensure mk translates naming per AethelOS rules.\n",
-                        imports.items[ii].module,
-                        imports.items[ii].from_file);
+                opts->input_files[opts->input_count++] = strdup(resolved);
+                if (opts->verbose) {
+                    fprintf(stderr, "[IMPORT] %s -> %s\n",
+                            imports.items[ii].module, resolved);
+                }
             }
         }
 
@@ -2813,8 +3838,21 @@ static int run_compiler(CompilerOptions *opts) {
         }
     }
 
+    if (codegen_has_static_libraries(gen) &&
+        target_format != FORMAT_MACOS && target_format != FORMAT_EXE &&
+        target_format != FORMAT_WSYS && target_format != FORMAT_AECB) {
+        fprintf(stderr,
+                "Error: static library contracts require --format macos, exe, sys "
+                "or --aecb (this target has no ActFlow blob anchor).\n");
+        codegen_destroy(gen);
+        fclose(temp_output);
+        return 1;
+    }
+
     if (opts->use_count > 0 && target_format != FORMAT_AECB) {
-        fprintf(stderr, "Error: use \"artifact\" requires --aecb; the blueprint owns its placement.\n");
+        fprintf(stderr,
+                "Error: legacy raw `use \"artifact\"` requires --aecb; declare the "
+                "library in config.aecf [AECB] for --format macos / --format exe.\n");
         codegen_destroy(gen);
         fclose(temp_output);
         return 1;
@@ -2858,7 +3896,8 @@ static int run_compiler(CompilerOptions *opts) {
     /* Hosted weavers (macOS now, aecb later) still need the codegen record
      * (external calls + zone fixups) after ActFlow is extracted.  Keep the
      * generator alive until the format emitter has run. */
-    if (target_format != FORMAT_MACOS && target_format != FORMAT_AECB) {
+    if (target_format != FORMAT_MACOS && target_format != FORMAT_AECB &&
+        target_format != FORMAT_EXE && target_format != FORMAT_WSYS) {
         codegen_destroy(gen);
         gen = NULL;
     }
@@ -2900,6 +3939,26 @@ static int run_compiler(CompilerOptions *opts) {
         fprintf(stderr, "Error: Failed to extract zones from binary data\n");
         free(binary_data);
         return 1;
+    }
+
+    /* Static-library contracts append their blobs to ActFlow and patch the
+     * recorded static calls before any container sees the code. */
+    uint8_t *blended_code = NULL;
+    size_t blended_code_size = 0;
+    if (gen) {
+        char blend_err[512];
+        if (codegen_blend_static_blobs(gen, code, code_size,
+                                       &blended_code, &blended_code_size,
+                                       blend_err, sizeof(blend_err)) != 0) {
+            fprintf(stderr, "Error: static library link failed: %s\n",
+                    blend_err[0] ? blend_err : "<unknown>");
+            free(binary_data);
+            return 1;
+        }
+        if (blended_code) {
+            code = blended_code;
+            code_size = blended_code_size;
+        }
     }
     
     /* 对于PE格式，计算entry_point_offset */
@@ -3128,6 +4187,22 @@ static int run_compiler(CompilerOptions *opts) {
             return 1;
         }
 
+        {
+            size_t pin = 0;
+            const CodegenPeImportCall *pe_calls = codegen_pe_import_calls(gen, &pin);
+            for (size_t pi = 0; pi < pin; pi++) {
+                char dll[256];
+                exe_import_dll_name(pe_calls[pi].dll, dll, sizeof(dll));
+                if (EXE_Weaver_AddImport(&weaver_ctx, dll,
+                                         pe_calls[pi].symbol, NULL) != 0) {
+                    fprintf(stderr, "Error: Failed to register PE import '%s!%s'\n",
+                            dll, pe_calls[pi].symbol);
+                    EXE_Weaver_Cleanup(&weaver_ctx);
+                    free(binary_data);
+                    return 1;
+                }
+            }
+        }
         for (import_index = 0;
              import_index < sizeof(g_exe_import_patch_specs) / sizeof(g_exe_import_patch_specs[0]);
              ++import_index) {
@@ -3212,6 +4287,34 @@ static int run_compiler(CompilerOptions *opts) {
             EXE_Weaver_Cleanup(&weaver_ctx);
             free(binary_data);
             return 1;
+        }
+        {
+            size_t pin = 0;
+            const CodegenPeImportCall *pe_calls = codegen_pe_import_calls(gen, &pin);
+            for (size_t pi = 0; pi < pin; pi++) {
+                char dll[256];
+                uint32_t iat = 0;
+                size_t call_off = pe_calls[pi].code_offset;
+                int32_t disp;
+                exe_import_dll_name(pe_calls[pi].dll, dll, sizeof(dll));
+                if (EXE_Weaver_GetImportIatRva(&weaver_ctx, dll,
+                                               pe_calls[pi].symbol, &iat) != 0) {
+                    fprintf(stderr, "Error: PE import '%s!%s' has no IAT slot\n",
+                            dll, pe_calls[pi].symbol);
+                    EXE_Weaver_Cleanup(&weaver_ctx);
+                    free(binary_data);
+                    return 1;
+                }
+                if (call_off + 6 > text_section->raw_size) {
+                    fprintf(stderr, "Error: PE import call site is outside .text\n");
+                    EXE_Weaver_Cleanup(&weaver_ctx);
+                    free(binary_data);
+                    return 1;
+                }
+                disp = (int32_t)(iat - (text_section->virtual_address + (uint32_t)call_off + 6u));
+                write_u32le_at(text_section->raw_data, text_section->raw_size,
+                               call_off + 2, (uint32_t)disp);
+            }
         }
 
         /* Write to file */
@@ -3493,6 +4596,11 @@ static int run_compiler(CompilerOptions *opts) {
         format_result = 0;
     }
     
+    if (gen) {
+        codegen_destroy(gen);
+        gen = NULL;
+    }
+    free(blended_code);
     free(binary_data);
     
     if (format_result != 0) {
@@ -3509,6 +4617,30 @@ static int run_compiler(CompilerOptions *opts) {
     return 0;
 }
 
+
+/* Project manifest discovery.  The name is exactly `config.aecf`; it is looked
+ * up next to the first input source and then in the cwd.  No implicit `aecf`
+ * extension-less file is invented. */
+
+static char *discover_project_config(const CompilerOptions *opts) {
+    char base[4096];
+    char candidate[8192];
+    if (!opts) return NULL;
+    if (opts->config_file && opts->config_file[0]) return NULL;
+    if (opts->input_count > 0 && opts->input_files[0] && opts->input_files[0][0]) {
+        snprintf(base, sizeof(base), "%s", opts->input_files[0]);
+        path_parent_inplace(base);
+        if (!base[0]) snprintf(base, sizeof(base), ".");
+        snprintf(candidate, sizeof(candidate), "%s/config.aecf", base);
+        if (file_is_readable(candidate)) return strdup(candidate);
+    }
+    if (getcwd(base, sizeof(base))) {
+        snprintf(candidate, sizeof(candidate), "%s/config.aecf", base);
+        if (file_is_readable(candidate)) return strdup(candidate);
+    }
+    return NULL;
+}
+
 int main(int argc, char **argv) {
     if (argc > 0 && argv[0]) g_argv0 = argv[0];
     CompilerOptions opts = {0}; // [修改后] 安全地初始化全部字段为0或NULL
@@ -3519,11 +4651,19 @@ int main(int argc, char **argv) {
 
     AecfConfig aecf;
     int aecf_loaded = 0;
+    char *auto_config = discover_project_config(&opts);
+    if (auto_config) {
+        opts.config_file = auto_config;
+        if (opts.verbose) {
+            fprintf(stderr, "[AECF] discovered project manifest: %s\n", auto_config);
+        }
+    }
     
     if (opts.config_file) {
         aecf_config_init(&aecf);
         if (aecf_parse_file(opts.config_file, &aecf) == 0) {
             aecf_loaded = 1;
+            opts.project_config = &aecf;
             /* 智能覆盖层：将 AECF 配置熔接至 CompilerOptions */
             if (aecf.target_format && !opts.emit_format) {
                 opts.output_format = aecf.target_format;
@@ -3581,32 +4721,22 @@ int main(int argc, char **argv) {
                 printf("[INFO] AECF weave blueprint: %s\n", opts.aecb_file);
             }
             
-            /* AELibrary 自动化装配装甲 */
+            /* [Library] lib:yes selects the installed core library.  It never
+             * clones, never reads AELibraryPATH and never writes environment
+             * variables: <install-root>/Library is the one contract. */
             if (aecf.use_lib) {
-                const char *lib_env = getenv("AELibraryPATH");
-                if (!lib_env || lib_env[0] == '\0') {
-                    lib_env = getenv("AELibraryPath");
+                char install_root[1024];
+                if (find_aelibrary_root(install_root, sizeof(install_root)) != 0) {
+                    fprintf(stderr, "[AECF] [Library] lib:yes requires the core library at "
+                                    "<install-root>/Library. Run setup.sh/setup.bat.\n");
+                    aecf_config_destroy(&aecf);
+                    return 1;
                 }
-                
-                if (!lib_env || lib_env[0] == '\0') {
-                    fprintf(stderr, "[AECF] AELibraryPATH not found in env. Initializing Auto-Fetcher...\n");
-                    int ret = system("git clone https://github.com/Aethel-Systems/AELibrary.git !aelibrary");
-                    if (ret == 0) {
-#ifdef _WIN32
-                        _putenv("AELibraryPATH=!aelibrary");
-#else
-                        setenv("AELibraryPATH", "!aelibrary", 1);
-#endif
-                        fprintf(stderr, "[AECF] Successfully securely cloned AELibrary to Local Context '!aelibrary'\n");
-                    } else {
-                        fprintf(stderr, "[FATAL] Failed to fetch AELibrary payload. Verify network capability or manually export AELibraryPATH.\n");
+                if (aecf.lib_model && opts.include_lib_count < 32) {
+                    if (append_library_path_under(&opts, install_root, aecf.lib_model) != 0) {
                         aecf_config_destroy(&aecf);
                         return 1;
                     }
-                }
-                
-                if (aecf.lib_model && opts.include_lib_count < 32) {
-                    append_env_library_path(&opts, aecf.lib_model);
                 }
             }
             
