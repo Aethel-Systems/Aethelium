@@ -273,15 +273,102 @@ metal {
 
 ---
 
-## 7. Modularity & Imports
+## 7. Modularity, Imports and Binary Libraries
 
-Aethelium currently uses compilation rules for automatic imports.
+Imports are resolved by the compiler and compiled into the same unit; they are
+not left to an external build system.
 
-*   `aethelc [Source 1] [Source 2] -o [Output]`
+### 7.1 Core modules
 
-**Note**: Import paths also follow the `/` separator rules.
+`CORE\` is only a prefix.  The logical name after it is looked up in the
+installed `Library/Library.aecf` under `[Module]`; target blocks may override a
+name.  No environment variable is involved.
 
----
+```ae
+import CORE\String
+import CORE\Memory
+import CORE\Collections\Ring
+```
+
+```aecf
+> [Module]
+[String]: [Core/String.ae]
+[Collections/Ring]: [Core/Collections/Ring.ae]
+
+> [Target/Darwin]
+[Module/IO/File]: [Darwin/Core/IO/File.ae]
+```
+
+### 7.2 External packages
+
+A project's `config.aecf` declares third-party roots under `[External]`.  A root
+is a directory or a git/HTTPS URL; it must contain `Package.aecf` with its own
+`[Module]` map.  Deeper levels use the backslash separator, never a dot.
+
+```aecf
+> [External]
+[mylib]: [https://github.com/example/mylib]
+```
+
+```ae
+import mylib
+import mylib\Math
+```
+
+### 7.3 Binary libraries and `use`
+
+An `.aecb` blueprint can declare binary-library contracts at its root:
+
+```aecb
+> [Blueprint] : \vendor\foo
+[Dylib/foo]: [/usr/local/lib/libfoo.dylib]
+[Dll/winfoo]: [winfoo.dll]
+[Static/blob]: [>:vendor-libblob.o]
+[Export/foo/add]: [foo_add]
+[Export/winfoo/messageBox]: [MessageBoxA]
+[Export/blob/add]: [add]
+[StaticOffset/blob/add]: [0x40]
+```
+
+A project binds a name to the blueprint in `config.aecf`:
+
+```aecf
+> [AECB]
+[foo]: [>:vendor-foo.aecb]
+```
+
+The source then declares the ABI of the call and binds the library:
+
+```ae
+use "foo"
+
+@link(dylib: \foo, symbol: "foo_add")
+extern func foo/add(a: Int32, b: Int32) : Int32
+```
+
+- `[Dylib]` is a macOS/Mach-O dependency; the emitter writes a real
+  `LC_LOAD_DYLIB` and chained fixups.
+- `[Dll]` is a Windows PE dependency; the emitter writes a real import
+  directory and calls through the IAT.
+- `[Static]` is a self-contained blob.  The compiler appends it to ActFlow,
+  resolves `[Export]` offsets (explicit `[StaticOffset]` first, then the
+  artifact's ELF/PE/Mach-O symbol table), and patches the call.  Artifacts with
+  unresolved relocations are refused -- a static blob is not a linker.  Use a
+  flat/self-contained blob (or compile the object with unwind tables disabled).
+- `static:` is the `@link` spelling for a static contract; `dll:` selects a
+  Windows loader name; `dylib:` selects a Darwin library.  Binary symbols that
+  contain `_` are quoted: `symbol: "foo_add"`.
+
+`[Strings]` materializes every declared library name/path and export symbol
+after the compiler symbol/import strings.  Expressions `libraries\count`,
+`library\<name>\kind|index`, `exports\count`, and
+`export\<library>/<name>\offset|index` expose the facts to blueprint fields.
+
+### 7.4 Removed and deprecated forms
+
+Legacy relative imports (`import localmod`) are rejected.  `--lib` remains only
+as a compatibility path for pre-import projects; it reads `AELibraryPATH` when
+present, otherwise the installed `Library`, and prints a deprecation warning.
 
 ## 8. Appendix: Operator Cheat Sheet
 

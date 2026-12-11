@@ -267,15 +267,95 @@ metal {
 
 ---
 
-## 7. 模块化与导入
+## 7. 模块化、导入与二进制库
 
-Aethelium 目前使用编译规则自动导入。
+导入由编译器解析并真正编译进同一个编译单元，不再交给外部构建系统。
 
-*   aethelc [源文件1] [源文件2] -o [输出]
+### 7.1 核心库模块
 
-**注意**：导入路径同样遵循 `/` 分隔符规则。
+`CORE\` 只是前缀；其后的逻辑名由已安装的 `Library/Library.aecf` 的
+`[Module]` 清单解析，目标块可以覆盖同名模块。整个过程不读取环境变量。
 
----
+```ae
+import CORE\String
+import CORE\Memory
+import CORE\Collections\Ring
+```
+
+```aecf
+> [Module]
+[String]: [Core/String.ae]
+[Collections/Ring]: [Core/Collections/Ring.ae]
+
+> [Target/Darwin]
+[Module/IO/File]: [Darwin/Core/IO/File.ae]
+```
+
+### 7.2 外部包
+
+项目 `config.aecf` 的 `[External]` 声明第三方库根：可以是目录，也可以是
+git/HTTPS 地址；库根必须包含 `Package.aecf`，其中用自己的 `[Module]` 清单
+声明可导入名。更深层级使用反斜杠，而不是点。
+
+```aecf
+> [External]
+[mylib]: [https://github.com/example/mylib]
+```
+
+```ae
+import mylib
+import mylib\Math
+```
+
+### 7.3 二进制库与 `use`
+
+`.aecb` 蓝图可在根级声明二进制库契约：
+
+```aecb
+> [Blueprint] : \vendor\foo
+[Dylib/foo]: [/usr/local/lib/libfoo.dylib]
+[Dll/winfoo]: [winfoo.dll]
+[Static/blob]: [>:vendor-libblob.o]
+[Export/foo/add]: [foo_add]
+[Export/winfoo/messageBox]: [MessageBoxA]
+[Export/blob/add]: [add]
+[StaticOffset/blob/add]: [0x40]
+```
+
+项目在 `config.aecf` 中把名称绑定到蓝图：
+
+```aecf
+> [AECB]
+[foo]: [>:vendor-foo.aecb]
+```
+
+源码声明调用 ABI 并绑定库：
+
+```ae
+use "foo"
+
+@link(dylib: \foo, symbol: "foo_add")
+extern func foo/add(a: Int32, b: Int32) : Int32
+```
+
+- `[Dylib]` 是 macOS/Mach-O 依赖；发射器写入真实 `LC_LOAD_DYLIB` 与
+  chained fixups。
+- `[Dll]` 是 Windows PE 依赖；发射器写入真实导入表并通过 IAT 调用。
+- `[Static]` 是自包含 blob：编译器把它追加到 ActFlow，解析 `[Export]` 偏移
+  （优先显式 `[StaticOffset]`，否则读工件的 ELF/PE/Mach-O 符号表），再修正
+  调用。含未解析重定位的工件会被拒绝——静态 blob 不是链接器。
+- `@link` 的 `static:` 选择静态契约，`dll:` 选择 Windows 加载名，`dylib:`
+  选择 Darwin 库；含 `_` 的二进制符号要加引号：`symbol: "foo_add"`。
+
+`[Strings]` 会在编译器符号/导入字符串之后追加所有已声明库名、路径和导出
+符号。蓝图字段可使用表达式 `libraries\count`、
+`library\<name>\kind|index`、`exports\count`、
+`export\<library>/<name>\offset|index`。
+
+### 7.4 移除与弃用
+
+旧式相对导入（`import localmod`）已移除。`--lib` 仅作为旧项目的兼容路径：
+有 `AELibraryPATH` 时读它，否则读已安装的 `Library`，并打印弃用警告。
 
 ## 8. 附录：常用运算符速查表
 

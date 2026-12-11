@@ -7,7 +7,7 @@ external symbols, merges objects, or performs library search.  The compiler
 still emits a final binary directly from source.
 
 ```sh
-aethelc app.ae --aecb AELibrary/Formats/elf-arm64.aecb -o build/app
+aethelc app.ae --aecb Library/Formats/elf-arm64.aecb -o build/app
 ```
 
 The driver parses the blueprint **before** codegen so it can learn the ISA,
@@ -107,9 +107,27 @@ ActFlow / MirrorState / ConstantTruth / PulseMemory buffers.
 - `[BitField]: [byte_offset, bit(0..7), width(1..64), expression]` writes a
   little-endian bit field.
 - `[Seal]` accepts `crc32` (4 bytes) and `sha256` (32 bytes).
-- `use "artifact"` in `.ae` adds external bytes as a `use/<stem>` zone; the
-  blueprint places it like any other zone and describes any tables around it.
-  `use` never invokes a linker or an external compiler.
+- `use "artifact"` (legacy raw bytes) adds external bytes as a `use/<stem>`
+  zone; the blueprint places it like any other zone.  New projects bind a name
+  to a blueprint through the project `config.aecf` `[AECB]` table and use a
+  binary-library declaration instead.
+- Binary-library declarations at the document root:
+  - `[Dylib/<name>]: [install path]` -- macOS/Mach-O runtime dependency.
+  - `[Dll/<name>]: [loader name]` -- Windows PE runtime dependency.
+  - `[Static/<name>]: [path]` -- self-contained blob appended to ActFlow.
+  - `[Export/<library>/<aethelium-name>]: [binary symbol]` -- export mapping.
+  - `[StaticOffset/<library>/<aethelium-name>]: [offset]` -- explicit static
+    offset; when absent the compiler reads the artifact's ELF/PE/Mach-O symbol
+    table.  Artifacts with unresolved relocations are refused (fail-closed);
+    produce a flat/self-contained blob (for example, compile the object with
+    unwind tables disabled) rather than a relocatable object with references.
+  - `use "<name>"` in `.ae` resolves through `config.aecf` `[AECB]`; the
+    `@link(dylib:/dll:/static: ...)` declaration names the binary symbol.
+- `[Strings]` appends every declared library name/path and export symbol after
+  the compiler symbol/import strings.  Expressions: `libraries\count`,
+  `library\<name>\kind|index|path|name/offset`, `exports\count`,
+  `export\<library>/<name>\offset|index|symbol`.  `path`/`symbol` are offsets
+  inside `[Strings]` (0 when no `[Strings]` section exists).
 - `[Seal]`: currently `crc32` over `[From, To)`, written at `At`.
 - `[Assert]`: a non-zero expression must hold or the weave fails.
 
@@ -139,7 +157,7 @@ which previously used ADR, shares the same ADRP+ADD fixups.)
 
 Implemented and tested: Blueprint/Image/Segment/Zone/Field/Bytes/Seal/Assert,
 absolute and auto placement, BSS, CRC32, boundary checks, atomic output,
-AECF `[Weave]/[Blueprint]`, and the `AELibrary/Formats/elf-arm64.aecb`
+AECF `[Weave]/[Blueprint]`, and the `Library/Formats/elf-arm64.aecb`
 ELF64/AArch64 ET_EXEC acceptance case.  `tests/aecb/run_aecb_tests.sh`
 compiles that blueprint, verifies the ELF headers, and runs the image in an
 Apple `container` Ubuntu arm64 guest (`hello elf`, exit 0).
@@ -156,5 +174,10 @@ Validation is fail-closed: duplicate segment/zone/table names, overlapping
 zones/segments in file or memory space, out-of-image fields, invalid seal
 ranges and alignment violations are refused.
 
-Still future: relocation/import **section** layouts for dynamic formats.  The
-symbol/import facts themselves are already exposed; AECB describes their bytes.
+Binary-library contracts are implemented for `--format macos` (real
+`LC_LOAD_DYLIB` + chained fixups), `--format exe` (real PE import directory +
+IAT), and static blobs on every code target that keeps ActFlow (append + call
+patch).  The generic `--aecb` image exposes the `[Dylib]/[Dll]/[Static]/[Export]`
+facts for blueprint-authored tables/strings; a blueprint still authors any
+dynamic-loader section bytes itself.  A static blob is not a linker: unresolved
+relocations are refused.

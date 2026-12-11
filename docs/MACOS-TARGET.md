@@ -31,7 +31,7 @@ on arm64.
 ## Runtime contract
 
 The compiler runtime (entry stub, `print`, process exit) is **data**, not C:
-`AELibrary/ABI/darwin-arm64.aecb` declares the `[ABI]` services.
+`Library/ABI/darwin-arm64.aecb` declares the `[ABI]` services.
 
 ```text
 [Runtime/Entry]: [call]
@@ -43,7 +43,7 @@ The compiler runtime (entry stub, `print`, process exit) is **data**, not C:
 function and forwards its return value to `exit(2)`.  `print()` becomes a
 `write(1, buf, len)` call through the same import machinery.
 
-`AELibrary/Darwin/Platform/darwin.ae` is prepended for `--format macos`.  It provides the
+`Library/Darwin/Platform/darwin.ae` is prepended for `--format macos`.  It provides the
 Aethelium-visible wrappers `Runtime/Open`, `Runtime/Read`, `Runtime/Write`,
 `Runtime/Close`, `Runtime/Seek`, `Runtime/Alloc`, `Runtime/Free`, `Runtime/Map`,
 `Runtime/Unmap`, `Runtime/Exit` and the usual open/mmap constants.
@@ -57,6 +57,30 @@ the C symbol:
 @link(dylib: \System, symbol: \malloc)
 extern func Mem/Alloc(size: UInt64) : ptr<UInt8>
 ```
+
+A non-libSystem dylib is bound by an AECB `[Dylib/<name>]` declaration and a
+project `config.aecf` `[AECB]` entry, then imported with `use`:
+
+```aecb
+> [Blueprint] : \vendor\foo
+[Dylib/foo]: [/usr/local/lib/libfoo.dylib]
+[Export/foo/add]: [foo_add]
+```
+
+```aecf
+> [AECB]
+[foo]: [>:vendor-foo.aecb]
+```
+
+```ae
+use "foo"
+@link(dylib: \foo, symbol: "foo_add")
+extern func foo/add(a: Int32, b: Int32) : Int32
+```
+
+The weaver writes `LC_LOAD_DYLIB` for the declared path (not only
+`/usr/lib/libSystem.B.dylib`) and resolves the call through its chained-fixup
+stub/GOT.  Binary symbols containing `_` are quoted.
 
 The weaver collects the called externs, emits one 12-byte AArch64 stub and one
 GOT entry per unique `(dylib, symbol)`, writes a `dyld_chained_import` entry,

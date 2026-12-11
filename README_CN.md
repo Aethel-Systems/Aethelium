@@ -20,6 +20,9 @@ Aethelium 采用独特的 **"Weaver-Filler" (编排-填充)** 双引擎架构，
 
 ```text
 Aethelium/
+├── setup.sh                # 便携安装 (macOS/Linux)：下载 Library + Release 编译器
+├── setup.bat               # 便携安装 (Windows)：下载 Library + Release 编译器
+├── Library/                # AELibrary 检出目录 (setup 生成，git 忽略)
 ├── Makefile                # 统一构建编排系统
 ├── README.md               # 项目技术英文文档
 ├── README_CN.md            # 项目技术中文文档 (本文件)
@@ -39,8 +42,9 @@ Aethelium/
 ## 🧵 宿主目标与通用织机
 
 *   **macOS arm64 动态可执行（`--format macos`）**：直接发射 `MH_EXECUTE`，经 dyld 绑定 libSystem；chained fixups、GOT/桩、`LC_MAIN`、自签名全部由编译器完成，不调用外部 linker/codesign。`print()`、`Runtime/Alloc/Open/Read/Write/Close/Map` 等基础封装随目标默认链接。
-*   **通用 `.aecb` 织机（`--aecb <blueprint>`）**：用 AECF + Aethelium 表达式描述段/区/槽/表/封印；编译器按描述直接发射任意自包含镜像。`AELibrary/Formats/elf-arm64.aecb` 已产出并在 Apple container 的 Ubuntu arm64 中运行通过。
-*   **ABI profile（`AELibrary/ABI/*.aecb`）**：syscall 指令/寄存器/编号、外部 dylib 调用、入口/退出都是数据；Darwin 用 `x16`+libSystem，Linux 用 `x8`+`svc`。
+*   **通用 `.aecb` 织机（`--aecb <blueprint>`）**：用 AECF + Aethelium 表达式描述段/区/槽/表/封印；编译器按描述直接发射任意自包含镜像。`Library/Formats/elf-arm64.aecb` 已产出并在 Apple container 的 Ubuntu arm64 中运行通过。
+*   **ABI profile（`Library/ABI/*.aecb`）**：syscall 指令/寄存器/编号、外部 dylib 调用、入口/退出都是数据；Darwin 用 `x16`+libSystem，Linux 用 `x8`+`svc`。
+*   **二进制库契约**：`.aecb` 的 `[Dylib]` / `[Dll]` / `[Static]` / `[Export]` 声明可被源码 `use` 使用；macOS 真实生成 `LC_LOAD_DYLIB`，Windows 真实生成 PE 导入表/IAT，静态 blob 追加到 ActFlow 并修正调用。
 
 ```sh
 # macOS arm64 原生可执行
@@ -48,7 +52,55 @@ Aethelium/
 /tmp/macos-runtime
 
 # 由 .aecb 描述发射 ELF64/AArch64
-./build/output/aethelc examples/ELFHello.ae --aecb ../AELibrary/Formats/elf-arm64.aecb -o /tmp/hello-elf
+./build/output/aethelc examples/ELFHello.ae --aecb Library/Formats/elf-arm64.aecb -o /tmp/hello-elf
+```
+
+---
+
+## 📦 便携安装与导入
+
+源码仓库本身不包含 AELibrary。根目录的安装脚本把仓库变成可用工具链：
+
+```sh
+# macOS / Linux
+./setup.sh
+
+# Windows
+setup.bat
+```
+
+脚本会：
+
+1. 下载/更新 `AELibrary` 到 `<仓库>/Library`（核心库固定位置，不再依赖 `AELibraryPATH`）；
+2. 从 GitHub Release 下载 `aethelc` / `aethelc.exe` 到 `build/output/`；
+3. macOS 自动移除隔离属性并 ad-hoc 签名；
+4. Windows 若被杀毒/智能应用控制拦截，会提示“安装工具链自编译”或“临时关闭两项防护”两种方案后退出。
+
+### 导入语法
+
+```ae
+import CORE\String              // 核心库模块，由 Library/Library.aecf 的 [Module] 清单解析
+import CORE\Collections\Ring
+import mylib                     // [External] 包
+import mylib\Math               // 更深一层用反斜杠，而不是点
+```
+
+- `CORE\` 只是核心库前缀；逻辑名→文件由 `Library/Library.aecf` 的 `[Module]` 与 `[Target/<Target>]` 覆盖决定。
+- 第三方库在项目 `config.aecf` 的 `[External]` 中声明，库根必须包含 `Package.aecf`，其 `[Module]` 决定可导入名。
+- 旧式相对导入已移除；`--lib` 仅保留兼容并会打印弃用警告。
+
+```aecf
+> [External]
+[mylib]: [https://github.com/example/mylib]
+
+> [AECB]
+[system]: [Library/ABI/darwin-arm64.aecb]
+```
+
+```ae
+use "system"
+@link(dylib: \System, symbol: "write")
+extern func Sys/Write(fd: Int32, buf: ptr<UInt8>, n: UInt64) : Int64
 ```
 
 ---
@@ -56,6 +108,8 @@ Aethelium/
 ## 🛠 构建工作流与依赖
 
 ## Windows用户推荐直接通过Release下载编译器的exe文件，以避免使用Posix模拟层构建源码
+
+> 也可以不构建：运行根目录的 `setup.sh` / `setup.bat` 直接下载官方 Release 二进制。
 
 ### 环境依赖
 

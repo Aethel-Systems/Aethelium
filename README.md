@@ -19,6 +19,9 @@ Aethelium employs a unique **"Weaver-Filler"** dual-engine architecture, achievi
 
 ```text
 Aethelium/
+├── setup.sh                # Portable setup (macOS/Linux): Library + Release binary
+├── setup.bat               # Portable setup (Windows): Library + Release binary
+├── Library/                # AELibrary checkout (created by setup, git-ignored)
 ├── Makefile                # Unified build orchestration system
 ├── README.md               # Project technical documentation (English)
 ├── README_CN.md            # Project technical documentation (Chinese)
@@ -43,12 +46,16 @@ Aethelium/
     default.  No external linker or `codesign` is invoked.
 *   **Generic `.aecb` weaver (`--aecb <blueprint>`)** describes segments,
     zones, fields, tables, seals and assertions in AECF/Aethelium syntax; the
-    compiler emits any self-contained image directly.  `AELibrary/Formats/
+    compiler emits any self-contained image directly.  `Library/Formats/
     elf-arm64.aecb` produces an ELF64/AArch64 executable that runs in an Apple
     container Ubuntu arm64 guest.
-*   **ABI profiles (`AELibrary/ABI/*.aecb`)** make the syscall instruction/register,
+*   **ABI profiles (`Library/ABI/*.aecb`)** make the syscall instruction/register,
     number, dylib calls and entry/exit contract data: Darwin uses `x16` +
     libSystem, Linux uses `x8` + `svc`.
+*   **Binary-library contracts**: `.aecb` `[Dylib]` / `[Dll]` / `[Static]` /
+    `[Export]` declarations are consumed by source `use`.  macOS emits a real
+    `LC_LOAD_DYLIB`; Windows emits a real PE import directory/IAT; static blobs
+    are appended to ActFlow and their calls are patched.
 
 ```sh
 # macOS arm64
@@ -56,7 +63,60 @@ Aethelium/
 /tmp/macos-runtime
 
 # ELF64/AArch64 from a blueprint
-./build/output/aethelc examples/ELFHello.ae --aecb ../AELibrary/Formats/elf-arm64.aecb -o /tmp/hello-elf
+./build/output/aethelc examples/ELFHello.ae --aecb Library/Formats/elf-arm64.aecb -o /tmp/hello-elf
+```
+
+---
+
+## 📦 Portable Setup and Imports
+
+The source repository intentionally does not contain AELibrary.  Run the setup
+script from the repository root:
+
+```sh
+# macOS / Linux
+./setup.sh
+
+# Windows
+setup.bat
+```
+
+The script installs `AELibrary` at `<repo>/Library` (the fixed core-library
+location), downloads the latest `aethelc` / `aethelc.exe` release into
+`build/output/`, removes the macOS quarantine flag and ad-hoc signs the binary.
+On Windows, if antivirus or Smart App Control blocks the binary, it explains
+the two supported options (build from source with a C toolchain, or temporarily
+disable both protections) and exits.
+
+### Import syntax
+
+```ae
+import CORE\String              // core module from Library/Library.aecf [Module]
+import CORE\Collections\Ring
+import mylib                     // [External] package
+import mylib\Math               // deeper levels use backslashes, never dots
+```
+
+* `CORE\` is only a prefix; `Library/Library.aecf` owns the logical-name map
+  through `[Module]` and `[Target/<Target>]` overrides.
+* Third-party packages are declared in the project `config.aecf` under
+  `[External]`; the library root must contain `Package.aecf` with a `[Module]`
+  map.
+* Legacy relative imports are removed.  `--lib` remains only for compatibility
+  and prints a deprecation warning.
+
+```aecf
+> [External]
+[mylib]: [https://github.com/example/mylib]
+
+> [AECB]
+[system]: [Library/ABI/darwin-arm64.aecb]
+```
+
+```ae
+use "system"
+@link(dylib: \System, symbol: "write")
+extern func Sys/Write(fd: Int32, buf: ptr<UInt8>, n: UInt64) : Int64
 ```
 
 ---
@@ -64,6 +124,9 @@ Aethelium/
 ## 🛠 Build Workflow and Dependencies
 
 ## Windows users are recommended to download the compiler's .exe file directly via Release to avoid using a Posix simulation layer to build the source code.
+
+> Building is optional: run `setup.sh` / `setup.bat` to install the official
+> release binary and the core library directly.
 
 ### Environmental Dependencies
 
