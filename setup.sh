@@ -34,6 +34,7 @@ BIN="$BIN_DIR/aethelc"
 
 FORCE=0
 OFFLINE=0
+NO_PATH=0
 REF="main"
 
 usage() {
@@ -45,10 +46,14 @@ Usage: ./setup.sh [options]
 Options:
   --force       Reinstall Library and the aethelc binary even if present
   --offline     Do not touch the network; require existing Library and binary
+  --no-path     Do not add the compiler directory to the login shell PATH
   --ref <ref>   AELibrary git ref to clone (default: main)
   -h, --help    Show this help
 
 The compiler and core library are installed into this repository only.
+After the install the compiler directory is appended to PATH (and to the
+login shell profile), so `aethelc` works from any working directory and
+still resolves <install-root>/Library.
 USAGE
 }
 
@@ -56,6 +61,7 @@ while [ $# -gt 0 ]; do
     case "$1" in
         --force) FORCE=1 ;;
         --offline) OFFLINE=1 ;;
+        --no-path) NO_PATH=1 ;;
         --ref)
             shift
             [ $# -gt 0 ] || { echo "error: --ref needs a value" >&2; exit 2; }
@@ -171,6 +177,102 @@ install_compiler() {
     fi
 }
 
+# POSIX single-quote the path for the shell profile block.
+shell_sq() {
+    printf '%s' "$1" | sed "s/'/'\\''/g"
+}
+
+# Add <repo>/build/output to the login shell PATH.  The compiler resolves the
+# core library relative to its own executable, so a PATH entry is all that is
+# needed for `aethelc` to work from any directory.  The block is rewritten on
+# every run, so a moved checkout does not leave a stale entry behind.
+install_path() {
+    if [ "$NO_PATH" -eq 1 ]; then
+        echo "Skipping PATH setup (--no-path)."
+        return 0
+    fi
+    case ":$PATH:" in
+        *":$BIN_DIR:"*)
+            echo "aethelc is already on PATH: $BIN_DIR"
+            return 0
+            ;;
+    esac
+
+    login_shell="$(basename "${SHELL:-sh}")"
+    case "$login_shell" in
+        zsh)  profile="${ZDOTDIR:-$HOME}/.zshrc" ;;
+        bash) profile="$HOME/.bashrc" ;;
+        *)    profile="$HOME/.profile" ;;
+    esac
+
+    marker_begin="# >>> Aethelium toolchain >>>"
+    marker_end="# <<< Aethelium toolchain <<<"
+    quoted="$(shell_sq "$BIN_DIR")"
+
+    if [ -f "$profile" ]; then
+        tmp_profile="$(mktemp "${TMPDIR:-/tmp}/aethelium-profile.XXXXXX")"
+        awk -v begin="$marker_begin" -v end="$marker_end" '
+            $0 == begin { skip = 1; next }
+            $0 == end   { skip = 0; next }
+            !skip       { print }
+        ' "$profile" > "$tmp_profile"
+        cat "$tmp_profile" > "$profile"
+        rm -f "$tmp_profile"
+    else
+        mkdir -p "$(dirname "$profile")"
+        : > "$profile"
+    fi
+
+    {
+        printf '\n%s\n' "$marker_begin"
+        printf '# Added by Aethelium setup.sh. Remove this block to uninstall.\n'
+        printf 'PATH=%s:%s\n' "'$quoted'" '$PATH'
+        printf 'export PATH\n'
+        printf '%s\n' "$marker_end"
+    } >> "$profile"
+
+    # Export it for this script's own probe; a child process cannot change the
+    # parent shell, so the profile block is what makes it persist.
+    PATH="$BIN_DIR:$PATH"
+    export PATH
+    echo "Added aethelc to PATH in $profile"
+    echo "  Open a new terminal, or run: export PATH=\"$BIN_DIR:\$PATH\""
+}
+
+# Prove the installed binary works from an unrelated directory AND still finds
+# <install-root>/Library through its own location.  A help-only smoke test
+# cannot prove either property.
+verify_portable() {
+    probe_dir="$(mktemp -d "${TMPDIR:-/tmp}/aethelium-probe.XXXXXX")"
+    cat > "$probe_dir/probe.ae" <<'PROBE'
+import CORE\String
+@entry
+func start() : UInt64 {
+    var b: [4]UInt8
+    b[0] = 65 as UInt8
+    b[1] = 66 as UInt8
+    b[2] = 67 as UInt8
+    b[3] = 0 as UInt8
+    return Str/Len(&b[0])
+}
+PROBE
+    if ! ( cd "$probe_dir" && PATH="$BIN_DIR:$PATH" aethelc probe.ae --format aetb -o probe.aetb ) \
+            > "$probe_dir/probe.log" 2>&1; then
+        echo "error: the installed compiler could not build a CORE-importing source" >&2
+        echo "       from an unrelated directory. Log:" >&2
+        sed 's/^/       /' "$probe_dir/probe.log" >&2 || true
+        rm -rf "$probe_dir"
+        return 1
+    fi
+    if [ ! -s "$probe_dir/probe.aetb" ]; then
+        echo "error: the probe compilation produced no artifact" >&2
+        rm -rf "$probe_dir"
+        return 1
+    fi
+    rm -rf "$probe_dir"
+    echo "Portable probe passed: aethelc resolves CORE from an unrelated directory."
+}
+
 smoke_test() {
     set +e
     out="$("$BIN" --help 2>&1)"
@@ -197,6 +299,8 @@ smoke_test() {
 install_library
 install_compiler
 smoke_test
+install_path
+verify_portable
 
 echo
 echo "Aethelium is ready."

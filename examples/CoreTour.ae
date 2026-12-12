@@ -1,0 +1,159 @@
+// CoreTour.ae
+//
+// A small "message pipeline" that exercises all four portable core modules
+// of AELibrary, plus the Darwin runtime (Runtime/Alloc, Runtime/Write, ...):
+//
+//   CORE\Error             error codes: Err/Ok, Err/NoMemory, Err/Invalid
+//   CORE\Memory            Mem/Copy, Mem/Compare, Mem/Set, Mem/Zero
+//   CORE\String            Str/Len, Str/Copy, Str/Equal, Str/Starts
+//   CORE\Collections\Ring  a byte ring whose head/tail really wrap around
+//
+// The pipeline: build a message -> Mem/Copy it into a heap buffer and
+// compare -> Caesar-encrypt it in place -> decrypt it back -> pump the
+// ciphertext through a ring that is smaller than the message (forcing a
+// wrap) -> verify the received stream byte-for-byte -> print the verdict
+// with match.
+//
+// Build & run (macOS arm64):
+//   ./build/output/aethelc examples/CoreTour.ae --format macos -o build/CoreTour
+//   build/CoreTour
+
+import CORE\Error
+import CORE\Memory
+import CORE\String
+import CORE\Collections\Ring
+
+enum Verdict {
+    case Exact
+    case Broken
+}
+
+// In-place Caesar shift over A-Z and a-z; every other byte passes through.
+func cipher/rot(text: ptr<UInt8>, shift: UInt64) : Void {
+    var i: UInt64 = 0
+    var c: UInt64 = 0
+    var upper: UInt64 = 65
+    var lower: UInt64 = 97
+    var span: UInt64 = 26
+    while text[i] != 0 {
+        c = text[i] as UInt64
+        if c >= upper && c <= upper + 25 {
+            text[i] = (upper + (c - upper + shift) % span) as UInt8
+        }
+        if c >= lower && c <= lower + 25 {
+            text[i] = (lower + (c - lower + shift) % span) as UInt8
+        }
+        i = i + 1
+    }
+}
+
+// Move `count` bytes from src to dst through the ring.  The ring is smaller
+// than `count` on purpose: the first half is drained before the second half
+// is pushed, so the write cursor wraps past the end of the storage.  Returns
+// how many bytes arrived.
+func ring/pump(src: ptr<UInt8>, count: UInt64, ring: ptr<Core/Ring>, dst: ptr<UInt8>) : UInt64 {
+    var moved: UInt64 = 0
+    var i: UInt64 = 0
+    var b: UInt8 = 0 as UInt8
+    var half: UInt64 = count ÷ 2
+    while i < half {
+        if Ring/Push(ring, src[i]) {
+            i = i + 1
+        }
+    }
+    while moved < half {
+        if Ring/Pop(ring, &b) {
+            dst[moved] = b
+            moved = moved + 1
+        }
+    }
+    while i < count {
+        if Ring/Push(ring, src[i]) {
+            i = i + 1
+        }
+    }
+    while moved < count {
+        if Ring/Pop(ring, &b) {
+            dst[moved] = b
+            moved = moved + 1
+        }
+    }
+    return moved
+}
+
+@entry
+func app/start() : Int32 {
+    print("=== Aethelium core library tour ===")
+
+    // ---- CORE\String: build the message, measure it, check its prefix ----
+    var msg: [43]UInt8
+    Str/Copy(&msg[0], cast<ptr<UInt8>>("Aethelium compiles straight to bare metal."))
+    var len: UInt64 = Str/Len(&msg[0])
+    print("message:", len, "bytes")
+    if Str/Starts(&msg[0], cast<ptr<UInt8>>("Aethelium")) {
+        print("prefix check: starts with Aethelium")
+    }
+
+    // ---- CORE\Error + the Darwin runtime: a heap buffer ----
+    var heap: ptr<UInt8> = Runtime/Alloc(64)
+    if heap == nil {
+        print("alloc failed")
+        return Err/NoMemory
+    }
+
+    // ---- CORE\Memory: copy the message into the heap and compare ----
+    Mem/Copy(heap, &msg[0], 43)
+    if Mem/Compare(heap, &msg[0], 43) != 0 {
+        Runtime/Free(heap)
+        print("Mem/Copy mismatch")
+        return Err/Invalid
+    }
+    print("Mem/Copy: 43 bytes verified")
+
+    // ---- Caesar round trip, in place on the heap buffer ----
+    cipher/rot(heap, 13)
+    print("cipher +13:")
+    Runtime/Write(1, heap, len)
+    print("")
+    cipher/rot(heap, 13)
+    print("decipher -13:")
+    Runtime/Write(1, heap, len)
+    print("")
+
+    // ---- CORE\Collections\Ring: pump the ciphertext through a wrapping ring ----
+    var ring: Core/Ring
+    var storage: [24]UInt8
+    Ring/Init(&ring, &storage[0], 24)
+    var received: [43]UInt8
+    var moved: UInt64 = ring/pump(heap, len, &ring, &received[0])
+    received[moved] = 0 as UInt8
+
+    // ---- verdict: everything must come out exact ----
+    var verdict: UInt64 = \Exact
+    if !Str/Equal(heap, &msg[0]) { verdict = \Broken }
+    if moved != len { verdict = \Broken }
+    if Mem/Compare(&received[0], heap, len) != 0 { verdict = \Broken }
+
+    match verdict {
+        case \Exact => { print("round trip: exact") }
+        case \Broken => { print("round trip: broken") }
+        default => { print("round trip: unknown") }
+    }
+    if verdict == \Exact {
+        print("ring pump:", moved, "bytes through a 24-byte ring, wrapped")
+    }
+
+    // ---- CORE\Memory: Set and Zero on scratch memory ----
+    Mem/Set(&storage[0], 65 as UInt8, 24)
+    Mem/Zero(&storage[0], 24)
+    if storage[0] == 0 {
+        print("Mem/Set + Mem/Zero verified")
+    }
+
+    Runtime/Free(heap)
+    if verdict != \Exact {
+        return Err/Invalid
+    }
+    print("core tour: ok")
+    return Err/Ok
+}

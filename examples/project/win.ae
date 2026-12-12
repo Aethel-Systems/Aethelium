@@ -1,6 +1,7 @@
 // Windows demo: the same project manifest, a real DLL and a real PE import.
 import CORE\Error
 import demoKit
+import demoKit\Math
 
 use "windemo"
 

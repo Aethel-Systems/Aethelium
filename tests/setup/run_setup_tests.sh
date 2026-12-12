@@ -26,6 +26,13 @@ AETHELC="${1:-$ROOT/build/output/aethelc}"
 OUT="$(mktemp -d "${TMPDIR:-/tmp}/aethelium-setup-tests.XXXXXX")"
 trap 'rm -rf "$OUT"' EXIT
 
+# setup.sh persists its PATH block in the login-shell profile.  Point HOME (and
+# ZDOTDIR) at the throwaway tree so the test never edits the developer's real
+# profile, and so a read-only home cannot masquerade as a setup failure.
+export HOME="$OUT/home"
+export ZDOTDIR="$HOME"
+mkdir -p "$HOME"
+
 PASS=0
 FAIL=0
 ok()  { PASS=$((PASS + 1)); printf 'ok   %s\n' "$1"; }
@@ -97,19 +104,16 @@ done
 ok "setup.bat: release URLs, Library install and Windows guidance present"
 
 # Local mirror download path: verifies the real clone/download flow without
-# touching the network.  The fake release asset is a tiny aethelc stand-in.
+# touching the network.  Both assets must be real: setup.sh finishes by
+# compiling a CORE-importing probe from an unrelated directory, so a one-line
+# fake Library or a stub aethelc would exercise the clone/download and then
+# fail the portable contract it is meant to prove.
 if command -v git >/dev/null 2>&1; then
-    mkdir -p "$OUT/mirror/AELibrary" "$OUT/mirror/release"
-    cat > "$OUT/mirror/AELibrary/Library.aecf" <<'AECF'
-> [Package]
-[Name]: [TestLibrary]
-AECF
-    (cd "$OUT/mirror/AELibrary" && git init -q && git add Library.aecf &&         git -c user.name=test -c user.email=test@example.invalid commit -qm init)
-    cat > "$OUT/mirror/release/aethelc" <<'SH'
-#!/bin/sh
-echo "Aethelium Compiler"
-exit 1
-SH
+    mkdir -p "$OUT/mirror/release"
+    cp -R "$ROOT/Library" "$OUT/mirror/AELibrary"
+    rm -rf "$OUT/mirror/AELibrary/.git" "$OUT/mirror/AELibrary/.DS_Store"
+    (cd "$OUT/mirror/AELibrary" && git init -q && git add -A &&         git -c user.name=test -c user.email=test@example.invalid commit -qm init)
+    cp "$AETHELC" "$OUT/mirror/release/aethelc"
     chmod +x "$OUT/mirror/release/aethelc"
     mkdir -p "$OUT/fresh"
     cp "$ROOT/setup.sh" "$OUT/fresh/setup.sh"
