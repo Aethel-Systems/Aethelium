@@ -1,0 +1,53 @@
+// Compiler regression: `&&` / `||` must short-circuit and must evaluate the
+// right operand with a balanced stack, so a call (especially a Microsoft-x64
+// import) inside the right operand runs with RSP%16==0.
+use "../../Library/Windows/ABI/kernel32.aecb"
+
+@link(dll: \kernel32, symbol: "GetTickCount64")
+extern func K32/Ticks() : UInt64
+
+var calls: UInt64 = 0
+
+func Side/true() : Bool {
+    calls = calls + 1
+    return true
+}
+
+func Side/false() : Bool {
+    calls = calls + 1
+    return false
+}
+
+@entry
+func start() : UInt64 {
+    let left/false: Bool = false && Side/true()
+    if left/false {
+        return 1
+    }
+    let left/true: Bool = true || Side/true()
+    if !left/true {
+        return 2
+    }
+    if calls != 0 {
+        return 3
+    }
+    if true && Side/true() {
+        if calls != 1 {
+            return 4
+        }
+    } else {
+        return 5
+    }
+    if false || Side/false() {
+        return 6
+    }
+    if calls != 2 {
+        return 7
+    }
+    if 1 == 1 && K32/Ticks() > 0 {
+        print("short-circuit ok")
+    } else {
+        return 8
+    }
+    return 0
+}

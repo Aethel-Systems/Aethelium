@@ -2403,28 +2403,58 @@ def check_modulo_aarch64(root: str, aethelc: str, tmp: str) -> None:
 # The codegen family is locked here on the whole target matrix (x86 16/32/64 +
 # aarch64):
 #   * the fixture compiles everywhere -- the parse gate itself;
-#   * the two `||` line writings are BYTE-IDENTICAL function windows, each
-#     carrying BOTH comparisons joined by an `or` (neither operand dropped);
+#   * the two `||` line writings are BYTE-IDENTICAL function windows, and on
+#     x86 they are SHORT-CIRCUIT: the right operand is reached only through a
+#     `je`, so `a || b` / `a && b` never evaluates `b` once `a` decides.  The
+#     right operand's call therefore runs with RSP%16==0 (Microsoft x64 imports
+#     crashed when the old eager join parked the left operand on the stack);
+#   * the x86 short-circuit fragments are REX-free at 16/32 (the old
+#     unconditional `48` made those machines emit 64-bit tests), and the old
+#     eager join (both operands normalized, `and`/`or`, `mov`) is gone;
 #   * the leading-operator `+` chain (the cr6-entry shape) keeps every term on
 #     the returned path -- no dead statement after the `ret` (the SD-10 shape);
 #   * `??` emits its own shape per target: test/jz +2 + mov at 16/32, the REX
 #     forms at 64, CMP X1,#0 + CSEL X0,X1,X0,NE at aarch64 -- the old aarch64
 #     tail silently dropped the operator and returned the right operand;
-#   * the x86 `&&`/`||` join is REX-free at 16/32 (the old unconditional `48`
-#     made those machines emit 64-bit tests) and byte-identical to the locked
-#     x86-64 sequence at 64;
 #   * `÷` folds in a const initializer (the fold table had the never-arithmetic
 #     `/` but not the ruling's division operator).
 # ---------------------------------------------------------------------------
 
 OR_CONT_SRC = os.path.join(CORPUS_POS, "multiline_or_continuation.ae")
 
-# The `||` join as emitted per width: test/setne/movzx on both normalized
-# operands, then and/or, then mov into the accumulator.  The x86-64 form is
-# the locked pre-R-59 byte sequence (the REX guards did not touch it).
-OR_CONT_JOIN_X64 = bytes.fromhex("4885c90f95c10fb6c94885c00f95c00fb6c009c189c8")
-OR_CONT_JOIN_NARROW = bytes.fromhex("85c90f95c10fb6c985c00f95c00fb6c009c189c8")
-OR_CONT_JOIN_REX_HEAD = bytes.fromhex("4885c90f95c1")
+# The pre-short-circuit eager join -- both operands tested/normalized
+# unconditionally, then `and`/`or`, then `mov` -- must never come back: it
+# evaluates the right operand even when the left decides and misaligns RSP for
+# any call in it.
+OR_CONT_EAGER_X64 = bytes.fromhex("4885c90f95c10fb6c94885c00f95c00fb6c009c189c8")
+OR_CONT_EAGER_NARROW = bytes.fromhex("85c90f95c10fb6c985c00f95c00fb6c009c189c8")
+OR_CONT_EAGER_OR_TAIL = bytes.fromhex("0fb6c90fb6c009c189c8")    # or  ecx,eax ; mov eax,ecx
+OR_CONT_EAGER_AND_TAIL = bytes.fromhex("0fb6c90fb6c021c189c8")   # and ecx,eax ; mov eax,ecx
+OR_CONT_EAGER_REX_HEAD = bytes.fromhex("4885c90f95c1")
+
+# The short-circuit shape per x86 width.  `||` emits
+#   test acc,acc ; je R ; mov acc,1 ; jmp E ; R: <right operand> ... E:
+# and `&&` mirrors it, its `je` landing on `xor acc,acc` (the false result).
+# `test_len` is the `test acc,acc` width, `disp` the je/jmp displacement width.
+OR_CONT_SETAE = bytes.fromhex("0f94c0")                       # sete al, one per comparison
+OR_CONT_CMP_X64 = bytes.fromhex("48390424")                   # cmp [rsp],rax (the R-54 form)
+OR_CONT_SHORT = {
+    "x16": dict(test_je=bytes.fromhex("85c00f84"), test_len=2, disp=2,
+                mov1=bytes.fromhex("b80100"), clear=bytes.fromhex("31c0")),
+    "x32": dict(test_je=bytes.fromhex("85c00f84"), test_len=2, disp=4,
+                mov1=bytes.fromhex("b801000000"), clear=bytes.fromhex("31c0")),
+    "x64": dict(test_je=bytes.fromhex("4885c00f84"), test_len=3, disp=4,
+                mov1=bytes.fromhex("48c7c001000000"), clear=bytes.fromhex("31c0")),
+}
+OR_CONT_SHORT_REX = (bytes.fromhex("4885c00f84"), bytes.fromhex("48c7c001"))
+
+
+def _branch_target(win: bytes, rel_pos: int, disp: int) -> int:
+    """Signed displacement target of a je/jmp whose rel bytes start at rel_pos."""
+    rel = int.from_bytes(win[rel_pos:rel_pos + disp], "little", signed=True)
+    return rel_pos + disp + rel
+
+
 # The `??` emission per target: test / jz over the mov / mov (16/32), the REX
 # forms (64), CMP X1,#0 (F100003F) / CSEL X0,X1,X0,NE (9A801020) at aarch64.
 OR_CONT_COALESCE = (
@@ -2459,38 +2489,93 @@ def check_or_continuation(root: str, aethelc: str, tmp: str) -> None:
                  "-- the coalesce operator (or its left operand) was dropped")
             return
 
-    # The x86 `&&`/`||` join: REX only at 64, and the 64 bytes are the locked ones.
-    if OR_CONT_JOIN_X64 not in images["x64"]:
-        fail("or-continuation: the x86-64 `||` join sequence changed "
-             "(test/setne/movzx on both sides, or, mov)")
-        return
-    for tag in ("x16", "x32"):
-        if OR_CONT_JOIN_NARROW not in images[tag]:
-            fail(f"or-continuation: the {tag} `||` join is not the REX-free narrow form")
+    # The x86 `&&`/`||` are SHORT-CIRCUIT.  For every width the two `||`
+    # writings must be byte-identical functions in which the right operand sits
+    # behind a conditional branch, and `&&` must jump to a cleared accumulator
+    # instead of evaluating its right operand.
+    windows = function_windows(images["x64"])
+    for tag in ("x16", "x32", "x64"):
+        spec = OR_CONT_SHORT[tag]
+        or_wins = [w for w in function_windows(images[tag]) if w.count(OR_CONT_SETAE) == 2]
+        if len(or_wins) != 2:
+            fail(f"or-continuation: expected the two `||` writings to emit exactly two "
+                 f"function windows on {tag}, found {len(or_wins)}")
             return
-        if OR_CONT_JOIN_REX_HEAD in images[tag]:
-            fail(f"or-continuation: the {tag} image still carries the unconditional-REX "
-                 "`&&`/`||` test (48 85 C9 0F 95 C1) -- 16/32-bit must not emit REX")
+        if or_wins[0] != or_wins[1]:
+            fail(f"or-continuation: `a ||` at EOL and `|| b` at line head compile to "
+                 f"different code on {tag} -- the line writing must not change the function")
+            return
+        w = or_wins[0]
+        if tag == "x64" and w.count(OR_CONT_CMP_X64) != 2:
+            fail(f"or-continuation: a x86-64 `||` window carries {w.count(OR_CONT_CMP_X64)} "
+                 "comparisons, expected 2 -- both operands must be compared")
+            return
+        setes = [i for i in range(len(w)) if w.startswith(OR_CONT_SETAE, i)]
+        guard = w.find(spec["test_je"], setes[0], setes[1])
+        if guard < 0:
+            fail(f"or-continuation: the {tag} `||` left operand is not guarded -- the "
+                 "right operand is evaluated even when the left already decides (eager join)")
+            return
+        rel_pos = guard + spec["test_len"] + 2
+        target = _branch_target(w, rel_pos, spec["disp"])
+        mov1 = rel_pos + spec["disp"]
+        if w[mov1:mov1 + len(spec["mov1"])] != spec["mov1"]:
+            fail(f"or-continuation: the {tag} `||` short path does not set the "
+                 "accumulator to 1")
+            return
+        jmp_len = 3 if spec["disp"] == 2 else 5
+        jmp_pos = mov1 + len(spec["mov1"])
+        fast_end = jmp_pos + jmp_len
+        if w[jmp_pos:jmp_pos + 1] != b"\xe9" or target != fast_end:
+            fail(f"or-continuation: the {tag} `||` je target is not the right operand "
+                 "-- the short path must jump over it")
+            return
+        if target >= setes[1]:
+            fail(f"or-continuation: the {tag} `||` guard does not skip the right operand")
             return
 
-    # The two `||` writings: byte-identical windows, both operands joined.
-    windows = function_windows(images["x64"])
-    join_tail = bytes.fromhex("0fb6c009c189c8")   # movzx eax,al ; or ecx,eax ; mov eax,ecx
-    or_wins = [w for w in windows if join_tail in w]
-    if len(or_wins) != 2:
-        fail(f"or-continuation: expected the two `||` writings to emit exactly two "
-             f"function windows, found {len(or_wins)}")
-        return
-    if or_wins[0] != or_wins[1]:
-        fail("or-continuation: `a ||` at EOL and `|| b` at line head compile to "
-             "different code -- the line writing must not change the function")
-        return
-    cmp_form = bytes.fromhex("48390424")          # cmp [rsp],rax (the R-54 comparison form)
-    for w in or_wins:
-        if w.count(cmp_form) != 2:
-            fail(f"or-continuation: a `||` window carries {w.count(cmp_form)} comparisons, "
-                 "expected 2 -- both operands must be evaluated and joined")
+        # `&&` (the three-operand chain): each right operand sits on the
+        # fall-through and the `je` lands on `xor acc,acc`, so a false left
+        # operand never evaluates it.
+        and_wins = [w2 for w2 in function_windows(images[tag])
+                    if w2.count(OR_CONT_SETAE) == 3]
+        if len(and_wins) != 1:
+            fail(f"or-continuation: expected one three-operand `&&` window on {tag}, "
+                 f"found {len(and_wins)}")
             return
+        aw = and_wins[0]
+        asetes = [i for i in range(len(aw)) if aw.startswith(OR_CONT_SETAE, i)]
+        for k in range(2):
+            aguard = aw.find(spec["test_je"], asetes[k], asetes[k + 1])
+            if aguard < 0:
+                fail(f"or-continuation: the {tag} `&&` operand {k + 1} is not guarded -- "
+                     "the next operand is evaluated unconditionally")
+                return
+            arel = aguard + spec["test_len"] + 2
+            atarget = _branch_target(aw, arel, spec["disp"])
+            if (atarget <= asetes[k + 1] or atarget + 2 > len(aw) or
+                    aw[atarget:atarget + 2] != spec["clear"]):
+                fail(f"or-continuation: the {tag} `&&` false path does not clear the "
+                     "accumulator -- the right operand is evaluated unconditionally")
+                return
+
+    # The eager join is gone on every width, and 16/32 carry no REX prefix on
+    # the short-circuit fragments (that was the pre-R-59 width defect).
+    for tag in ("x16", "x32", "x64"):
+        for old in (OR_CONT_EAGER_X64, OR_CONT_EAGER_NARROW, OR_CONT_EAGER_OR_TAIL,
+                    OR_CONT_EAGER_AND_TAIL, OR_CONT_EAGER_REX_HEAD):
+            if old in images[tag]:
+                fail(f"or-continuation: the {tag} image still carries the eager "
+                     f"`&&`/`||` join ({old.hex(' ')}) -- the right operand is "
+                     "evaluated even when the left already decides")
+                return
+    for tag in ("x16", "x32"):
+        for rex in OR_CONT_SHORT_REX:
+            if rex in images[tag]:
+                fail(f"or-continuation: the {tag} short-circuit fragment carries an "
+                     f"unconditional REX prefix ({rex.hex(' ')}) -- 16/32-bit must "
+                     "not emit 64-bit tests or accumulator moves")
+                return
 
     # The leading-operator `+` chain (the cr6-entry shape): every term on the path.
     def mov_imm(v: int) -> bytes:
@@ -2510,10 +2595,11 @@ def check_or_continuation(root: str, aethelc: str, tmp: str) -> None:
              "expected >= 2 -- every term must be added on the returned path")
         return
 
-    ok("or-continuation: `a ||\\n b` and `a\\n || b` are byte-identical functions with both "
-       "comparisons joined; `&&`/`??`/leading-`+` chains stay whole on x86 16/32/64 and "
-       "aarch64; `??` emits test/jz/mov (16/32), REX forms (64) and CMP/CSEL (aarch64); "
-       "`÷` folds in const position")
+    ok("or-continuation: `a ||\\n b` and `a\\n || b` are byte-identical functions and, on "
+       "x86 16/32/64, genuinely short-circuit (the right operand is reachable only through "
+       "a `je`; `&&` jumps to a cleared accumulator); the fragments stay REX-free at 16/32; "
+       "`??` emits test/jz/mov (16/32), REX forms (64) and CMP/CSEL (aarch64); the "
+       "leading-`+` chain stays whole; `÷` folds in const position")
 
 
 CHECKS = {

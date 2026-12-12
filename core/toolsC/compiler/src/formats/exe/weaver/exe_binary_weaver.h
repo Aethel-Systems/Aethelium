@@ -43,8 +43,8 @@ extern "C" {
 #define EXE_WIN64_SECTION_HEADER_SIZE            40U
 #define EXE_WIN64_DATA_DIRECTORIES_COUNT         16U
 #define EXE_WIN64_MAX_SECTIONS                   8U
-#define EXE_WIN64_MAX_IMPORT_LIBRARIES           8U
-#define EXE_WIN64_MAX_IMPORTS_PER_LIBRARY        32U
+#define EXE_WIN64_MAX_IMPORT_LIBRARIES           32U
+#define EXE_WIN64_MAX_IMPORTS_PER_LIBRARY        128U
 #define EXE_WIN64_MAX_UNWIND_RECORDS             64U
 #define EXE_WIN64_MAX_RELOCATIONS                256U
 
@@ -252,7 +252,7 @@ typedef struct {
     uint32_t entry_point_rva;
     uint32_t header_size;
 
-    EXE_Import_Library imports[EXE_WIN64_MAX_IMPORT_LIBRARIES];
+    EXE_Import_Library *imports;   /* heap: 32 x 128 entries, see Initialize */
     uint32_t import_library_count;
     uint32_t import_table_rva;
     uint32_t import_table_size;

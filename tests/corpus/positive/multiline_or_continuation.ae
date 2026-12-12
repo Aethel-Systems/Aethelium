@@ -35,14 +35,18 @@
  *     silently dropped it (the right operand came back as the result).  It is
  *     test/jz/mov at 16/32, the REX forms at 64, CMP/CSEL at aarch64;
  *   * the x86 `&&`/`||` sequence carried an unconditional REX prefix, so the
- *     16/32-bit machines emitted 64-bit tests;
+ *     16/32-bit machines emitted 64-bit tests; it also evaluated both operands
+ *     eagerly -- the join now short-circuits, its guard staying REX-free at
+ *     16/32;
  *   * `÷` was missing from the constant-fold table while the never-arithmetic
  *     `/` folded (owner ruling: division is `÷` and nothing else).
  *
  * or/eol and or/lead are the SAME function in the two line writings -- their
- * emitted windows must be byte-identical, with both comparisons joined by an
- * `or`.  sum/lead is the cr6-entry shape (leading-operator `+` lines): every
- * term must stay on the returned path, never a dead statement after `ret`.
+ * emitted windows must be byte-identical, and on x86 the right operand sits
+ * behind the short-circuit guard (`je`), so it is never evaluated once the
+ * left operand decides.  sum/lead is the cr6-entry shape (leading-operator `+`
+ * lines): every term must stay on the returned path, never a dead statement
+ * after `ret`.
  */
 
 func or/eol(a: UInt64, b: UInt64) : UInt64 {

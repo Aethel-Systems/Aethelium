@@ -67,8 +67,63 @@ AE
 OUTPUT="$("$OUT/coretest" 2>&1)"; RC=$?
 if [ "$RC" -eq 0 ] && printf '%s' "$OUTPUT" | grep -q 'core ok'; then
     echo "ok   AELibrary: portable Memory/String/Ring + Darwin runtime"
-    echo "RESULT: PASS"
 else
     echo "FAIL: core run rc=$RC stdout='$OUTPUT'"
+    exit 1
+fi
+
+# Regression: an array/pointer field reached through a struct pointer must be
+# indexed from the field's value (`b\data[i]` == b->data[i]), never from the
+# struct base.  This used to read the first byte of the pointer itself.
+cat > "$OUT/ptrfield.ae" <<'AE'
+struct PtrFieldBox {
+    data: ptr<UInt8>
+}
+
+@packed
+struct PtrFieldWide {
+    pad: UInt8
+    text: ptr<UInt16>
+}
+
+func PtrField/pick(box: ptr<PtrFieldBox>) : UInt8 {
+    return box\data[2]
+}
+
+func PtrField/pick/wide(box: ptr<PtrFieldWide>) : UInt16 {
+    return box\text[1]
+}
+
+@entry
+func app/start() : Int32 {
+    var box: PtrFieldBox
+    box\data = cast<ptr<UInt8>>("abcdef")
+    if PtrField/pick(&box) != 99 {
+        return 1
+    }
+    var units: [4]UInt16
+    units[0] = 65
+    units[1] = 66
+    units[2] = 67
+    units[3] = 0
+    var wide: PtrFieldWide
+    wide\pad = 0
+    wide\text = &units[0]
+    if PtrField/pick/wide(&wide) != 66 {
+        return 2
+    }
+    print("ptrfield ok")
+    return 0
+}
+AE
+"$AETHELC" "$OUT/ptrfield.ae" --format macos -o "$OUT/ptrfield" >"$OUT/ptrfield.log" 2>&1 || {
+    echo "FAIL: ptrfield compile: $(tail -3 "$OUT/ptrfield.log" | tr '\n' ' ')"; exit 1;
+}
+PF_OUTPUT="$("$OUT/ptrfield" 2>&1)"; PF_RC=$?
+if [ "$PF_RC" -eq 0 ] && printf '%s' "$PF_OUTPUT" | grep -q 'ptrfield ok'; then
+    echo "ok   compiler: pointer-typed struct field is indexed from its value"
+    echo "RESULT: PASS"
+else
+    echo "FAIL: ptrfield run rc=$PF_RC stdout='$PF_OUTPUT'"
     exit 1
 fi

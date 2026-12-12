@@ -85,7 +85,13 @@
 #endif
 #include <sys/stat.h>
 #ifdef _WIN32
+/* mingw-w64's winnt.h declares the enumerator `TokenType` inside
+ * `_TOKEN_INFORMATION_CLASS`, which collides with the lexer's `TokenType`
+ * typedef (aec_lexer.h).  Rename the enumerator for the duration of the
+ * include so both declarations can coexist. */
+#define TokenType AethelWinNT_TokenType
 #include <windows.h>
+#undef TokenType
 #include <direct.h>
 #include <io.h>
 #include <fcntl.h>
@@ -98,6 +104,21 @@
 #include <strings.h>
 #ifdef __APPLE__
 #include <mach-o/dyld.h>
+#endif
+
+/* Portability: MinGW's `struct dirent` has no `d_type`, so fall back to
+ * stat()ing the entry path there. */
+#ifdef _WIN32
+static int dirent_is_dir(const char *dir, const struct dirent *ent) {
+    char path[4096];
+    struct stat st;
+    snprintf(path, sizeof(path), "%s/%s", dir, ent->d_name);
+    if (stat(path, &st) != 0) return 0;
+    return S_ISDIR(st.st_mode) ? 1 : 0;
+}
+#define DIRENT_IS_DIR(dir, ent) dirent_is_dir((dir), (ent))
+#else
+#define DIRENT_IS_DIR(dir, ent) ((ent)->d_type == DT_DIR)
 #endif
 
 #define MAX_INPUT_FILES 128
@@ -1523,7 +1544,17 @@ static void print_usage(const char *prog) {
     fprintf(stderr, "  ISO:     %s /iso /o:<output.iso> /kernel:<kernel> /efi:<boot.efi> [/size:<MB>]\n", prog);
     fprintf(stderr, "  Build:   %s build [/config:<config.aecf>] [/v]\n", prog);
     fprintf(stderr, "\nOutput Formats:\n");
-    fprintf(stderr, "  /emit:<aetb|let|aki|srv|hda|efi|pe|exe|bin|rom|macho|macos|im4p|wsys>\n");
+    fprintf(stderr, "  /format:<aetb|aeb|let|aki|srv|hda|efi|pe|exe|bin|rom|macho|macos|im4p|wsys>\n");
+    fprintf(stderr, "  /emit:<aetb|aeb|let|aki|srv|hda|efi|pe|exe|bin|rom|macho|macos|im4p|wsys>\n");
+    fprintf(stderr, "\nICC / ABI Options:\n");
+    fprintf(stderr, "  /dump-abi-prelude:<path|->  Write the embedded ABI prelude and exit\n");
+    fprintf(stderr, "  /no-abi-prelude             Do not implicitly compile the ABI prelude\n");
+    fprintf(stderr, "\nSRV Options (E-0.4):\n");
+    fprintf(stderr, "  /srv-domain:<D>      sphere/id domain\n");
+    fprintf(stderr, "  /srv-function:<F>    sphere/id function\n");
+    fprintf(stderr, "  /srv-sip-policy:<n>  sip/policy bitmap (default 0 = deny-by-default)\n");
+    fprintf(stderr, "  /srv-privilege:<n>   privilege/lvl (default 0)\n");
+    fprintf(stderr, "  /srv-mode:<0|1|2>    mode/behavior (0 sandbox / 1 architect / 2 shared)\n");
     fprintf(stderr, "\nBare-metal Mach-O (Apple Silicon) Options:\n");
     fprintf(stderr, "  /emit:macho         Generate bare-metal Mach-O firmware image\n");
     fprintf(stderr, "  /base:<address>     Physical load address (default: 0x800000000)\n");
@@ -1688,7 +1719,162 @@ static void compiler_options_init(CompilerOptions *opts) {
     opts->srv_mode_behavior = 2;       /* 缺省 = 共有（与既有 .srv 行为一致） */
 }
 
+#ifdef _WIN32
+/* ---------------------------------------------------------------------------
+ * Windows command line normalization.
+ *
+ * The canonical Windows spelling is the forward-slash form (`/format:exe`,
+ * `/o:app.exe`, `/help`).  That is the form setup.bat, the release notes and
+ * every Windows build script use.  Historically this file also accepted the
+ * POSIX spelling on non-Windows hosts, and the two dialects drifted: `--help`
+ * was treated as an input file on Windows, and value options such as
+ * `--aecb`/`--srv-domain` did not exist at all.
+ *
+ * `win_normalize_argv` rewrites the POSIX spelling into the canonical
+ * `/name:value` form before the single Windows parser below sees it, so the
+ * Windows parser remains the only definition of option semantics.  The
+ * returned strings live for the whole process because CompilerOptions keeps
+ * pointers into argv.
+ * ------------------------------------------------------------------------- */
+static char *win_arg_dup(const char *s) {
+    size_t n = strlen(s) + 1;
+    char *p = (char *)malloc(n);
+    if (p) memcpy(p, s, n);
+    return p;
+}
+
+static char *win_arg_join(const char *a, const char *b) {
+    size_t na = strlen(a), nb = strlen(b);
+    char *p = (char *)malloc(na + nb + 1);
+    if (!p) return NULL;
+    memcpy(p, a, na);
+    memcpy(p + na, b, nb);
+    p[na + nb] = '\0';
+    return p;
+}
+
+static int win_option_takes_value(const char *name) {
+    static const char *const names[] = {
+        "verify-let-contract", "dump-reloc-dna", "kernel", "efi", "size",
+        "side", "rom-size", "entry", "mode", "aecb", "emit", "format",
+        "machine-bits", "isa", "bin-entry", "target", "include-lib", "lib",
+        "base", "srv-domain", "srv-function", "srv-sip-policy",
+        "srv-privilege", "srv-mode", "dump-abi-prelude", NULL
+    };
+    size_t i;
+    for (i = 0; names[i]; i++) {
+        if (strcmp(names[i], name) == 0) return 1;
+    }
+    return 0;
+}
+
+static int win_normalize_argv(int argc, char **argv, char ***out_argv, int *out_argc) {
+    char **dst;
+    int i;
+    int n = 0;
+
+    if (!argv || !out_argv) return -1;
+    dst = (char **)calloc((size_t)argc + 2, sizeof(char *));
+    if (!dst) return -1;
+    dst[n++] = argv[0];
+
+    for (i = 1; i < argc; i++) {
+        const char *a = argv[i];
+        char *made = NULL;
+
+        if (strcmp(a, "-h") == 0) {
+            made = win_arg_dup("/help");
+        } else if (strcmp(a, "-v") == 0) {
+            made = win_arg_dup("/v");
+        } else if (strcmp(a, "-o") == 0) {
+            if (i + 1 < argc) made = win_arg_join("/o:", argv[++i]);
+            else made = win_arg_dup("/o:");
+        } else if (strcmp(a, "-c") == 0 || strcmp(a, "--config") == 0) {
+            if (i + 1 < argc && argv[i + 1][0] != '-' && argv[i + 1][0] != '/') {
+                made = win_arg_join("/config:", argv[++i]);
+            } else {
+                made = win_arg_dup("/config");
+            }
+        } else if (strncmp(a, "-O", 2) == 0) {
+            made = win_arg_join("/O", a + 2);
+        } else if (strcmp(a, "--is") == 0 && i + 2 < argc) {
+            /* `--is im4p <identifier>` -> `/is:im4p:<identifier>` */
+            size_t need = strlen("/is:") + strlen(argv[i + 1]) +
+                          strlen(argv[i + 2]) + 3;
+            char *triple = (char *)malloc(need);
+            if (triple) {
+                snprintf(triple, need, "/is:%s:%s", argv[i + 1], argv[i + 2]);
+                made = triple;
+                i += 2;
+            }
+        } else if (strncmp(a, "--", 2) == 0) {
+            const char *name = a + 2;
+            const char *eq = strchr(name, '=');
+            size_t nl = eq ? (size_t)(eq - name) : strlen(name);
+            if (nl > 0 && nl < 96) {
+                char namebuf[96];
+                memcpy(namebuf, name, nl);
+                namebuf[nl] = '\0';
+                if (win_option_takes_value(namebuf)) {
+                    if (eq) {
+                        char *prefix = win_arg_join("/", namebuf);
+                        if (prefix) {
+                            char *sep = win_arg_join(prefix, ":");
+                            if (sep) made = win_arg_join(sep, eq + 1);
+                            free(sep);
+                            free(prefix);
+                        }
+                    } else if (i + 1 < argc) {
+                        char *prefix = win_arg_join("/", namebuf);
+                        if (prefix) {
+                            char *sep = win_arg_join(prefix, ":");
+                            if (sep) made = win_arg_join(sep, argv[++i]);
+                            free(sep);
+                            free(prefix);
+                        }
+                    } else {
+                        char *prefix = win_arg_join("/", namebuf);
+                        if (prefix) {
+                            char *sep = win_arg_join(prefix, ":");
+                            free(prefix);
+                            made = sep;
+                        }
+                    }
+                } else {
+                    char *prefix = win_arg_join("/", namebuf);
+                    made = prefix;
+                }
+            }
+        }
+
+        if (!made) made = win_arg_dup(a);
+        if (!made) {
+            size_t k;
+            for (k = 0; k < (size_t)n; k++) free(dst[k]);
+            free(dst);
+            return -1;
+        }
+        dst[n++] = made;
+    }
+
+    dst[n] = NULL;
+    *out_argv = dst;
+    if (out_argc) *out_argc = n;
+    return 0;
+}
+#endif /* _WIN32 */
+
 static int parse_args(int argc, char **argv, CompilerOptions *opts) {
+#ifdef _WIN32
+    {
+        char **normalized = NULL;
+        int normalized_argc = 0;
+        if (win_normalize_argv(argc, argv, &normalized, &normalized_argc) == 0 && normalized) {
+            argv = normalized;
+            argc = normalized_argc;
+        }
+    }
+#endif
     if (argc < 2) {
         print_usage(argv[0]);
         return 1;
@@ -1754,7 +1940,8 @@ static int parse_args(int argc, char **argv, CompilerOptions *opts) {
             if (strcmp(fmt, "aetb") == 0 || strcmp(fmt, "let") == 0 || strcmp(fmt, "aki") == 0 ||
                 strcmp(fmt, "efi") == 0 || strcmp(fmt, "uefi_app") == 0 || strcmp(fmt, "pe") == 0 ||
                 strcmp(fmt, "hda") == 0 || strcmp(fmt, "srv") == 0 || strcmp(fmt, "bin") == 0 ||
-                strcmp(fmt, "rom") == 0 || strcmp(fmt, "macho") == 0 || strcmp(fmt, "macos") == 0 || strcmp(fmt, "im4p") == 0 || strcmp(fmt, "exe") == 0 || strcmp(fmt, "wsys") == 0) {
+                strcmp(fmt, "rom") == 0 || strcmp(fmt, "macho") == 0 || strcmp(fmt, "macos") == 0 || strcmp(fmt, "im4p") == 0 || strcmp(fmt, "exe") == 0 || strcmp(fmt, "wsys") == 0 ||
+                strcmp(fmt, "aeb") == 0) {
                 opts->output_format = fmt;
                 opts->emit_format = fmt;
             } else {
@@ -1762,14 +1949,37 @@ static int parse_args(int argc, char **argv, CompilerOptions *opts) {
                 return 1;
             }
         } else if (strncmp(argv[i], "/format:", 8) == 0) {
+            /* /format: is the canonical Windows output selector; validate it
+             * with the same list as /emit: so a typo fails here instead of
+             * silently producing the default format. */
             const char *fmt = argv[i] + 8;
-            opts->output_format = fmt;
-            opts->emit_format = fmt;
+            if (strcmp(fmt, "aetb") == 0 || strcmp(fmt, "aeb") == 0 || strcmp(fmt, "let") == 0 ||
+                strcmp(fmt, "aki") == 0 || strcmp(fmt, "efi") == 0 || strcmp(fmt, "uefi_app") == 0 ||
+                strcmp(fmt, "pe") == 0 || strcmp(fmt, "hda") == 0 || strcmp(fmt, "srv") == 0 ||
+                strcmp(fmt, "bin") == 0 || strcmp(fmt, "rom") == 0 || strcmp(fmt, "macho") == 0 ||
+                strcmp(fmt, "macos") == 0 || strcmp(fmt, "im4p") == 0 || strcmp(fmt, "exe") == 0 ||
+                strcmp(fmt, "wsys") == 0) {
+                opts->output_format = fmt;
+                opts->emit_format = fmt;
+            } else {
+                fprintf(stderr, "Error: unsupported format '%s'\n", fmt);
+                return 1;
+            }
         } else if (strncmp(argv[i], "/machine-bits:", 14) == 0) {
             opts->machine_bits = atoi(argv[i] + 14);
+            if (!(opts->machine_bits == 16 || opts->machine_bits == 32 || opts->machine_bits == 64)) {
+                fprintf(stderr, "Error: /machine-bits: must be 16/32/64\n");
+                return 1;
+            }
         } else if (strncmp(argv[i], "/isa:", 5) == 0) {
             opts->isa = argv[i] + 5;
             opts->isa_explicit = 1;
+            if (strcmp(opts->isa, "x86") != 0 &&
+                strcmp(opts->isa, "x86_64") != 0 &&
+                strcmp(opts->isa, "aarch64") != 0) {
+                fprintf(stderr, "Error: /isa: must be x86|x86_64|aarch64\n");
+                return 1;
+            }
         } else if (strncmp(argv[i], "/bin-entry:", 11) == 0) {
             opts->bin_entry = argv[i] + 11;
             if (parse_u64(opts->bin_entry, &opts->bin_entry_offset) == 0) {
@@ -1790,7 +2000,34 @@ static int parse_args(int argc, char **argv, CompilerOptions *opts) {
         } else if (strncmp(argv[i], "/config:", 8) == 0) {
             opts->config_file = argv[i] + 8;
         } else if (strncmp(argv[i], "/target:", 8) == 0) {
-            opts->target_mode = argv[i] + 8;
+            const char *target = argv[i] + 8;
+            if (strcmp(target, "application") == 0 || strcmp(target, "kernel") == 0) {
+                opts->target_mode = target;
+            } else {
+                fprintf(stderr, "Error: /target: must be application or kernel\n");
+                return 1;
+            }
+        } else if (strncmp(argv[i], "/aecb:", 6) == 0) {
+            if (argv[i][6] == '\0') {
+                fprintf(stderr, "Error: /aecb: requires a blueprint path\n");
+                return 1;
+            }
+            opts->aecb_file = argv[i] + 6;
+        } else if (strcmp(argv[i], "/no-abi-prelude") == 0) {
+            opts->no_abi_prelude = 1;
+        } else if (strncmp(argv[i], "/dump-abi-prelude:", 18) == 0) {
+            opts->dump_abi_prelude = argv[i] + 18;
+        } else if (strncmp(argv[i], "/srv-domain:", 12) == 0) {
+            opts->srv_domain = argv[i] + 12;
+        } else if (strncmp(argv[i], "/srv-function:", 14) == 0) {
+            opts->srv_function = argv[i] + 14;
+        } else if (strncmp(argv[i], "/srv-sip-policy:", 16) == 0) {
+            opts->srv_sip_policy = strtoull(argv[i] + 16, NULL, 0);
+            opts->srv_has_sip_policy = 1;
+        } else if (strncmp(argv[i], "/srv-privilege:", 15) == 0) {
+            opts->srv_privilege_level = atoi(argv[i] + 15);
+        } else if (strncmp(argv[i], "/srv-mode:", 10) == 0) {
+            opts->srv_mode_behavior = atoi(argv[i] + 10);
         } else if (strcmp(argv[i], "/freestanding") == 0) {
             opts->freestanding = 1;
         } else if (strcmp(argv[i], "/no-stack-check") == 0) {
@@ -2454,7 +2691,7 @@ static int merge_semantic_result(SemanticResult *dst, const SemanticResult *src)
     }
 
     for (i = 0; i < src->import_count; i++) {
-        if (dst->import_count >= 128) {
+        if (dst->import_count >= 256) {
             fprintf(stderr, "Error: Semantic import table overflow while merging\n");
             return -1;
         }
@@ -2761,7 +2998,7 @@ static int external_url_root(const AecfConfig *aecf, const char *url,
                         int dirs = 0;
                         while ((ent = readdir(d)) != NULL) {
                             if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) continue;
-                            if (ent->d_type == DT_DIR) {
+                            if (DIRENT_IS_DIR(tmp, ent)) {
                                 dirs++;
                                 snprintf(only, sizeof(only), "%s/%s", tmp, ent->d_name);
                             }

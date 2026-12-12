@@ -1251,31 +1251,42 @@ assert src.count(old) == 1, "anchor missing (%d)" % src.count(old)
 open(p, "w", encoding="utf-8").write(src.replace(old, new, 1))
 '
 
-# --- R-59/B: the x86 `&&`/`||` tests go back to an unconditional REX ----------
-# The 16/32-bit machines emit `48 85 C9` (a 64-bit test) again -- the exact
-# pre-fix width defect.  The no-REX assertion on the x16/x32 images fires =>
-# detected.
+# --- R-59/B: the x86 short-circuit tests go back to an unconditional REX -----
+# The 16/32-bit machines emit `48 85 C0` (a 64-bit test) again -- the exact
+# pre-fix width defect, now on the short-circuit path.  The no-REX assertion on
+# the short-circuit fragments in the x16/x32 images fires => detected.
 run_mutation "logical-and-or-rex-unconditional" "or-continuation" \
   "core/toolsC/compiler/src/middleend/codegen/aec_codegen.c" '
 import os
 p = os.path.join(os.environ["MUT_ROOT"], "core/toolsC/compiler/src/middleend/codegen/aec_codegen.c")
 src = open(p, encoding="utf-8").read()
-subs = [
-  ("""                if (mc_is_x64(ctx) && mc_emit_u8(&ctx->code, 0x48) != 0) return -1;
-                if (mc_emit_u8(&ctx->code, 0x85) != 0 || mc_emit_u8(&ctx->code, 0xC9) != 0) return -1; /* test cx/ecx/rcx */
-                if (mc_emit_u8(&ctx->code, 0x0F) != 0 || mc_emit_u8(&ctx->code, 0x95) != 0 || mc_emit_u8(&ctx->code, 0xC1) != 0) return -1; /* setne cl */""",
-   """                if (mc_emit_u8(&ctx->code, 0x48) != 0) return -1;   /* MUTATION: unconditional REX */
-                if (mc_emit_u8(&ctx->code, 0x85) != 0 || mc_emit_u8(&ctx->code, 0xC9) != 0) return -1; /* test cx/ecx/rcx */
-                if (mc_emit_u8(&ctx->code, 0x0F) != 0 || mc_emit_u8(&ctx->code, 0x95) != 0 || mc_emit_u8(&ctx->code, 0xC1) != 0) return -1; /* setne cl */"""),
-  ("""                if (mc_is_x64(ctx) && mc_emit_u8(&ctx->code, 0x48) != 0) return -1;
-                if (mc_emit_u8(&ctx->code, 0x85) != 0 || mc_emit_u8(&ctx->code, 0xC0) != 0) return -1; /* test ax/eax/rax */""",
-   """                if (mc_emit_u8(&ctx->code, 0x48) != 0) return -1;   /* MUTATION: unconditional REX */
-                if (mc_emit_u8(&ctx->code, 0x85) != 0 || mc_emit_u8(&ctx->code, 0xC0) != 0) return -1; /* test ax/eax/rax */"""),
-]
-for old, new in subs:
-    assert src.count(old) == 1, "anchor missing (%d)" % src.count(old)
-    src = src.replace(old, new, 1)
-open(p, "w", encoding="utf-8").write(src)
+old = """                if (mc_emit_expr(ctx, expr->data.binary_op.left) != 0) return -1;
+                if (mc_is_x64(ctx) && mc_emit_u8(&ctx->code, 0x48) != 0) return -1;
+                if (mc_emit_u8(&ctx->code, 0x85) != 0 || mc_emit_u8(&ctx->code, 0xC0) != 0) return -1; /* test rax, rax */"""
+new = """                if (mc_emit_expr(ctx, expr->data.binary_op.left) != 0) return -1;
+                if (mc_emit_u8(&ctx->code, 0x48) != 0) return -1;   /* MUTATION: unconditional REX */
+                if (mc_emit_u8(&ctx->code, 0x85) != 0 || mc_emit_u8(&ctx->code, 0xC0) != 0) return -1; /* test rax, rax */"""
+assert src.count(old) == 1, "anchor missing (%d)" % src.count(old)
+open(p, "w", encoding="utf-8").write(src.replace(old, new, 1))
+'
+
+# --- short-circuit: the `||` guard disappears (eager join comes back) --------
+# The `je` over the right operand is removed, so the right side is emitted on
+# the fall-through after the fast path instead of behind a branch -- the
+# pre-fix eager behaviour that also misaligned RSP for a call in it.
+# `or-continuation` reports "the left operand is not guarded" => detected.
+run_mutation "logical-or-guard-removed" "or-continuation" \
+  "core/toolsC/compiler/src/middleend/codegen/aec_codegen.c" '
+import os
+p = os.path.join(os.environ["MUT_ROOT"], "core/toolsC/compiler/src/middleend/codegen/aec_codegen.c")
+src = open(p, encoding="utf-8").read()
+old = """                if (mc_emit_u8(&ctx->code, 0x85) != 0 || mc_emit_u8(&ctx->code, 0xC0) != 0) return -1; /* test rax, rax */
+                if (mc_emit_jz_label(ctx, l_short) != 0) return -1;
+                if (strcmp(op, "&&") == 0) {"""
+new = """                if (mc_emit_u8(&ctx->code, 0x85) != 0 || mc_emit_u8(&ctx->code, 0xC0) != 0) return -1; /* test rax, rax */
+                if (strcmp(op, "&&") == 0) {   /* MUTATION: no short-circuit guard */"""
+assert src.count(old) == 1, "anchor missing (%d)" % src.count(old)
+open(p, "w", encoding="utf-8").write(src.replace(old, new, 1))
 '
 
 # --- R-59/C: `÷` goes back to being unfodable in const position ---------------

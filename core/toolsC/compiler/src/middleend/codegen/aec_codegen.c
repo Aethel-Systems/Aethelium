@@ -2559,6 +2559,11 @@ typedef struct {
     uint32_t bound_reg_mask;
     int32_t stack_allocated;
     int32_t planned_local_bytes;
+    /* RSP % 16 at a normal statement point in the current function body:
+     * 0 for a framed function (push rbp + 16-byte-rounded locals), 8 for a
+     * frameless one (naked/ROM/syscall gates).  The Windows x64 call sequence
+     * needs it to place the 32-byte home space and still align the call. */
+    int func_rsp_parity;
     int target_format;
     int current_func_is_efi;
     /* SD-1: the declared return type of the function currently being emitted.
@@ -4406,6 +4411,18 @@ static int mc_symbol_type_is_ptr_like(const McSymbol *sym) {
             type_name[0] == '*');
 }
 
+/* A struct field whose declared type is a pointer must be dereferenced before
+ * it can be indexed: `b\data[i]` is `b->data[i]`, not `(&b->data)[i]`.  The
+ * indexed-address path used to skip that load and indexed the struct base. */
+static int mc_type_name_is_ptr_like(const char *type_name) {
+    if (!type_name) return 0;
+    type_name = mc_trim_type_prefixes(type_name);
+    if (strncmp(type_name, "cast<", 5) == 0) type_name += 5;
+    return (strncmp(type_name, "ptr<", 4) == 0 ||
+            strncmp(type_name, "view<", 5) == 0 ||
+            type_name[0] == '*');
+}
+
 static int mc_resolve_access_layout(McCtx *ctx, ASTNode *access, McSymbol **obj_sym, McStructField **field_out) {
     ASTNode *obj;
     const char *member;
@@ -4808,6 +4825,11 @@ static int mc_emit_indexed_address(McCtx *ctx, ASTNode *access) {
             if (mc_emit_address_of_access(ctx, obj, &obj_type_name, &obj_type_size) != 0) {
                 return -1;
             }
+            if (mc_type_name_is_ptr_like(obj_type_name)) {
+                if (mc_emit_u8(&ctx->code, 0x48) != 0) return -1;
+                if (mc_emit_u8(&ctx->code, 0x8B) != 0) return -1;
+                if (mc_emit_u8(&ctx->code, 0x00) != 0) return -1;
+            }
             goto index_scaling;
         }
         if (mc_symbol_type_is_ptr_like(obj_sym)) {
@@ -4830,6 +4852,16 @@ static int mc_emit_indexed_address(McCtx *ctx, ASTNode *access) {
                     if (mc_emit_u8(&ctx->code, 0x05) != 0) return -1;
                     if (mc_emit_u32(&ctx->code, field->offset) != 0) return -1;
                 }
+            }
+        }
+        /* RAX now holds &field.  A pointer-typed field holds the element base. */
+        if (mc_type_name_is_ptr_like(field->type_name)) {
+            if (mc_is_aarch64(ctx)) {
+                if (mc_emit_a64_insn(&ctx->code, a64_insn_ldr_imm(0, 0, 0, 8)) != 0) return -1;
+            } else {
+                if (mc_emit_u8(&ctx->code, 0x48) != 0) return -1;
+                if (mc_emit_u8(&ctx->code, 0x8B) != 0) return -1;
+                if (mc_emit_u8(&ctx->code, 0x00) != 0) return -1;
             }
         }
     } else if (obj->type == AST_TYPECAST) {
@@ -5506,6 +5538,108 @@ static int mc_emit_pop_win_argreg(McCtx *ctx, int arg_idx) {
         case 3: return (mc_emit_u8(&ctx->code, 0x41) || mc_emit_u8(&ctx->code, 0x59)) ? -1 : 0; /* r9 */
         default: return -1;
     }
+}
+
+/*
+ * Windows x64 PE-import call site.
+ *
+ * The ABI here is Microsoft x64, NOT the SysV ordering the generic call path
+ * uses for the compiler's own functions: the first four arguments live in
+ * RCX/RDX/R8/R9, arguments five and up are stacked, the caller owns a 32-byte
+ * home space immediately above the return address, and RSP must be 16-byte
+ * aligned at the call instruction.
+ *
+ * The import call itself is emitted directly as `FF 15 disp32` (call qword ptr
+ * [rip+disp32], 6 bytes) with a zero displacement that the PE weaver fills with
+ * the final IAT RVA.  It must never be produced by rewriting an already-emitted
+ * 5-byte `E8 rel32`: that rewrite consumes one byte past the call and silently
+ * eats the next instruction (observed: every `push rax` that compares a DLL
+ * return value was swallowed).
+ */
+static int mc_emit_pe_import_call(McCtx *ctx, ASTNode *expr,
+                                  const char *dll, const char *symbol) {
+    const McFuncSig *csig;
+    int total_args;
+    int reg_args;
+    int stack_args;
+    int pad;
+    int cleanup;
+    int i;
+    size_t call_off;
+
+    if (!ctx || !ctx->runtime || !expr || expr->type != AST_CALL || !dll || !symbol) return -1;
+    total_args = expr->data.call.arg_count;
+    if (total_args < 0) return -1;
+    reg_args = total_args < 4 ? total_args : 4;
+    stack_args = total_args - reg_args;
+
+    /* RSP is already 0 (framed body) or 8 (frameless) mod 16.  The pushed
+     * register args and the 32-byte home space consume 8*stack_args + 32;
+     * one 8-byte slot below the pushed arguments fixes the parity. */
+    pad = ((ctx->func_rsp_parity + stack_args) & 1) ? 8 : 0;
+    if (pad > 0) {
+        if (mc_emit_u8(&ctx->code, 0x48) != 0 || mc_emit_u8(&ctx->code, 0x83) != 0 ||
+            mc_emit_u8(&ctx->code, 0xEC) != 0 || mc_emit_u8(&ctx->code, (uint8_t)pad) != 0) return -1;
+    }
+
+    csig = (expr->data.call.func && expr->data.call.func->type == AST_IDENT)
+               ? mc_find_func_sig(ctx, expr->data.call.func->data.ident.name)
+               : NULL;
+    for (i = total_args - 1; i >= 0; i--) {
+        if (mc_emit_expr(ctx, expr->data.call.args[i]) != 0) return -1;
+        if (csig && i < csig->param_count &&
+            mc_emit_coerce_acc_to_type(ctx,
+                                       mc_expr_scalar_class(ctx, expr->data.call.args[i]),
+                                       csig->param_types[i]) != 0) return -1;
+        if (mc_emit_u8(&ctx->code, 0x50) != 0) return -1; /* push rax */
+    }
+
+    for (i = 0; i < reg_args; i++) {
+        if (mc_emit_pop_win_argreg(ctx, i) != 0) return -1;
+    }
+
+    /* The still-stacked arguments (arg 5..) now sit exactly 32 bytes above RSP
+     * once the home space is allocated: [rsp+32] is the 5th argument. */
+    if (mc_emit_u8(&ctx->code, 0x48) != 0 || mc_emit_u8(&ctx->code, 0x83) != 0 ||
+        mc_emit_u8(&ctx->code, 0xEC) != 0 || mc_emit_u8(&ctx->code, 0x20) != 0) return -1;
+
+    call_off = ctx->code.size;
+    if (mc_emit_u8(&ctx->code, 0xFF) != 0 || mc_emit_u8(&ctx->code, 0x15) != 0 ||
+        mc_emit_u32(&ctx->code, 0) != 0) return -1;
+    if (codegen_runtime_add_pe_import(ctx->runtime, (uint32_t)call_off, dll, symbol) != 0) {
+        mc_error(ctx, expr, "out of memory recording PE import '%s!%s'", dll, symbol);
+        return -1;
+    }
+
+    cleanup = 32 + stack_args * 8 + pad;
+    if (cleanup <= 127) {
+        if (mc_emit_u8(&ctx->code, 0x48) != 0 || mc_emit_u8(&ctx->code, 0x83) != 0 ||
+            mc_emit_u8(&ctx->code, 0xC4) != 0 || mc_emit_u8(&ctx->code, (uint8_t)cleanup) != 0) return -1;
+    } else {
+        if (mc_emit_u8(&ctx->code, 0x48) != 0 || mc_emit_u8(&ctx->code, 0x81) != 0 ||
+            mc_emit_u8(&ctx->code, 0xC4) != 0 || mc_emit_u32(&ctx->code, (uint32_t)cleanup) != 0) return -1;
+    }
+    return 0;
+}
+
+/* Return 1 when `target_name` is an extern bound to a dynamic (DLL) host
+ * library and therefore must use the Microsoft x64 import call sequence.
+ * Return 0 for internal/static/unbound calls so the generic path (and its
+ * fail-closed diagnostics) still owns them. */
+static int mc_pe_import_target(McCtx *ctx, const char *target_name,
+                               const char **dll_out, const char **symbol_out) {
+    McExternDecl *ext;
+    CodegenHostLibrary *lib;
+    if (!ctx || !ctx->runtime || !target_name) return 0;
+    if (!mc_is_x64(ctx)) return 0;
+    if (ctx->target_format != FORMAT_EXE && ctx->target_format != FORMAT_WSYS) return 0;
+    ext = codegen_runtime_find_extern(ctx->runtime, target_name);
+    if (!ext || ext->mode == 2) return 0;
+    lib = codegen_runtime_find_library(ctx->runtime, ext->dylib);
+    if (!lib || lib->kind != 1) return 0;
+    if (dll_out) *dll_out = lib->dll_name ? lib->dll_name : ext->dylib;
+    if (symbol_out) *symbol_out = ext->symbol ? ext->symbol : ext->name;
+    return 1;
 }
 
 static int mc_emit_load_portal_slot_to_rax(McCtx *ctx, uint8_t slot_offset) {
@@ -13926,6 +14060,50 @@ static int mc_emit_expr(McCtx *ctx, ASTNode *expr) {
             return 0;
         case AST_BINARY_OP:
             op = expr->data.binary_op.op;
+            /* `&&` / `||` are short-circuit: the right operand is emitted inside
+             * a branch, never with the left operand parked on the stack.  The
+             * old shape (push left, then evaluate right) both evaluated the
+             * right side unconditionally and misaligned RSP for any call in it
+             * (Microsoft x64 requires RSP%16==0 at the call site), which crashed
+             * `if a && Win32/...(...)`.  Float truthiness keeps the historical
+             * path; integer/pointer Booleans use the branch form. */
+            if ((strcmp(op, "&&") == 0 || strcmp(op, "||") == 0) &&
+                mc_expr_scalar_class(ctx, expr->data.binary_op.left) != MC_SC_F32 &&
+                mc_expr_scalar_class(ctx, expr->data.binary_op.left) != MC_SC_F64 &&
+                mc_expr_scalar_class(ctx, expr->data.binary_op.right) != MC_SC_F32 &&
+                mc_expr_scalar_class(ctx, expr->data.binary_op.right) != MC_SC_F64) {
+                int l_short = mc_new_label(ctx);
+                int l_end = mc_new_label(ctx);
+                if (l_short < 0 || l_end < 0) return -1;
+                if (mc_emit_expr(ctx, expr->data.binary_op.left) != 0) return -1;
+                if (mc_is_x64(ctx) && mc_emit_u8(&ctx->code, 0x48) != 0) return -1;
+                if (mc_emit_u8(&ctx->code, 0x85) != 0 || mc_emit_u8(&ctx->code, 0xC0) != 0) return -1; /* test rax, rax */
+                if (mc_emit_jz_label(ctx, l_short) != 0) return -1;
+                if (strcmp(op, "&&") == 0) {
+                    if (mc_emit_expr(ctx, expr->data.binary_op.right) != 0) return -1;
+                    if (mc_is_x64(ctx) && mc_emit_u8(&ctx->code, 0x48) != 0) return -1;
+                    if (mc_emit_u8(&ctx->code, 0x85) != 0 || mc_emit_u8(&ctx->code, 0xC0) != 0) return -1;
+                    if (mc_emit_u8(&ctx->code, 0x0F) != 0 || mc_emit_u8(&ctx->code, 0x95) != 0 ||
+                        mc_emit_u8(&ctx->code, 0xC0) != 0) return -1;  /* setne al */
+                    if (mc_emit_u8(&ctx->code, 0x0F) != 0 || mc_emit_u8(&ctx->code, 0xB6) != 0 ||
+                        mc_emit_u8(&ctx->code, 0xC0) != 0) return -1;  /* movzx eax, al */
+                    if (mc_emit_jmp_label(ctx, l_end) != 0) return -1;
+                    if (mc_bind_label(ctx, l_short) != 0) return -1;
+                    if (mc_emit_u8(&ctx->code, 0x31) != 0 || mc_emit_u8(&ctx->code, 0xC0) != 0) return -1; /* xor eax, eax */
+                } else {
+                    if (mc_emit_mov_acc_imm(ctx, 1) != 0) return -1;
+                    if (mc_emit_jmp_label(ctx, l_end) != 0) return -1;
+                    if (mc_bind_label(ctx, l_short) != 0) return -1;
+                    if (mc_emit_expr(ctx, expr->data.binary_op.right) != 0) return -1;
+                    if (mc_is_x64(ctx) && mc_emit_u8(&ctx->code, 0x48) != 0) return -1;
+                    if (mc_emit_u8(&ctx->code, 0x85) != 0 || mc_emit_u8(&ctx->code, 0xC0) != 0) return -1;
+                    if (mc_emit_u8(&ctx->code, 0x0F) != 0 || mc_emit_u8(&ctx->code, 0x95) != 0 ||
+                        mc_emit_u8(&ctx->code, 0xC0) != 0) return -1;
+                    if (mc_emit_u8(&ctx->code, 0x0F) != 0 || mc_emit_u8(&ctx->code, 0xB6) != 0 ||
+                        mc_emit_u8(&ctx->code, 0xC0) != 0) return -1;
+                }
+                return mc_bind_label(ctx, l_end);
+            }
             if (mc_emit_expr(ctx, expr->data.binary_op.left) != 0) return -1;
             if (mc_emit_u8(&ctx->code, 0x50) != 0) return -1;
             if (mc_emit_expr(ctx, expr->data.binary_op.right) != 0) return -1;
@@ -14431,6 +14609,20 @@ static int mc_emit_expr(McCtx *ctx, ASTNode *expr) {
                 int icc = mc_try_emit_icc_call(ctx, expr);
                 if (icc > 0) return 0;
                 if (icc < 0) return -1;
+            }
+
+            /* Windows x64 DLL imports use the Microsoft ABI and a 6-byte
+             * `FF 15 [rip+disp32]` call site.  Decide this BEFORE arguments are
+             * emitted, because the register assignment and stack layout differ
+             * from the SysV generic path below. */
+            if (expr->data.call.func && expr->data.call.func->type == AST_IDENT &&
+                expr->data.call.func->data.ident.name) {
+                const char *pe_dll = NULL;
+                const char *pe_symbol = NULL;
+                if (mc_pe_import_target(ctx, expr->data.call.func->data.ident.name,
+                                        &pe_dll, &pe_symbol)) {
+                    return mc_emit_pe_import_call(ctx, expr, pe_dll, pe_symbol);
+                }
             }
 
             /* --- 修复点：通用函数调用逻辑开始 --- */
@@ -16303,6 +16495,9 @@ static int mc_emit_function(McCtx *ctx, ASTNode *decl) {
     name = decl->data.func_decl.name ? decl->data.func_decl.name : "unknown";
     start = ctx->code.size;
     ctx->current_func_start = start;
+    /* Assume the bare "called with a return address on the stack" state
+     * (RSP % 16 == 8).  A framed function below restores 0. */
+    ctx->func_rsp_parity = 1;
     ctx->label_count = 0;
     ctx->branch_count = 0;
     ctx->has_explicit_return = 0;
@@ -16400,6 +16595,11 @@ static int mc_emit_function(McCtx *ctx, ASTNode *decl) {
     }
     
     /* 生成函数序言 */
+    if (ctx->machine_bits == 64) {
+        /* push rbp turns the entry's 8 into 0; locals are rounded to 16, so a
+         * framed body keeps RSP 16-byte aligned.  A frameless gate stays at 8. */
+        ctx->func_rsp_parity = needs_prologue_epilogue ? 0 : 1;
+    }
     if (needs_prologue_epilogue) {
         if (ctx->machine_bits == 16) {
             if (mc_emit_u8(&ctx->code, 0x55) != 0) return -1;         /* push bp */
@@ -16736,24 +16936,28 @@ static int mc_resolve_calls(McCtx *ctx) {
                             continue;
                         }
                         if (ctx->target_format == FORMAT_EXE || ctx->target_format == FORMAT_WSYS) {
-                            if (rel_width != 4 || rel_off == 0 || ctx->code.data == NULL ||
-                                ctx->code.data[rel_off - 1] != 0xE8) {
+                            if (rel_width != 4 || rel_off == 0 || ctx->code.data == NULL) {
                                 mc_error(ctx, NULL,
-                                         "PE import call '%s' is not a 6-byte x86-64 call site",
+                                         "PE import call '%s' has no 4-byte call fixup",
                                          target_name);
                                 return -1;
                             }
-                            /* E8 rel32 -> FF 15 rel32: call qword ptr [rip+disp32].
-                             * The PE weaver fills disp32 with the final IAT RVA. */
-                            ctx->code.data[rel_off - 1] = 0xFF;
-                            ctx->code.data[rel_off] = 0x15;
-                            if (codegen_runtime_add_pe_import(ctx->runtime, (uint32_t)(rel_off - 1),
-                                                              lib->dll_name ? lib->dll_name : ext->dylib,
-                                                              ext->symbol) != 0) {
-                                mc_error(ctx, NULL, "out of memory recording PE import '%s'", target_name);
-                                return -1;
-                            }
-                            continue;
+                            /* An `E8 rel32` call site is only 5 bytes while the
+                             * required `FF 15 disp32` indirect call is 6.  Writing
+                             * the 6-byte form here would overwrite the first byte
+                             * of the next instruction (observed: the `push rax`
+                             * comparing a DLL return value was eaten).  Windows
+                             * DLL calls are emitted directly by
+                             * mc_emit_pe_import_call; reaching this branch means
+                             * some other call path bypassed it, so fail closed
+                             * instead of silently corrupting the instruction
+                             * stream. */
+                            mc_error(ctx, NULL,
+                                     "PE import call '%s' was emitted as a 5-byte E8 rel32; "
+                                     "Windows DLL calls must use the direct 6-byte "
+                                     "FF 15 emitter",
+                                     target_name);
+                            return -1;
                         }
                         if (ctx->target_format == MC_TF_AECB) {
                             mc_error(ctx, NULL,

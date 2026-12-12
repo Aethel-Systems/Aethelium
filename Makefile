@@ -20,7 +20,7 @@
 
 .PHONY: all build-dirs compilerCore check-platform clean distclean help status FORCE \
         test test-compiler test-isa test-e0 test-layout test-mutation test-macos test-aecb test-core \
-        test-import test-dynamic test-setup tools aefstool aefstool-test
+        test-import test-dynamic test-setup test-windows tools aefstool aefstool-test
 
 ifeq ($(OS),Windows_NT)
 export UNAME_S := Windows_NT
@@ -553,3 +553,11 @@ test-e0: $(COMPILER_CORE)
 test-mutation:
 	@chmod +x tests/mutation_check.sh
 	@tests/mutation_check.sh
+
+# Windows real-machine gate.  AEL_WIN_PASS must be exported; the host defaults
+# to 192.168.1.104 and can be overridden with AEL_WIN_HOST.
+test-windows: compilerCore
+	@test -n "$$AEL_WIN_PASS" || { echo "AEL_WIN_PASS is not set" >&2; exit 2; }
+	bash tests/windows/run_windows_tests.sh \
+		tests/windows/ShortCircuitTest.ae \
+		Library/Windows/tests/*.ae

@@ -265,6 +265,11 @@ int EXE_Weaver_Initialize(EXE_Binary_Weaver_Context *ctx,
         return -1;
     }
     memset(ctx, 0, sizeof(*ctx));
+    ctx->imports = (EXE_Import_Library *)calloc(EXE_WIN64_MAX_IMPORT_LIBRARIES,
+                                                sizeof(EXE_Import_Library));
+    if (!ctx->imports) {
+        return -1;
+    }
     ctx->image_base = image_base;
     ctx->subsystem = subsystem;
     ctx->deterministic_build = 1;
@@ -848,4 +853,6 @@ void EXE_Weaver_Cleanup(EXE_Binary_Weaver_Context *ctx) {
         ctx->sections[i].raw_data = NULL;
     }
     ctx->section_count = 0U;
+    free(ctx->imports);
+    ctx->imports = NULL;
 }
