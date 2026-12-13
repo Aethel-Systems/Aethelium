@@ -40,7 +40,14 @@
 #define MACHO_PAGE              0x4000u          /* arm64 VM/page size */
 #define MACHO_BASE              0x100000000ULL   /* __PAGEZERO size / image base */
 #define MACHO_CODE_OFF          0x1000u          /* header + load commands fit here */
-#define MACHO_MAX_IMPORTS       512u             /* one GOT page */
+/* Imports are 8-byte chained-fixup GOT entries.  A single GOT page holds
+ * MACHO_GOT_ENTRIES_PER_PAGE entries: dyld's kernel page-in linking walks at
+ * most 512 chained fixups per page (measured: 514 imports crash with
+ * "chain out of range", 512+2 work), and chains may not cross a page boundary.
+ * The GOT therefore starts a new page and a new chain every 512 imports, and
+ * the segment is sized to whole pages. */
+#define MACHO_MAX_IMPORTS       4096u
+#define MACHO_GOT_ENTRIES_PER_PAGE 512u
 #define MACHO_MAX_DYLIBS        16u
 
 #define MH_MAGIC_64             0xFEEDFACFu
@@ -395,6 +402,8 @@ int macho_exec_emit(CodeGenerator *gen,
     uint64_t after_data, linkedit_off;
     uint32_t seg_count, data_const_index = 0, data_index = 0, linkedit_index;
     uint32_t fixups_size = 0, symtab_off = 0, indirect_off = 0, strtab_off = 0;
+    uint32_t got_page_count = 0;
+    uint64_t got_section_size = 0;
     uint32_t sig_off_rel = 0, linkedit_filesize;
     uint64_t sig_size = 0;
     uint64_t prefix_len;
@@ -456,13 +465,9 @@ int macho_exec_emit(CodeGenerator *gen,
         }
     }
 
-    if (call_count > MACHO_MAX_IMPORTS) {
-        set_err(err, err_size, "macho: %zu imports exceed the %u-import limit",
-                call_count, MACHO_MAX_IMPORTS);
-        goto cleanup;
-    }
-
-    /* Build the unique import list, preserving first-call order. */
+    /* Build the unique import list, preserving first-call order.  The 4096
+     * limit applies to UNIQUE imports (one stub + one GOT slot each), not to
+     * call sites: a program may call the same import thousands of times. */
     for (i = 0; i < call_count; i++) {
         char csym[256];
         const char *dylib_name = calls[i].dylib ? calls[i].dylib : "System";
@@ -499,6 +504,11 @@ int macho_exec_emit(CodeGenerator *gen,
         }
         existing = find_import(imports, import_count, csym, dylib_name);
         if (existing >= 0) continue;
+        if (import_count >= MACHO_MAX_IMPORTS) {
+            set_err(err, err_size, "macho: unique imports exceed the %u-import limit",
+                    MACHO_MAX_IMPORTS);
+            goto cleanup;
+        }
         imports[import_count].name = strdup(csym);
         imports[import_count].dylib = strdup(dylib_name);
         imports[import_count].dylib_ord = (uint32_t)di + 1u;
@@ -510,6 +520,20 @@ int macho_exec_emit(CodeGenerator *gen,
     }
     has_got = import_count > 0;
     has_data = (truth_size > 0 || mirror_size > 0 || pulse_size > 0);
+
+    /* One GOT entry per import (8 bytes), at most MACHO_GOT_ENTRIES_PER_PAGE
+     * per __DATA_CONST page, each page starting its own chained-fixup chain. */
+    got_page_count = has_got
+        ? (uint32_t)((import_count + MACHO_GOT_ENTRIES_PER_PAGE - 1u) /
+                     MACHO_GOT_ENTRIES_PER_PAGE)
+        : 0u;
+    if (has_got && got_page_count == 0) got_page_count = 1;
+    if (has_got) {
+        uint32_t last_page_entries =
+            import_count - (got_page_count - 1u) * MACHO_GOT_ENTRIES_PER_PAGE;
+        got_section_size = (uint64_t)(got_page_count - 1u) * MACHO_PAGE +
+                           (uint64_t)last_page_entries * 8u;
+    }
 
     /* Symbol string table: leading zero byte, then each C name. */
     if (mb_put(&strtab, "\0", 1) != 0) goto oom;
@@ -525,7 +549,7 @@ int macho_exec_emit(CodeGenerator *gen,
     text_filesize = align_up(text_end, MACHO_PAGE);
     if (text_filesize == 0) text_filesize = MACHO_PAGE;
     data_const_off = text_filesize;
-    data_const_filesize = has_got ? MACHO_PAGE : 0;
+    data_const_filesize = (uint64_t)got_page_count * MACHO_PAGE;
     data_off = align_up(data_const_off + data_const_filesize, MACHO_PAGE);
 
     /* ConstantTruth is writable on a hosted target: Aethelium `var` globals
@@ -558,8 +582,13 @@ int macho_exec_emit(CodeGenerator *gen,
         uint32_t starts_img = 4u + 4u * seg_count;
         uint32_t starts_img_aligned = align_up32(starts_img, 8);
         uint32_t starts_seg_off = starts_off + starts_img_aligned;
-        uint32_t imports_off = starts_seg_off + 24u;
+        /* dyld_chained_starts_in_segment: 22 bytes of header followed by
+         * page_count uint16 page_start[] entries.  The next blob (the import
+         * table) stays 4-byte aligned. */
+        uint32_t starts_seg_size = align_up32(22u + 2u * got_page_count, 4);
+        uint32_t imports_off = starts_seg_off + starts_seg_size;
         uint32_t symbols_off = imports_off + 4u * import_count;
+        uint32_t page_index;
         fixups_size = symbols_off + (uint32_t)strtab.size;
 
         if (mb_zero(&fixups, 28) != 0) goto oom;
@@ -576,13 +605,22 @@ int macho_exec_emit(CodeGenerator *gen,
             mb_u32le(&fixups, i == data_const_index ? (starts_seg_off - starts_off) : 0);
         }
         if (mb_pad_to(&fixups, starts_seg_off) != 0) goto oom;
-        mb_u32le(&fixups, 24);              /* starts_in_segment.size */
+        mb_u32le(&fixups, 22u + 2u * got_page_count); /* starts_in_segment.size */
         mb_u16le(&fixups, MACHO_PAGE);      /* page_size */
         mb_u16le(&fixups, DYLD_CHAINED_PTR_64_OFFSET);
         mb_u64le(&fixups, data_const_off);  /* segment_offset */
         mb_u32le(&fixups, 0);               /* max_valid_pointer */
-        mb_u16le(&fixups, 1);               /* page_count */
-        mb_u16le(&fixups, 0);               /* page_start[0] */
+        mb_u16le(&fixups, (uint16_t)got_page_count); /* page_count */
+        for (page_index = 0; page_index < got_page_count; page_index++) {
+            /* page_start[] is the offset of the first fixup WITHIN its page
+             * (the kernel computes
+             *   page_content = image + segment_offset + page_index*page_size
+             * and then adds page_start[page_index]).  Every GOT page starts
+             * its chain at the first entry, so the within-page offset is 0.
+             * Segment-relative values here made the kernel read a second page
+             * past the segment ("chain out of range"). */
+            mb_u16le(&fixups, 0);
+        }
         if (mb_pad_to(&fixups, imports_off) != 0) goto oom;
         for (i = 0; i < import_count; i++) {
             uint32_t v = (imports[i].dylib_ord & 0xFFu) |
@@ -634,16 +672,35 @@ int macho_exec_emit(CodeGenerator *gen,
         for (i = 0; i < import_count; i++) {
             mb_u32le(&indirect, i);
         }
-        for (i = 0; i < import_count; i++) {
-            uint64_t next = (i + 1u < import_count) ? 2u : 0u;
-            uint64_t v = (1ULL << 63) | (next << 51) | (uint64_t)i;
-            mb_u64le(&got, v);
+        {
+            /* 512 bind entries per GOT page, each page starting its own chain
+             * at page_start[p]; the last entry of every page terminates it. */
+            uint32_t page;
+            for (page = 0; page < got_page_count; page++) {
+                uint32_t first = page * MACHO_GOT_ENTRIES_PER_PAGE;
+                uint32_t count = import_count - first;
+                uint32_t slot;
+                if (count > MACHO_GOT_ENTRIES_PER_PAGE) count = MACHO_GOT_ENTRIES_PER_PAGE;
+                for (slot = 0; slot < count; slot++) {
+                    uint32_t index = first + slot;
+                    uint64_t next = (slot + 1u < count) ? 2u : 0u;
+                    uint64_t v = (1ULL << 63) | (next << 51) | (uint64_t)index;
+                    mb_u64le(&got, v);
+                }
+                if (page + 1u < got_page_count &&
+                    mb_zero(&got, (size_t)(MACHO_PAGE - (uint64_t)count * 8u)) != 0) {
+                    goto oom;
+                }
+            }
         }
         for (i = 0; i < import_count; i++) {
+            uint32_t page = i / MACHO_GOT_ENTRIES_PER_PAGE;
+            uint32_t slot = i % MACHO_GOT_ENTRIES_PER_PAGE;
             uint64_t pc = MACHO_BASE + stub_off + (uint64_t)i * 12u;
-            uint64_t gva = MACHO_BASE + data_const_off + (uint64_t)i * 8u;
+            uint64_t gva = MACHO_BASE + data_const_off +
+                           (uint64_t)page * MACHO_PAGE + (uint64_t)slot * 8u;
             mb_u32le(&stubs, encode_adrp(16, pc, gva));
-            mb_u32le(&stubs, encode_ldr_x_imm(16, 16, (uint32_t)i * 8u));
+            mb_u32le(&stubs, encode_ldr_x_imm(16, 16, (uint32_t)(slot * 8u)));
             mb_u32le(&stubs, encode_br(16));
         }
         (void)j;
@@ -669,7 +726,7 @@ int macho_exec_emit(CodeGenerator *gen,
                         data_const_filesize, data_const_off, data_const_filesize,
                         3, 3, 1, SG_READ_ONLY);
             put_section(&cmds, "__got", "__DATA_CONST", MACHO_BASE + data_const_off,
-                        (uint64_t)import_count * 8u, (uint32_t)data_const_off, 3,
+                        got_section_size, (uint32_t)data_const_off, 3,
                         S_NON_LAZY_SYMBOL_POINTERS, import_count, 0);
         }
         if (has_data) {

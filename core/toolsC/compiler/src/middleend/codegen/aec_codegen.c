@@ -2615,6 +2615,7 @@ typedef enum {
     MC_SC_F64            /* 64-bit IEEE-754 double */
 } McScalarClass;
 static McScalarClass mc_expr_scalar_class(McCtx *ctx, ASTNode *expr);
+static McScalarClass mc_scalar_class_from_type_name(const char *type_name);
 
 /* Record the first hard codegen error together with its source line.
  *
@@ -2719,9 +2720,12 @@ static int mc_symbol_base_addr_to_rax(McCtx *ctx, const McSymbol *sym);
 static int mc_emit_address_of_access(McCtx *ctx, ASTNode *access, const char **field_type_out, uint32_t *field_size_out);
 static int mc_build_access_path(ASTNode *node, char *buf, size_t buf_sz);
 static int mc_emit_indexed_address(McCtx *ctx, ASTNode *access);
+static McSymbol *mc_find_symbol(McSymbol *symbols, size_t count, const char *name);
+static McStructField *mc_find_struct_field(McStructInfo *st, const char *field_name);
 static int mc_eval_const_expr(McCtx *ctx, ASTNode *expr, uint64_t *out);
 static uint64_t mc_const_coerce_bits(uint64_t value, McScalarClass from, const char *type_name);
 static int mc_x86_movq_xmm_gpr(McCtx *ctx, int xmm, int gpr, int to_xmm);
+static int mc_x86_movd_xmm_gpr(McCtx *ctx, int xmm, int gpr, int to_xmm);
 static int mc_x86_ucomis(McCtx *ctx, int is_double, int l, int r);
 static uint32_t mc_type_size_from_name(McCtx *ctx, const char *type_name);
 static const char *mc_expr_runtime_type_name(McCtx *ctx, ASTNode *expr);
@@ -2910,6 +2914,102 @@ static int mc_emit_a64_memop_disp(McCtx *ctx, int is_load, int rt, int rn, int32
     return mc_emit_a64_insn(&ctx->code,
                             is_load ? a64_insn_ldr_imm(rt, scratch, 0, width_bytes)
                                     : a64_insn_str_imm(rt, scratch, 0, width_bytes));
+}
+
+/* Does this type spelling denote a pointer/view rather than a value? */
+static int mc_a64_type_text_is_ptr(const char *t) {
+    if (!t) return 0;
+    return strncmp(t, "ptr<", 4) == 0 || strncmp(t, "view<", 5) == 0 ||
+           strncmp(t, "[*]", 3) == 0 || t[0] == '*';
+}
+
+/* Struct type denoted by a type spelling (`S`, `ptr<S>`, `view<S>`, `[*]S`,
+ * `*S`), or NULL when it is not a struct.  `is_ptr` reports whether the
+ * spelling is one of the pointer forms. */
+static McStructInfo *mc_a64_struct_from_type_text(McCtx *ctx, const char *type_name, int *is_ptr) {
+    char buf[256];
+    const char *t;
+    const char *inner;
+    if (is_ptr) *is_ptr = 0;
+    if (!ctx || !type_name) return NULL;
+    t = mc_unwrap_type_text(type_name, buf, sizeof(buf));
+    if (!t) return NULL;
+    if (mc_a64_type_text_is_ptr(t)) {
+        char elem[128];
+        const char *end;
+        size_t len;
+        if (is_ptr) *is_ptr = 1;
+        if (strncmp(t, "ptr<", 4) == 0) inner = t + 4;
+        else if (strncmp(t, "view<", 5) == 0) inner = t + 5;
+        else if (strncmp(t, "[*]", 3) == 0) inner = t + 3;
+        else inner = t + 1;
+        end = (inner[-1] == '<') ? mc_matching_gt(inner) : NULL;
+        len = (end && end > inner) ? (size_t)(end - inner) : strlen(inner);
+        if (len == 0 || len >= sizeof(elem)) return NULL;
+        memcpy(elem, inner, len);
+        elem[len] = '\0';
+        return mc_find_struct(ctx, elem);
+    }
+    return mc_find_struct(ctx, t);
+}
+
+/* Emit into X0 the address of a struct-valued lvalue, resolving a whole
+ * `a\b\c` / `p\a[i]` path, and return the struct type of that value.
+ *
+ * The single-level `mc_resolve_access_layout` takes AST_IDENT bases only, so
+ * `command\rect\x` used to fall through to "load 0" (and a nested store was
+ * dropped) on AArch64: the nested access must first materialise the address of
+ * `command\rect` (base + 8) and then add `\x`'s offset.  This resolver does
+ * that recursively.  `*st_out` may be NULL when the value's type is unknown. */
+static int mc_emit_a64_struct_base(McCtx *ctx, ASTNode *node, McStructInfo **st_out) {
+    if (st_out) *st_out = NULL;
+    if (!ctx || !node) return -1;
+    if (node->type == AST_IDENT) {
+        const char *name = node->data.ident.name;
+        McSymbol *sym;
+        McStructInfo *st;
+        int is_ptr = 0;
+        if (!name) return -1;
+        sym = mc_find_symbol(ctx->local_symbols, ctx->local_symbol_count, name);
+        if (!sym) sym = mc_find_symbol(ctx->const_symbols, ctx->const_symbol_count, name);
+        if (!sym) sym = mc_find_symbol(ctx->global_symbols, ctx->global_symbol_count, name);
+        if (!sym || !sym->type_name) return -1;
+        st = mc_a64_struct_from_type_text(ctx, sym->type_name, &is_ptr);
+        if (is_ptr) {
+            if (mc_symbol_pointer_base_to_rax(ctx, sym) != 0) return -1;
+        } else {
+            if (mc_symbol_base_addr_to_rax(ctx, sym) != 0) return -1;
+        }
+        if (st_out) *st_out = st;
+        return 0;
+    }
+    if (node->type == AST_ACCESS) {
+        const char *member = node->data.access.member;
+        if (member && strcmp(member, "[index]") == 0) {
+            if (mc_emit_indexed_address(ctx, node) != 0) return -1;
+            if (st_out) {
+                const char *tn = mc_access_runtime_type_name(ctx, node);
+                *st_out = tn ? mc_a64_struct_from_type_text(ctx, tn, NULL) : NULL;
+            }
+            return 0;
+        }
+        {
+            McStructInfo *parent = NULL;
+            McStructField *field;
+            if (mc_emit_a64_struct_base(ctx, node->data.access.object, &parent) != 0) return -1;
+            if (!parent || !member) return -1;
+            field = mc_find_struct_field(parent, member);
+            if (!field) return -1;
+            if (field->offset != 0 &&
+                mc_emit_a64_adjust_reg_imm(ctx, 0, 0, (int32_t)field->offset) != 0) return -1;
+            if (mc_a64_type_text_is_ptr(field->type_name)) {
+                if (mc_emit_a64_insn(&ctx->code, a64_insn_ldr_imm(0, 0, 0, 8)) != 0) return -1;
+            }
+            if (st_out) *st_out = mc_a64_struct_from_type_text(ctx, field->type_name, NULL);
+            return 0;
+        }
+    }
+    return -1;
 }
 
 static int mc_patch_a64_adr(McBuf *b, size_t insn_off, int32_t byte_disp) {
@@ -5540,6 +5640,195 @@ static int mc_emit_pop_win_argreg(McCtx *ctx, int arg_idx) {
     }
 }
 
+/* ============================================================================
+ * `win/call` and `darwin/call` -- indirect calls through a function address.
+ *
+ *   win/call(target, a0, a1, ...)          Microsoft x64 C ABI
+ *   win/call<T>(target, a0, a1, ...)       same, result class T
+ *   darwin/call(target, a0, a1, ...)       AAPCS64 C ABI
+ *   darwin/call<T>(target, a0, a1, ...)    same, result class T
+ *
+ * `target` is the first argument and is an integer/pointer expression (the
+ * function address).  The remaining arguments are classified exactly like
+ * external-call arguments, from the *static expression type*:
+ *
+ *   * Float32 / Float values  -> xmm / s registers (win: by argument slot,
+ *                               darwin: in float-argument order)
+ *   * Float64 / Double        -> xmm / d registers likewise
+ *   * everything else         -> integer registers, then the stack
+ *
+ * An unnameable argument type is treated as an integer (fail-closed: it is
+ * never guessed to be floating point and never dropped).
+ *
+ * RESULT CONVENTION.  The plain form returns the *integer* result in RAX (X0
+ * on darwin).  A function whose result is floating point returns it in
+ * xmm0/d0, and because the internal soft-float convention keeps float values
+ * as their raw IEEE-754 bits in a GPR, the typed form `win/call<Float>` /
+ * `win/call<Double>` / `darwin/call<Float>` / `darwin/call<Double>` moves
+ * xmm0/s0/d0 into RAX as those raw bits.  Without the suffix the compiler must
+ * assume an integer result, so a float-returning callee needs the suffix.
+ *
+ * Float32 arguments are passed as their 32-bit bits (low 32 bits of the
+ * value); Float64 arguments as their 64-bit bits.  A bare float literal is a
+ * Float64 value (the language's literal rule), so a Float32 parameter needs an
+ * explicitly typed `Float` expression, not a literal.
+ * ========================================================================== */
+
+/* True when `callee` names builtin `base`, plainly or with a `<T>` suffix. */
+static int mc_builtin_call_is(const char *callee, const char *base) {
+    size_t n;
+    if (!callee || !base) return 0;
+    n = strlen(base);
+    if (strncmp(callee, base, n) != 0) return 0;
+    return callee[n] == '\0' || callee[n] == '<';
+}
+
+/* Result class named by `base<T>`, or MC_SC_UNKNOWN for the plain form. */
+static McScalarClass mc_builtin_call_result_class(const char *callee, const char *base) {
+    size_t n, len;
+    const char *lt, *gt;
+    char buf[64];
+    if (!callee || !base) return MC_SC_UNKNOWN;
+    n = strlen(base);
+    if (strncmp(callee, base, n) != 0 || callee[n] != '<') return MC_SC_UNKNOWN;
+    lt = callee + n + 1;
+    gt = strrchr(lt, '>');
+    if (!gt || gt <= lt) return MC_SC_UNKNOWN;
+    len = (size_t)(gt - lt);
+    if (len == 0 || len >= sizeof(buf)) return MC_SC_UNKNOWN;
+    memcpy(buf, lt, len);
+    buf[len] = '\0';
+    return mc_scalar_class_from_type_name(buf);
+}
+
+/* Microsoft x64 argument registers, by argument slot 0..3. */
+static int mc_win_argreg_id(int slot) {
+    switch (slot) {
+        case 0: return 1;    /* rcx */
+        case 1: return 2;    /* rdx */
+        case 2: return 8;    /* r8  */
+        case 3: return 9;    /* r9  */
+        default: return -1;
+    }
+}
+
+/* `pop r11` -- park the indirect call target out of the argument registers. */
+static int mc_emit_pop_r11(McCtx *ctx) {
+    if (mc_emit_u8(&ctx->code, 0x41) != 0) return -1;
+    return mc_emit_u8(&ctx->code, 0x5B);
+}
+
+/* `call r11` -- indirect call whose target is already parked in R11. */
+static int mc_emit_call_r11(McCtx *ctx) {
+    if (mc_emit_u8(&ctx->code, 0x41) != 0) return -1;
+    if (mc_emit_u8(&ctx->code, 0xFF) != 0) return -1;
+    return mc_emit_u8(&ctx->code, 0xD3);
+}
+
+/*
+ * `win/call[(<T>)](target, args...)` on x86-64: Microsoft x64 indirect call.
+ *
+ * Slot assignment is positional: argument slot i < 4 lives in the register for
+ * that slot (rcx/rdx/r8/r9 for integers, xmm0..xmm3 for floats), and every
+ * argument from slot 4 on is stored in its own 8-byte stack slot at
+ * [rsp+32], [rsp+40], ... above the 32-byte home space.  This is the same
+ * layout mc_emit_pe_import_call uses for direct imports.
+ */
+static int mc_emit_win_indirect_call(McCtx *ctx, ASTNode *expr, McScalarClass result) {
+    int total;
+    int reg_args;
+    int stack_args;
+    int pad;
+    int i;
+    int cleanup;
+    McScalarClass cls[32];
+
+    if (!ctx || !expr || expr->type != AST_CALL) return -1;
+    if (!mc_is_x64(ctx)) {
+        mc_error(ctx, expr, "`win/call` is only defined for x86-64 Windows targets");
+        return -1;
+    }
+    if (ctx->target_format != FORMAT_EXE && ctx->target_format != FORMAT_WSYS) {
+        mc_error(ctx, expr, "`win/call` requires a Windows PE target (--format exe)");
+        return -1;
+    }
+    if (expr->data.call.arg_count < 1 || !expr->data.call.args ||
+        !expr->data.call.args[0]) {
+        mc_error(ctx, expr, "`win/call` needs a function-address argument: win/call(target, args...)");
+        return -1;
+    }
+    total = expr->data.call.arg_count - 1;
+    if (total > (int)(sizeof(cls) / sizeof(cls[0]))) {
+        mc_error(ctx, expr, "`win/call` supports at most %d arguments",
+                 (int)(sizeof(cls) / sizeof(cls[0])));
+        return -1;
+    }
+    for (i = 0; i < total; i++) {
+        ASTNode *arg = expr->data.call.args[i + 1];
+        if (!arg) {
+            mc_error(ctx, expr, "`win/call` argument %d is missing", i + 1);
+            return -1;
+        }
+        cls[i] = mc_expr_scalar_class(ctx, arg);
+    }
+
+    reg_args = total < 4 ? total : 4;
+    stack_args = total - reg_args;
+
+    /* RSP is 0 (framed) or 8 (frameless) mod 16 at a statement point.  The
+     * argument pushes and the popped-back target cancel out; what remains is
+     * 8*stack_args plus the 32-byte home space, so one 8-byte slot below the
+     * arguments fixes the parity. */
+    pad = ((ctx->func_rsp_parity + stack_args) & 1) ? 8 : 0;
+    if (pad > 0) {
+        if (mc_emit_u8(&ctx->code, 0x48) != 0 || mc_emit_u8(&ctx->code, 0x83) != 0 ||
+            mc_emit_u8(&ctx->code, 0xEC) != 0 || mc_emit_u8(&ctx->code, (uint8_t)pad) != 0) return -1;
+    }
+
+    /* Push the call arguments right-to-left, then the target on top. */
+    for (i = total; i >= 1; i--) {
+        if (mc_emit_expr(ctx, expr->data.call.args[i]) != 0) return -1;
+        if (mc_emit_u8(&ctx->code, 0x50) != 0) return -1;   /* push rax */
+    }
+    if (mc_emit_expr(ctx, expr->data.call.args[0]) != 0) return -1;
+    if (mc_emit_u8(&ctx->code, 0x50) != 0) return -1;       /* push rax (target) */
+    if (mc_emit_pop_r11(ctx) != 0) return -1;               /* pop r11 (target) */
+    for (i = 0; i < reg_args; i++) {
+        if (mc_emit_pop_win_argreg(ctx, i) != 0) return -1;
+    }
+    /* Slot N's integer register now holds arg N; float slots move their bits
+     * into the matching XMM register.  The GPR copy is dead by ABI. */
+    for (i = 0; i < reg_args; i++) {
+        int gpr = mc_win_argreg_id(i);
+        if (gpr < 0) return -1;
+        if (cls[i] == MC_SC_F32) {
+            if (mc_x86_movd_xmm_gpr(ctx, i, gpr, 1) != 0) return -1;
+        } else if (cls[i] == MC_SC_F64) {
+            if (mc_x86_movq_xmm_gpr(ctx, i, gpr, 1) != 0) return -1;
+        }
+    }
+
+    /* Home space; the stacked arguments are now at [rsp+32] onwards. */
+    if (mc_emit_u8(&ctx->code, 0x48) != 0 || mc_emit_u8(&ctx->code, 0x83) != 0 ||
+        mc_emit_u8(&ctx->code, 0xEC) != 0 || mc_emit_u8(&ctx->code, 0x20) != 0) return -1;
+    if (mc_emit_call_r11(ctx) != 0) return -1;
+
+    cleanup = 32 + stack_args * 8 + pad;
+    if (cleanup <= 127) {
+        if (mc_emit_u8(&ctx->code, 0x48) != 0 || mc_emit_u8(&ctx->code, 0x83) != 0 ||
+            mc_emit_u8(&ctx->code, 0xC4) != 0 || mc_emit_u8(&ctx->code, (uint8_t)cleanup) != 0) return -1;
+    } else {
+        if (mc_emit_u8(&ctx->code, 0x48) != 0 || mc_emit_u8(&ctx->code, 0x81) != 0 ||
+            mc_emit_u8(&ctx->code, 0xC4) != 0 || mc_emit_u32(&ctx->code, (uint32_t)cleanup) != 0) return -1;
+    }
+
+    /* The C ABI returns floating point in xmm0.  The internal soft-float
+     * convention stores the value as its raw bits in RAX. */
+    if (result == MC_SC_F32) return mc_x86_movd_xmm_gpr(ctx, 0, 0, 0);
+    if (result == MC_SC_F64) return mc_x86_movq_xmm_gpr(ctx, 0, 0, 0);
+    return 0;
+}
+
 /*
  * Windows x64 PE-import call site.
  *
@@ -5566,12 +5855,35 @@ static int mc_emit_pe_import_call(McCtx *ctx, ASTNode *expr,
     int cleanup;
     int i;
     size_t call_off;
+    McScalarClass cls[32];
+    McScalarClass result = MC_SC_UNKNOWN;
 
     if (!ctx || !ctx->runtime || !expr || expr->type != AST_CALL || !dll || !symbol) return -1;
     total_args = expr->data.call.arg_count;
     if (total_args < 0) return -1;
+    if (total_args > (int)(sizeof(cls) / sizeof(cls[0]))) {
+        mc_error(ctx, expr, "external call '%s!%s' has too many arguments (%d)",
+                 dll, symbol, total_args);
+        return -1;
+    }
     reg_args = total_args < 4 ? total_args : 4;
     stack_args = total_args - reg_args;
+
+    /* Argument classes come from the declared extern parameter types.  A
+     * parameter outside the declared list (a variadic call, as the Darwin
+     * runtime does with open/fcntl/ioctl) is passed as an integer, which is
+     * the pre-existing behaviour and the only safe default: a float is never
+     * guessed. */
+    csig = (expr->data.call.func && expr->data.call.func->type == AST_IDENT)
+               ? mc_find_func_sig(ctx, expr->data.call.func->data.ident.name)
+               : NULL;
+    for (i = 0; i < total_args; i++) {
+        cls[i] = MC_SC_UNKNOWN;
+        if (csig && i < csig->param_count && csig->param_types && csig->param_types[i])
+            cls[i] = mc_scalar_class_from_type_name(csig->param_types[i]);
+    }
+    if (csig && csig->return_type)
+        result = mc_scalar_class_from_type_name(csig->return_type);
 
     /* RSP is already 0 (framed body) or 8 (frameless) mod 16.  The pushed
      * register args and the 32-byte home space consume 8*stack_args + 32;
@@ -5582,9 +5894,6 @@ static int mc_emit_pe_import_call(McCtx *ctx, ASTNode *expr,
             mc_emit_u8(&ctx->code, 0xEC) != 0 || mc_emit_u8(&ctx->code, (uint8_t)pad) != 0) return -1;
     }
 
-    csig = (expr->data.call.func && expr->data.call.func->type == AST_IDENT)
-               ? mc_find_func_sig(ctx, expr->data.call.func->data.ident.name)
-               : NULL;
     for (i = total_args - 1; i >= 0; i--) {
         if (mc_emit_expr(ctx, expr->data.call.args[i]) != 0) return -1;
         if (csig && i < csig->param_count &&
@@ -5596,6 +5905,19 @@ static int mc_emit_pe_import_call(McCtx *ctx, ASTNode *expr,
 
     for (i = 0; i < reg_args; i++) {
         if (mc_emit_pop_win_argreg(ctx, i) != 0) return -1;
+    }
+    /* Microsoft x64 assigns a floating-point argument to the XMM register of
+     * its *slot* (slot i -> xmm i), while the integer register of that slot
+     * still advances.  The soft-float value is in the slot's GPR, so move its
+     * bits across; the GPR copy is dead by ABI and is left alone. */
+    for (i = 0; i < reg_args; i++) {
+        int gpr = mc_win_argreg_id(i);
+        if (gpr < 0) return -1;
+        if (cls[i] == MC_SC_F32) {
+            if (mc_x86_movd_xmm_gpr(ctx, i, gpr, 1) != 0) return -1;
+        } else if (cls[i] == MC_SC_F64) {
+            if (mc_x86_movq_xmm_gpr(ctx, i, gpr, 1) != 0) return -1;
+        }
     }
 
     /* The still-stacked arguments (arg 5..) now sit exactly 32 bytes above RSP
@@ -5619,6 +5941,10 @@ static int mc_emit_pe_import_call(McCtx *ctx, ASTNode *expr,
         if (mc_emit_u8(&ctx->code, 0x48) != 0 || mc_emit_u8(&ctx->code, 0x81) != 0 ||
             mc_emit_u8(&ctx->code, 0xC4) != 0 || mc_emit_u32(&ctx->code, (uint32_t)cleanup) != 0) return -1;
     }
+    /* A floating-point result arrives in xmm0; internal callers expect the raw
+     * IEEE-754 bits in RAX (the soft-float convention). */
+    if (result == MC_SC_F32) return mc_x86_movd_xmm_gpr(ctx, 0, 0, 0);
+    if (result == MC_SC_F64) return mc_x86_movq_xmm_gpr(ctx, 0, 0, 0);
     return 0;
 }
 
@@ -5740,6 +6066,181 @@ static int mc_emit_external_call(McCtx *ctx, const char *symbol, const char *dyl
     off = ctx->code.size;
     if (mc_emit_u32(&ctx->code, 0) != 0) return -1;
     return codegen_runtime_add_call(ctx->runtime, (uint32_t)off, 4, symbol, dylib);
+}
+
+/* ============================================================================
+ * AAPCS64 C-ABI call emission (macOS external dylib calls and `darwin/call`).
+ *
+ * Internal Aethelium calls keep the soft-float convention (float values as
+ * IEEE-754 bits in X0..); this emitter is ONLY used for calls that leave the
+ * language: an `extern func` bound to a dynamic dylib, or the `darwin/call`
+ * builtin.
+ *
+ *   * integer/pointer args -> x0..x7, in integer-argument order
+ *   * Float32 args         -> s0..s7, in float-argument order
+ *   * Float64 args         -> d0..d7, in float-argument order
+ *   * arguments beyond the eighth of their class -> the stack, 8-byte slots,
+ *     in argument order at [sp], [sp+8], ...
+ *   * Float64 result in d0 / Float32 result in s0 -> X0 raw bits
+ *   * SP is 16-byte aligned at the `bl`/`blr`
+ *
+ * `arg_base` is the index of the first call argument in `call->args` (0 for an
+ * extern, 1 for `darwin/call`, whose args[0] is the function address).
+ * `sig` supplies the declared parameter/return types for an extern; when it is
+ * NULL (darwin/call) argument classes come from the static expression types.
+ * For an extern, arguments past the declared parameter list are variadic and
+ * pass as integers (the pre-existing behaviour).
+ * `symbol`/`dylib` non-NULL emits a direct `bl` to a host symbol; NULL emits
+ * `blr x9` through the parked target address.
+ * ========================================================================== */
+static int mc_emit_a64_c_abi_call(McCtx *ctx, ASTNode *call, int arg_base,
+                                  const McFuncSig *sig,
+                                  const char *symbol, const char *dylib,
+                                  McScalarClass result) {
+    int n;
+    int i;
+    int gpr_used = 0;
+    int fp_used = 0;
+    int stack_count = 0;
+    int gpr_slot[32];
+    int fp_slot[32];
+    int stacked[32];
+    McScalarClass cls[32];
+    int total;
+    int staging_off;
+    int stack_index;
+
+    if (!ctx || !call || call->type != AST_CALL) return -1;
+    if (!mc_is_aarch64(ctx)) {
+        mc_error(ctx, call, "the AAPCS64 C ABI is only available on AArch64 targets");
+        return -1;
+    }
+    n = call->data.call.arg_count - arg_base;
+    if (n < 0) return -1;
+    if (n > (int)(sizeof(cls) / sizeof(cls[0]))) {
+        mc_error(ctx, call, "external call has too many arguments (%d)", n);
+        return -1;
+    }
+
+    for (i = 0; i < n; i++) {
+        ASTNode *arg = call->data.call.args[arg_base + i];
+        McScalarClass c = MC_SC_UNKNOWN;
+        if (arg && sig && i < sig->param_count && sig->param_types && sig->param_types[i])
+            c = mc_scalar_class_from_type_name(sig->param_types[i]);
+        else if (arg && !sig)
+            c = mc_expr_scalar_class(ctx, arg);
+        cls[i] = c;
+        gpr_slot[i] = -1;
+        fp_slot[i] = -1;
+        stacked[i] = 0;
+        if (c == MC_SC_F32 || c == MC_SC_F64) {
+            if (fp_used < 8) {
+                fp_slot[i] = fp_used++;
+            } else {
+                stacked[i] = 1;
+                stack_count++;
+            }
+        } else {
+            if (gpr_used < 8) {
+                gpr_slot[i] = gpr_used++;
+            } else {
+                stacked[i] = 1;
+                stack_count++;
+            }
+        }
+    }
+    /*
+     * Stack frame.  AArch64 faults on ANY load/store that uses SP as its base
+     * while SP is not 16-byte aligned, so the argument staging area uses
+     * 16-byte slots.  The AAPCS64 stack-argument area needs 8-byte slots and
+     * must start at the call-time SP, so it is reserved *below* the staging
+     * area: with N arguments and K stack arguments,
+     *
+     *     [SP            .. SP+8K)            final stack arguments
+     *     [SP+8K          .. SP+8K+16N)       staging, argument i at +16i
+     *
+     * (rounded up to 16).  Evaluating right-to-left writes the staging slots;
+     * the register arguments are then loaded from staging, and the stack
+     * arguments are copied down to their final 8-byte slots (destinations are
+     * strictly below every staging source, so the copy cannot clobber a value
+     * that has not been read yet).  SP never moves unaligned.
+     */
+    total = 16 * n + 8 * stack_count;
+    total = (total + 15) & ~15;
+    staging_off = total - 16 * n;
+    if (total > 0) {
+        if (mc_emit_a64_insn(&ctx->code, a64_insn_sub_imm(31, 31, (uint16_t)total)) != 0) return -1;
+    }
+
+    for (i = n - 1; i >= 0; i--) {
+        ASTNode *arg = call->data.call.args[arg_base + i];
+        if (mc_emit_expr(ctx, arg) != 0) return -1;
+        if (sig && i < sig->param_count && sig->param_types &&
+            mc_emit_coerce_acc_to_type(ctx,
+                                       mc_expr_scalar_class(ctx, arg),
+                                       sig->param_types[i]) != 0) return -1;
+        if (mc_emit_a64_insn(&ctx->code,
+                             a64_insn_str_imm(0, 31,
+                                              (uint32_t)(staging_off + 16 * i), 8)) != 0)
+            return -1;
+    }
+    if (arg_base > 0) {
+        /* darwin/call: the target is evaluated last and parked in x9 (never a
+         * destination register for the eight register arguments). */
+        if (mc_emit_expr(ctx, call->data.call.args[0]) != 0) return -1;
+        if (mc_emit_a64_insn(&ctx->code, a64_insn_mov_reg(9, 0)) != 0) return -1;
+    }
+
+    for (i = 0; i < n; i++) {
+        if (gpr_slot[i] >= 0) {
+            if (mc_emit_a64_insn(&ctx->code,
+                                 a64_insn_ldr_imm(gpr_slot[i], 31,
+                                                  (uint32_t)(staging_off + 16 * i), 8)) != 0)
+                return -1;
+        } else if (fp_slot[i] >= 0) {
+            /* Float argument: raw bits in the staging slot bridge GPR -> FP. */
+            if (mc_emit_a64_insn(&ctx->code,
+                                 a64_insn_ldr_imm(10, 31,
+                                                  (uint32_t)(staging_off + 16 * i), 8)) != 0)
+                return -1;
+            if (cls[i] == MC_SC_F32) {
+                if (mc_emit_a64_insn(&ctx->code, a64_insn_fmov_s_from_w(fp_slot[i], 10)) != 0) return -1;
+            } else {
+                if (mc_emit_a64_insn(&ctx->code, a64_insn_fmov_d_from_x(fp_slot[i], 10)) != 0) return -1;
+            }
+        }
+    }
+
+    stack_index = 0;
+    for (i = 0; i < n; i++) {
+        if (!stacked[i]) continue;
+        if (mc_emit_a64_insn(&ctx->code,
+                             a64_insn_ldr_imm(10, 31,
+                                              (uint32_t)(staging_off + 16 * i), 8)) != 0)
+            return -1;
+        if (mc_emit_a64_insn(&ctx->code,
+                             a64_insn_str_imm(10, 31, (uint32_t)(8 * stack_index), 8)) != 0)
+            return -1;
+        stack_index++;
+    }
+
+    if (symbol) {
+        if (mc_emit_external_call(ctx, symbol, dylib) != 0) return -1;
+    } else {
+        if (mc_emit_a64_insn(&ctx->code, a64_insn_blr(9)) != 0) return -1;
+    }
+
+    if (total > 0) {
+        if (mc_emit_a64_insn(&ctx->code, a64_insn_add_imm(31, 31, (uint16_t)total)) != 0) return -1;
+    }
+
+    /* C returns floating point in s0/d0; the internal soft-float convention
+     * keeps the value as its raw bits in X0. */
+    if (result == MC_SC_F32)
+        return mc_emit_a64_insn(&ctx->code, a64_insn_fmov_w_from_s(0, 0));
+    if (result == MC_SC_F64)
+        return mc_emit_a64_insn(&ctx->code, a64_insn_fmov_x_from_d(0, 0));
+    return 0;
 }
 
 /* Runtime service names are profile data, never compiler constants. */
@@ -8010,6 +8511,17 @@ static McScalarClass mc_expr_scalar_class(McCtx *ctx, ASTNode *expr) {
             size_t len;
             char buf[128];
             if (!callee) return MC_SC_UNKNOWN;
+            /* `win/call<T>` / `darwin/call<T>` denote a T result: the typed
+             * form has already moved the C ABI's xmm0/d0 bits into RAX, so the
+             * expression *is* a T value and must not be converted again. */
+            if (mc_builtin_call_is(callee, "win/call") ||
+                mc_builtin_call_is(callee, "darwin/call")) {
+                McScalarClass builtin_result =
+                    mc_builtin_call_result_class(callee,
+                                                 callee[0] == 'w' ? "win/call" : "darwin/call");
+                if (builtin_result != MC_SC_UNKNOWN) return builtin_result;
+                /* Plain form: an integer result (the raw RAX/X0 value). */
+            }
             if (strncmp(callee, "cast<", 5) != 0 &&
                 strncmp(callee, "ptr<", 4) != 0 &&
                 strncmp(callee, "view<", 5) != 0) {
@@ -9745,8 +10257,6 @@ static int mc_emit_hw_isa_param_call_a64(McCtx *ctx,
 static int mc_emit_a64_address_of_access(McCtx *ctx, ASTNode *access,
                                          const char **field_type_out,
                                          uint32_t *field_size_out) {
-    McSymbol *obj_sym = NULL;
-    McStructField *field = NULL;
     if (!ctx || !access || access->type != AST_ACCESS) return -1;
     if (access->data.access.member &&
         strcmp(access->data.access.member, "[index]") == 0) {
@@ -9756,25 +10266,26 @@ static int mc_emit_a64_address_of_access(McCtx *ctx, ASTNode *access,
         if (field_size_out) *field_size_out = w;
         return 0;
     }
-    if (mc_resolve_access_layout(ctx, access, &obj_sym, &field) != 0 ||
-        !obj_sym || !field) {
-        mc_error(ctx, access,
-                 "Cannot resolve field address '%s' (the base must be a variable whose "
-                 "struct layout is known)",
-                 access->data.access.member ? access->data.access.member : "?");
-        return -1;
+    {
+        McStructInfo *base_struct = NULL;
+        McStructField *field = NULL;
+        if (mc_emit_a64_struct_base(ctx, access->data.access.object, &base_struct) == 0 &&
+            base_struct && access->data.access.member) {
+            field = mc_find_struct_field(base_struct, access->data.access.member);
+            if (field) {
+                if (field->offset != 0 &&
+                    mc_emit_a64_adjust_reg_imm(ctx, 0, 0, (int32_t)field->offset) != 0) return -1;
+                if (field_type_out) *field_type_out = field->type_name;
+                if (field_size_out) *field_size_out = field->size;
+                return 0;
+            }
+        }
     }
-    if (mc_symbol_type_is_ptr_like(obj_sym)) {
-        if (mc_symbol_pointer_base_to_rax(ctx, obj_sym) != 0) return -1;
-    } else {
-        if (mc_symbol_base_addr_to_rax(ctx, obj_sym) != 0) return -1;
-    }
-    if (field->offset != 0) {
-        if (mc_emit_a64_adjust_reg_imm(ctx, 0, 0, (int32_t)field->offset) != 0) return -1;
-    }
-    if (field_type_out) *field_type_out = field->type_name;
-    if (field_size_out) *field_size_out = field->size;
-    return 0;
+    mc_error(ctx, access,
+             "Cannot resolve field address '%s' (the base must be a variable/pointer "
+             "whose struct layout is known)",
+             access->data.access.member ? access->data.access.member : "?");
+    return -1;
 }
 
 /* ============================================================================
@@ -9857,7 +10368,15 @@ static int mc_a64_fp_to_int(McCtx *ctx, int freg, int is_double, McScalarClass c
         if (mc_emit_a64_insn(&ctx->code, a64_insn_fmov_s_from_w(1, 9)) != 0) return -1;
         if (mc_emit_a64_insn(&ctx->code, a64_insn_fcmp(freg, 1, 0)) != 0) return -1;
     }
-    if (mc_emit_a64_bcond_label(ctx, 4 /* MI: value < 2^63 (unordered is N=0) */, l_high) != 0) return -1;
+    /* FCMP sets N=1 when the value is below 2^63, and that is the common case:
+     * it must fall through to the DIRECT FCVTZS below.  Branching on MI here
+     * sent every ordinary value (1200, 2400, ...) through the >= 2^63 offset
+     * path, where `value - 2^63` is rounded to a 2048-spaced double and the
+     * result came out as the leading power of two (1200 -> 1024, 2400 -> 2048).
+     * PL (N=0) selects the offset path only for values >= 2^63; NaN also has
+     * N=0 and lands on the offset path, which returns INT64_MIN exactly like
+     * x86's CVTTSD2SI. */
+    if (mc_emit_a64_bcond_label(ctx, 5 /* PL: value >= 2^63 */, l_high) != 0) return -1;
     if (mc_emit_a64_insn(&ctx->code, a64_insn_fcvtzs(0, freg, is_double, 1)) != 0) return -1;
     if (mc_emit_jmp_label(ctx, l_done) != 0) return -1;
     if (mc_bind_label(ctx, l_high) != 0) return -1;
@@ -10395,8 +10914,6 @@ static int mc_emit_expr_a64(McCtx *ctx, ASTNode *expr) {
         }
         case AST_ACCESS: {
             char full_path[256];
-            McSymbol *obj_sym = NULL;
-            McStructField *field = NULL;
             if (expr->data.access.member &&
                 strcmp(expr->data.access.member, "[index]") == 0) {
                 uint32_t width = mc_access_index_elem_size(ctx, expr);
@@ -10417,20 +10934,33 @@ static int mc_emit_expr_a64(McCtx *ctx, ASTNode *expr) {
                     return mc_emit_a64_sysreg_read(tail, ctx);
                 }
             }
-            if (mc_resolve_access_layout(ctx, expr, &obj_sym, &field) == 0 && obj_sym && field) {
-                int access_width = (int)mc_a64_field_access_width(field->size);
-                if (mc_symbol_type_is_ptr_like(obj_sym)) {
-                    if (mc_symbol_pointer_base_to_rax(ctx, obj_sym) != 0) return -1;
-                } else {
-                    if (mc_symbol_base_addr_to_rax(ctx, obj_sym) != 0) return -1;
+            {
+                /* Nested member reads (`p\rect\x`) resolve the whole path: the
+                 * base helper materialises p\rect's address (including its
+                 * offset) before \x's own offset is applied.  The old
+                 * single-level lookup only accepted AST_IDENT bases and fell
+                 * through to `load 0` for anything deeper. */
+                McStructInfo *base_struct = NULL;
+                McStructField *resolved = NULL;
+                if (mc_emit_a64_struct_base(ctx, expr->data.access.object, &base_struct) == 0 &&
+                    base_struct && expr->data.access.member) {
+                    resolved = mc_find_struct_field(base_struct, expr->data.access.member);
+                    if (resolved) {
+                        int access_width = (int)mc_a64_field_access_width(resolved->size);
+                        if (mc_emit_a64_memop_disp(ctx, 1, 0, 0,
+                                                   (int32_t)resolved->offset, access_width) != 0)
+                            return -1;
+                        if (mc_type_name_is_signed_int(resolved->type_name))
+                            return mc_emit_a64_extend_acc_for_type(ctx, resolved->type_name, 1);
+                        return 0;
+                    }
                 }
-                if (mc_emit_a64_memop_disp(ctx, 1, 0, 0, (int32_t)field->offset, access_width) != 0)
-                    return -1;
-                if (mc_type_name_is_signed_int(field->type_name))
-                    return mc_emit_a64_extend_acc_for_type(ctx, field->type_name, 1);
-                return 0;
             }
-            return mc_emit_mov_acc_imm(ctx, 0);
+            mc_error(ctx, expr,
+                     "Cannot read field '%s': its base is not a variable/pointer whose "
+                     "struct layout is known on this target",
+                     expr->data.access.member ? expr->data.access.member : "?");
+            return -1;
         }
         case AST_CALL: {
             int i;
@@ -10450,6 +10980,12 @@ static int mc_emit_expr_a64(McCtx *ctx, ASTNode *expr) {
                              expr->data.call.func->data.ident.name);
                     return -1;
                 }
+                if (mc_builtin_call_is(icc_name, "win/call")) {
+                    mc_error(ctx, expr,
+                             "`win/call` is the Microsoft x64 C ABI and is not available "
+                             "on AArch64; use `darwin/call` for AAPCS64");
+                    return -1;
+                }
             }
             if (expr->data.call.func && expr->data.call.func->type == AST_IDENT &&
                 expr->data.call.func->data.ident.name) {
@@ -10462,6 +10998,34 @@ static int mc_emit_expr_a64(McCtx *ctx, ASTNode *expr) {
                         return mc_emit_expr(ctx, expr->data.call.args[0]);
                     }
                     return mc_emit_mov_acc_imm(ctx, 0);
+                }
+
+                /* `darwin/call` and calls to a dynamic-dylib `extern func` use
+                 * the platform AAPCS64 C ABI, not the internal soft-float
+                 * convention.  Decided before the generic push/pop lowering,
+                 * which passes every scalar in an integer register. */
+                if (ctx->target_format == MC_TF_MACOS) {
+                    if (mc_builtin_call_is(callee_name, "darwin/call")) {
+                        return mc_emit_a64_c_abi_call(
+                            ctx, expr, 1, NULL, NULL, NULL,
+                            mc_builtin_call_result_class(callee_name, "darwin/call"));
+                    }
+                    {
+                        McExternDecl *ext = codegen_runtime_find_extern(ctx->runtime, callee_name);
+                        if (ext && ext->mode != 2) {
+                            CodegenHostLibrary *lib =
+                                codegen_runtime_find_library(ctx->runtime, ext->dylib);
+                            if (!lib || lib->kind != 2) {
+                                const McFuncSig *csig = mc_find_func_sig(ctx, callee_name);
+                                McScalarClass result =
+                                    (csig && csig->return_type)
+                                        ? mc_scalar_class_from_type_name(csig->return_type)
+                                        : MC_SC_UNKNOWN;
+                                return mc_emit_a64_c_abi_call(ctx, expr, 0, csig,
+                                                              ext->symbol, ext->dylib, result);
+                            }
+                        }
+                    }
                 }
                 
                 /* 工业级修复：对 ARM64 补充拦截 EXE 和 WSYS 目标的操作系统宿主函数调用映射 */
@@ -11151,22 +11715,38 @@ static int mc_emit_stmt_a64(McCtx *ctx, ASTNode *stmt) {
             }
 
             if (stmt->data.assignment.left && stmt->data.assignment.left->type == AST_ACCESS) {
-                McSymbol *obj_sym = NULL;
+                McStructInfo *base_struct = NULL;
                 McStructField *field = NULL;
-                if (mc_resolve_access_layout(ctx, stmt->data.assignment.left, &obj_sym, &field) == 0 && obj_sym && field) {
-                    int access_width = (int)mc_a64_field_access_width(field->size);
-                    if (stmt->data.assignment.right && mc_emit_expr(ctx, stmt->data.assignment.right) != 0) return -1;
-                    if (mc_emit_coerce_acc_to_type(ctx,
-                                                   mc_expr_scalar_class(ctx, stmt->data.assignment.right),
-                                                   field->type_name) != 0) return -1;
-                    if (mc_emit_a64_move_reg(ctx, 1, 0) != 0) return -1;
-                    if (mc_symbol_type_is_ptr_like(obj_sym)) {
-                        if (mc_symbol_pointer_base_to_rax(ctx, obj_sym) != 0) return -1;
-                    } else {
-                        if (mc_symbol_base_addr_to_rax(ctx, obj_sym) != 0) return -1;
+                if (mc_emit_a64_struct_base(ctx, stmt->data.assignment.left->data.access.object,
+                                            &base_struct) == 0 &&
+                    base_struct && stmt->data.assignment.left->data.access.member) {
+                    field = mc_find_struct_field(base_struct,
+                                                 stmt->data.assignment.left->data.access.member);
+                    if (field) {
+                        int access_width = (int)mc_a64_field_access_width(field->size);
+                        /* Materialise the field address FIRST and keep it on the
+                         * stack: the right-hand side is arbitrary and may reuse
+                         * X0.. and the stack.  A nested target (`p\rect\x`) needs
+                         * the base object's address (including its own offset)
+                         * before the final field offset is applied. */
+                        if (mc_emit_a64_push_reg(ctx, 0) != 0) return -1;
+                        if (stmt->data.assignment.right &&
+                            mc_emit_expr(ctx, stmt->data.assignment.right) != 0) return -1;
+                        if (mc_emit_coerce_acc_to_type(ctx,
+                                                       mc_expr_scalar_class(ctx, stmt->data.assignment.right),
+                                                       field->type_name) != 0) return -1;
+                        if (mc_emit_a64_move_reg(ctx, 1, 0) != 0) return -1;
+                        if (mc_emit_a64_pop_reg(ctx, 0) != 0) return -1;
+                        return mc_emit_a64_memop_disp(ctx, 0, 1, 0,
+                                                      (int32_t)field->offset, access_width);
                     }
-                    return mc_emit_a64_memop_disp(ctx, 0, 1, 0, (int32_t)field->offset, access_width);
                 }
+                mc_error(ctx, stmt->data.assignment.left,
+                         "Cannot resolve assignment target field '%s' (the base must be a "
+                         "variable/pointer whose struct layout is known)",
+                         stmt->data.assignment.left->data.access.member
+                             ? stmt->data.assignment.left->data.access.member : "?");
+                return -1;
             }
 
             if (stmt->data.assignment.left && stmt->data.assignment.left->type == AST_IDENT) {
@@ -12230,6 +12810,11 @@ static int mc_x86_movd_xmm_gpr(McCtx *ctx, int xmm, int gpr, int to_xmm) {
     uint8_t rex = 0;
     if (xmm >= 8) rex |= 0x04;
     if (gpr >= 8) rex |= 0x01;
+    /* A REX prefix is only a prefix when bit 6 (0x40) is set.  Emitting the
+     * bare extension bits (e.g. 0x01 for r8d) produced a stray `add [rdi], cx`
+     * instead of `movd xmm2, r8d`: MOVD from r8/r9 -- i.e. a Float32 argument
+     * in x64 register slot 2 or 3 -- corrupted code and data. */
+    if (rex != 0) rex |= 0x40;
     if (mc_emit_u8(&ctx->code, 0x66) != 0) return -1;
     if (rex && mc_emit_u8(&ctx->code, rex) != 0) return -1;
     if (mc_emit_u8(&ctx->code, 0x0F) != 0) return -1;
@@ -14303,6 +14888,25 @@ static int mc_emit_expr(McCtx *ctx, ASTNode *expr) {
                 expr->data.call.func->data.ident.name &&
                 strncmp(expr->data.call.func->data.ident.name, "vintrin<", 8) == 0) {
                 return mc_emit_simd_intrinsic(ctx, expr);
+            }
+            /* `win/call(target, args...)` -- an indirect call through a function
+             * address using the Microsoft x64 C ABI.  Intercepted before the
+             * undefined-function path, which would otherwise treat it as a
+             * (silently) unresolved external symbol. */
+            if (expr->data.call.func && expr->data.call.func->type == AST_IDENT &&
+                expr->data.call.func->data.ident.name &&
+                mc_builtin_call_is(expr->data.call.func->data.ident.name, "win/call")) {
+                const char *builtin_name = expr->data.call.func->data.ident.name;
+                return mc_emit_win_indirect_call(
+                    ctx, expr, mc_builtin_call_result_class(builtin_name, "win/call"));
+            }
+            if (expr->data.call.func && expr->data.call.func->type == AST_IDENT &&
+                expr->data.call.func->data.ident.name &&
+                mc_builtin_call_is(expr->data.call.func->data.ident.name, "darwin/call")) {
+                mc_error(ctx, expr,
+                         "`darwin/call` is the AAPCS64 C ABI and is only available on "
+                         "the macOS arm64 target");
+                return -1;
             }
             if (expr->data.call.func && expr->data.call.func->type == AST_ACCESS &&
                 expr->data.call.func->data.access.member &&
@@ -16419,6 +17023,35 @@ static int mc_emit_function_a64(McCtx *ctx, ASTNode *decl) {
     gate_type = get_gate_type(decl);
 
     if (mc_seed_function_params(ctx, decl) != 0) return -1;
+    /* The internal AArch64 call convention carries exactly one 8-byte register
+     * (or one 8-byte stack slot) per parameter.  An aggregate parameter
+     * declared by value therefore reaches the callee truncated to its first
+     * 8 bytes -- previously silently, so e.g. `func f(c: UI/Color)` saw r/g but
+     * not b/a.  Refuse the declaration rather than mis-compile it; the portable
+     * spelling is `ptr<T>` plus `&value` at the call sites. */
+    {
+        int pi;
+        for (pi = 0; pi < decl->data.func_decl.param_count; pi++) {
+            ASTNode *param = decl->data.func_decl.params ? decl->data.func_decl.params[pi] : NULL;
+            const char *ptype = NULL;
+            McStructInfo *pst;
+            int is_ptr = 0;
+            if (!param || param->type != AST_VAR_DECL) continue;
+            if (param->data.var_decl.type && param->data.var_decl.type->type == AST_TYPE)
+                ptype = param->data.var_decl.type->data.type.name;
+            if (!ptype) continue;
+            pst = mc_a64_struct_from_type_text(ctx, ptype, &is_ptr);
+            if (pst && !is_ptr) {
+                mc_error(ctx, param,
+                         "AArch64 internal calls carry one 8-byte register per argument, so "
+                         "aggregate parameter '%s' of '%s' would only pass its first 8 bytes; "
+                         "declare it as ptr<%s> and pass &value",
+                         param->data.var_decl.name ? param->data.var_decl.name : "?",
+                         name, ptype);
+                return -1;
+            }
+        }
+    }
     if (decl->data.func_decl.body && mc_plan_locals_in_stmt(ctx, decl->data.func_decl.body) != 0) return -1;
     if (mc_plan_param_spills(ctx) != 0) return -1;
 

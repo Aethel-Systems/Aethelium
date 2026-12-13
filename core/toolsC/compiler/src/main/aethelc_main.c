@@ -819,6 +819,56 @@ static int exe_code_uses_gui_imports(const uint8_t *code, size_t code_size) {
     return 0;
 }
 
+static int exe_name_equals_ci(const char *a, const char *b) {
+    if (!a || !b) return 0;
+    while (*a && *b) {
+        int ca = (*a >= 'A' && *a <= 'Z') ? (*a + 32) : *a;
+        int cb = (*b >= 'A' && *b <= 'Z') ? (*b + 32) : *b;
+        if (ca != cb) return 0;
+        a++;
+        b++;
+    }
+    return *a == '\0' && *b == '\0';
+}
+
+/* True when a registered PE import library is a GUI toolkit DLL.
+ *
+ * `exe_code_uses_gui_imports` looks for in-code markers from the legacy portal
+ * import table.  AELibrary instead binds user32/gdi32/dwmapi through real AECB
+ * [Dll/...] contracts, which produce ordinary FF 15 IAT call sites, so the
+ * marker scan cannot see them and every AethUI app was linked as a CONSOLE
+ * image (a black console window beside the real window).  Ask the registered
+ * imports directly. */
+static int exe_imports_use_gui(CodeGenerator *gen) {
+    static const char *gui_dlls[] = {
+        "user32", "gdi32", "dwmapi", "comctl32", "uxtheme",
+        "d3d11", "d3d12", "dcomp", "d2d1", "gdiplus"
+    };
+    size_t count = 0;
+    size_t i;
+    size_t k;
+    const CodegenPeImportCall *calls;
+    if (!gen) return 0;
+    calls = codegen_pe_import_calls(gen, &count);
+    for (i = 0; i < count; i++) {
+        char base[128];
+        const char *name = calls[i].dll ? calls[i].dll : "";
+        const char *slice = strrchr(name, '\\');
+        char *slash;
+        size_t len;
+        slice = slice ? slice + 1 : name;
+        slash = strrchr(slice, '/');
+        if (slash) slice = slash + 1;
+        snprintf(base, sizeof(base), "%s", slice);
+        len = strlen(base);
+        if (len > 4 && exe_name_equals_ci(base + len - 4, ".dll")) base[len - 4] = '\0';
+        for (k = 0; k < sizeof(gui_dlls) / sizeof(gui_dlls[0]); k++) {
+            if (exe_name_equals_ci(base, gui_dlls[k])) return 1;
+        }
+    }
+    return 0;
+}
+
 static int patch_exe_portal_iat_displacements(uint8_t *code, size_t code_size, uint32_t text_rva, const EXE_Binary_Weaver_Context *ctx) {
     size_t i;
     size_t patched = 0;
@@ -1259,6 +1309,7 @@ typedef struct {
     int dump_reloc_mode;        /* --dump-reloc-dna */
     const char *dump_reloc_file;
     const char *dump_reloc_output;
+    int force_gui;              /* --gui / /gui: force the Windows GUI subsystem */
     /* 新增：ISO生成选项 */
     int is_iso_mode;
     const char *kernel_file;
@@ -1546,6 +1597,7 @@ static void print_usage(const char *prog) {
     fprintf(stderr, "\nOutput Formats:\n");
     fprintf(stderr, "  /format:<aetb|aeb|let|aki|srv|hda|efi|pe|exe|bin|rom|macho|macos|im4p|wsys>\n");
     fprintf(stderr, "  /emit:<aetb|aeb|let|aki|srv|hda|efi|pe|exe|bin|rom|macho|macos|im4p|wsys>\n");
+    fprintf(stderr, "  /gui                Force the Windows GUI subsystem for /emit:exe (no console window)\n");
     fprintf(stderr, "\nICC / ABI Options:\n");
     fprintf(stderr, "  /dump-abi-prelude:<path|->  Write the embedded ABI prelude and exit\n");
     fprintf(stderr, "  /no-abi-prelude             Do not implicitly compile the ABI prelude\n");
@@ -1609,6 +1661,7 @@ static void print_usage(const char *prog) {
     fprintf(stderr, "\nOutput Formats:\n");
     fprintf(stderr, "  --emit aetb|aeb|let|aki|srv|hda|efi|pe|exe|bin|rom|macho|macos|im4p|wsys\n");
     fprintf(stderr, "                       aeb = standalone loadable AETB core (D-45; byte-identical to aetb)\n");
+    fprintf(stderr, "  --gui               Force the Windows GUI subsystem for --emit exe (no console window)\n");
     fprintf(stderr, "\nICC / ABI Options:\n");
     fprintf(stderr, "  --dump-abi-prelude <path|->  Write the embedded ABI prelude (single ABI source) and exit\n");
     fprintf(stderr, "  --no-abi-prelude             Do not implicitly compile the ABI prelude\n");
@@ -2072,6 +2125,9 @@ static int parse_args(int argc, char **argv, CompilerOptions *opts) {
             opts->optimize_level = atoi(argv[i] + 10);
         } else if (strcmp(argv[i], "/v") == 0 || strcmp(argv[i], "/verbose") == 0) {
             opts->verbose = 1;
+        } else if (strcmp(argv[i], "/gui") == 0) {
+            /* Force the Windows GUI subsystem (no console window). */
+            opts->force_gui = 1;
         } else if (argv[i][0] == '/') {
             fprintf(stderr, "Unknown option: %s\n", argv[i]);
             return 1;
@@ -2155,6 +2211,11 @@ static int parse_args(int argc, char **argv, CompilerOptions *opts) {
                     return 1;
                 }
             }
+        } else if (strcmp(argv[i], "--gui") == 0) {
+            /* Force EXE_WIN64_SUBSYSTEM_WINDOWS_GUI for a --format exe image.
+             * Without this the subsystem is CONSOLE unless a GUI import is
+             * detected, so a real GUI app would open a console window. */
+            opts->force_gui = 1;
         } else if (strcmp(argv[i], "--machine-bits") == 0) {
             if (i + 1 < argc) {
                 opts->machine_bits = atoi(argv[++i]);
@@ -4420,7 +4481,9 @@ static int run_compiler(CompilerOptions *opts) {
          */
         
         EXE_Binary_Weaver_Context weaver_ctx;
-        exe_subsystem = exe_code_uses_gui_imports(code, code_size) ?
+        exe_subsystem = (opts->force_gui ||
+                         exe_code_uses_gui_imports(code, code_size) ||
+                         exe_imports_use_gui(gen)) ?
                         EXE_WIN64_SUBSYSTEM_WINDOWS_GUI :
                         EXE_WIN64_SUBSYSTEM_WINDOWS_CUI;
         if (EXE_Weaver_Initialize(&weaver_ctx, 
@@ -4492,17 +4555,41 @@ static int run_compiler(CompilerOptions *opts) {
             }
         }
         
-        /* Add constant section (.rdata|mirror) */
-        if (constant_data && constant_size > 0) {
-            if (EXE_Weaver_AddSection(&weaver_ctx,
-                                     ".rdata",
-                                     constant_data,
-                                     constant_size,
-                                     EXE_WIN64_SECT_DATA, /* 修复：设为DATA权限，允许全局变量读写 */
-                                     EXE_WIN64_SECTION_ALIGNMENT) != 0) {
-                fprintf(stderr, "Error: Failed to add .rdata section\n");
-                free(binary_data);
-                return 1;
+        /* ConstantTruth + the zero tail (PulseMemory).
+         *
+         * Uninitialised mutable globals live in the zero tail, whose base the
+         * code generator computes as the 4KB-aligned end of ConstantTruth plus
+         * a 4KB-aligned ConstantTruth section start.  The section used to be
+         * emitted at exactly constant_size, so that region was outside every
+         * mapped section: `var X: UInt64` read whatever the loader left there
+         * (garbage) and writes could fault.  Emit ConstantTruth padded to the
+         * 4KB boundary followed by the zero tail, so every zero-tail address
+         * is inside .rdata, file-backed with zeros, and writable (DATA|READ). */
+        {
+            uint64_t truth_area = ((uint64_t)constant_size + 0xFFFULL) & ~0xFFFULL;
+            uint64_t rdata_ext = truth_area + (uint64_t)pulse_mem_sz;
+            if (rdata_ext > 0) {
+                uint8_t *rdata = (uint8_t *)calloc(1, (size_t)rdata_ext);
+                if (!rdata) {
+                    fprintf(stderr, "Error: out of memory building .rdata\n");
+                    free(binary_data);
+                    return 1;
+                }
+                if (constant_data && constant_size > 0) {
+                    memcpy(rdata, constant_data, constant_size);
+                }
+                if (EXE_Weaver_AddSection(&weaver_ctx,
+                                         ".rdata",
+                                         rdata,
+                                         (uint32_t)rdata_ext,
+                                         EXE_WIN64_SECT_DATA, /* DATA权限，允许全局变量读写 */
+                                         EXE_WIN64_SECTION_ALIGNMENT) != 0) {
+                    fprintf(stderr, "Error: Failed to add .rdata section\n");
+                    free(rdata);
+                    free(binary_data);
+                    return 1;
+                }
+                free(rdata);
             }
         }
         
@@ -4563,7 +4650,11 @@ static int run_compiler(CompilerOptions *opts) {
 
         /* Write to file */
         if (EXE_Weaver_WriteToFile(&weaver_ctx, output_file) != 0) {
-            fprintf(stderr, "Error: Failed to write EXE file\n");
+            fprintf(stderr,
+                    "Error: cannot write EXE file '%s'. The file may be running "
+                    "or read-only; close the program and retry, or choose a "
+                    "different /o: path.\n",
+                    output_file ? output_file : "(null)");
             EXE_Weaver_Cleanup(&weaver_ctx);
             free(binary_data);
             return 1;

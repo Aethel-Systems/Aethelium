@@ -1515,6 +1515,11 @@ static int is_generic_expr_prefix(const char *name) {
             strcmp(name, "view") == 0 ||
             strcmp(name, "reg") == 0 ||
             strcmp(name, "vector") == 0 ||
+            /* C-ABI indirect-call builtins: the optional `<T>` names the
+             * callee's result class (`win/call<Double>(fn, ...)`), exactly like
+             * `cast<T>`.  Without it the builtin returns the raw GPR result. */
+            strcmp(name, "win/call") == 0 ||
+            strcmp(name, "darwin/call") == 0 ||
             /* SIMD intrinsics: `vintrin<add,UInt32,32>(dst, a, b)`.
              * Deliberately a distinct prefix so it can never be confused with a
              * user function or with the `vector<T,N>` type itself. */
