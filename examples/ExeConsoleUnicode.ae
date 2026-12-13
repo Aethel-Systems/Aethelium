@@ -1,0 +1,40 @@
+// ---------------------------------------------------------------------------
+// ExeConsoleUnicode - print Chinese on any Windows console WITHOUT chcp.
+//
+// The built-in print() writes raw UTF-8 bytes through NtWriteFile, so the
+// console decodes them with its own output code page (437/936/...) and CJK
+// text mojibaks unless the terminal is switched to 65001 first.
+//
+// The core library path bypasses the code page entirely:
+//   Win32/Console/write/utf8
+//     -> Nt/Text/utf8/to/utf16        (UTF-8 -> UTF-16, surrogate pairs ok)
+//     -> kernel32!WriteConsoleW       (the console receives Unicode directly)
+// so 中文 renders under whatever code page the terminal happens to use, as
+// long as the console font has the glyphs.
+//
+// When stdout is redirected to a pipe or file there is no console to accept
+// WriteConsoleW, so emit() falls back to print() (raw UTF-8 bytes).
+// ---------------------------------------------------------------------------
+
+import CORE\Win32\Console
+
+func emit(console: UInt64, text: ptr<UInt8>) : Void {
+    var written: UInt32 = 0
+    let ok: Bool = Win32/Console/write/utf8(console, text, &written)
+    if ok {
+        var nl: UInt32 = 0
+        Win32/Console/write/utf8(console, cast<ptr<UInt8>>("&^n"), &nl)
+    } else {
+        print(text)
+    }
+}
+
+@entry
+func start() : UInt64 {
+    let console: UInt64 = Win32/Console/std/output()
+
+    emit(console, cast<ptr<UInt8>>("你好，Aethelium！中文控制台输出"))
+    emit(console, cast<ptr<UInt8>>("hello from WriteConsoleW, no chcp needed"))
+
+    return 0
+}

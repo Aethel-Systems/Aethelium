@@ -7,14 +7,31 @@
 
 ---
 
+Aethelium 的多平台构建能力可通过同一套编译器自由发射。
+
+<p align="center">
+  <img src="Assets/Aethelium-AethUI.png" alt="AethUI Gallery 以原生 Win64 EXE 运行：Direct2D/DirectWrite 绘制、DWM Mica 背景、60 fps" width="600">
+</p>
+
+> **AethUI Gallery** —— [AELibrary](https://github.com/Aethel-Systems/AELibrary) UI 工具库 **AethUI** 的展示程序：
+> 完全用 Aethelium 编写，按平台编译为零 C 运行时（零 CRT）的原生二进制——上图的 Win64 EXE（Direct2D/DirectWrite + DWM Mica），
+> 同一份源码在 macOS 上编译为原生应用（CoreAnimation/CoreText 后端）。
+>
+> - **纯 Aethelium**：工具库、widget 与平台后端全部是 `.ae` 源码——无 C、无 ObjC、无 WebView。
+> - **生来现代**：窗口合成交给操作系统——Mica/acrylic 材质、圆角、60 fps vsync 锁定的绘制列表；自带明暗主题与 IME。
+> - **声明式且类型化**：节点树 + 单趟 flex 布局；鼠标/键盘/IME 均为类型化事件记录，widget 发出类型化动作；有界绘制列表宁失败闭合也不半画一帧。
+> - **完整的 widget 集**：按钮、输入框、列表、菜单、滑块、图表、对话框、导航等。
+
+---
+
 ## 🏗 核心架构
 
 Aethelium 采用独特的 **"Weaver-Filler" (编排-填充)** 双引擎架构，实现了从高级语义到目标平台底层二进制（PE32+/Mach-O/ROM/BIN）的直接映射：
 
-*   **Binary Weaver (二进制织机 - `toolsASM`)**:
-    负责底层二进制物理布局的编排。在编译后期，织机根据目标环境规范（如引导扇区偏移、UEFI 段对齐、重定位表、异常区段等）在内存中精确编织目标二进制的结构骨架。
-*   **Logic Filler (逻辑填充器 - `toolsC`)**:
-    C 语言实现的编译器前端。负责 Aethelium 语法的语义分析、AST 构建、强类型检查，并将生成的机器码逻辑（ActFlow）、全局状态数据（MirrorState）与只读常量（ConstantTruth）精准填充至二进制织机预设的内存槽位中。
+*   **Binary Weaver (二进制织机 - `.aecb`)**:
+    负责底层二进制物理布局的编排描述的.aecb蓝图。在编译后期，编译器根据aecb蓝图描述的目标格式规范（如重定位表、异常区段等）在内存中精确编织目标二进制的结构骨架。
+*   **Logic Filler (逻辑填充器 - `.ae`)**:
+    编译器负责将 .ae 的 Aethelium 语法的语义分析、AST 构建、强类型检查，并将生成的机器码逻辑（ActFlow）、全局状态数据（MirrorState）与只读常量（ConstantTruth）精准填充至二进制织机预设的内存槽位中。
 
 ### 目录结构说明
 
@@ -167,8 +184,6 @@ Aethelium 针对裸金属引导与现代 Windows 系统环境，设计了两种�
 
 ## 📺 运行展示
 
-Aethelium 的多平台构建能力可通过同一套编译器自由发射。
-
 ### 1. 裸金属/UEFI 示例
 ```aethelium
 @entry
@@ -227,7 +242,7 @@ subprocess.Popen("notepad.exe")
 
 ## ⚠️ 补充说明
 
-*   **目标产物**: 本工具链支持交叉编译（Cross-Compilation）。生成的可执行文件根据命令行参数可以为 **Aethelium Native**（.let / .aki / .srv / .hda）、**裸机 BIN/ROM** 或者是 **Windows 平台 x86_64 原生应用**。
+*   **目标产物**: 本工具链支持交叉编译（Cross-Compilation）。生成的可执行文件根据命令行参数可以为 **Aethelium Native**（.let / .aki / .srv / .hda）、**裸机 BIN/ROM** 、**Mach-O**、或者是 **Windows 平台 x86_64 原生应用**、或**任意目标二进制（通过aecb）**。
 *   **拒绝 POSIX 历史包袱**: Aethelium 永远不会通过传统的 POSIX 库进行自我托管，其长远目标是在未来的、无 UNIX/POSIX 污染的纯净系统架构中，用 Aethelium 原生重写其编译器自身。
 
 ---

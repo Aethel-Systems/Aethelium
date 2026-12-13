@@ -6,14 +6,32 @@
 
 ---
 
+Aethelium's multi-platform build capability can be freely emitted through the same compiler.
+
+<p align="center">
+  <img src="Assets/Aethelium-AethUI.png" alt="AethUI Gallery running as a native Win64 EXE: Direct2D/DirectWrite rendering, DWM Mica backdrop, 60 fps" width="600">
+</p>
+
+> **AethUI Gallery** — a showcase for **AethUI**, [AELibrary](https://github.com/Aethel-Systems/AELibrary)'s UI toolkit:
+> written entirely in Aethelium and compiled per platform to a zero-CRT (zero C runtime) native binary —
+> the Win64 EXE above (Direct2D/DirectWrite + DWM Mica), the same source on macOS as a native app
+> (CoreAnimation/CoreText backend).
+>
+> - **Fully Aethelium**: toolkit, widgets and platform backends are pure `.ae` source — no C, no ObjC, no web view.
+> - **Modern by construction**: the OS composites the window — Mica/acrylic materials, rounded corners and 60 fps vsync-locked paint lists; light/dark theming and IME included.
+> - **Declarative and typed**: node tree with a one-pass flex layout; mouse, keyboard and IME arrive as typed event records and widgets emit typed actions; a bounded paint list fails closed instead of half-drawing a frame.
+> - **A real widget set**: buttons, text fields, lists, menus, sliders, charts, dialogs, navigation and more.
+
+---
+
 ## 🏗 Core Architecture
 
 Aethelium employs a unique **"Weaver-Filler"** dual-engine architecture, achieving direct mapping from high-level semantics to low-level target platform binaries (PE32+/Mach-O/ROM/BIN):
 
-*   **Binary Weaver (`toolsASM`)**:
-    Responsible for the orchestration of low-level binary physical layouts. In the late stages of compilation, the Weaver precisely weaves the skeleton of the target binary in memory according to target environment specifications (such as boot sector offsets, UEFI section alignment, relocation tables, exception sections, etc.).
-*   **Logic Filler (`toolsC`)**:
-    A compiler frontend implemented in C. It is responsible for semantic analysis, AST construction, and strong type checking of Aethelium syntax, and precisely fills the generated machine code logic (ActFlow), global state data (MirrorState), and read-only constants (ConstantTruth) into the memory slots pre-allocated by the Binary Weaver.
+*   **Binary Weaver (`.aecb`)**:
+    Responsible for orchestrating the low-level binary physical layout described by an `.aecb` blueprint. In the late stages of compilation, the compiler weaves the structural skeleton of the target binary in memory exactly as the blueprint's target-format specification describes it (relocation tables, exception sections, etc.).
+*   **Logic Filler (`.ae`)**:
+    The compiler frontend performs semantic analysis, AST construction and strong type checking on Aethelium `.ae` syntax, and precisely fills the generated machine-code logic (ActFlow), global state data (MirrorState) and read-only constants (ConstantTruth) into the memory slots pre-allocated by the Binary Weaver.
 
 ### Directory Structure
 
@@ -184,8 +202,6 @@ Aethelium designs two parallel compilation and execution mechanisms tailored for
 
 ## 📺 Running Showcase
 
-Aethelium's multi-platform build capability can be freely emitted through the same compiler.
-
 ### 1. Bare-Metal/UEFI Example
 ```aethelium
 @entry
@@ -244,7 +260,7 @@ To get started quickly with different compilation targets, detailed technical do
 
 ## ⚠️ Supplementary Notes
 
-*   **Target Output**: This toolchain supports Cross-Compilation. The generated executables can be **Aethelium Native** (.let / .aki / .srv / .hda), **Bare-metal BIN/ROM**, or **Windows x86_64 Native Applications**, depending on command-line arguments.
+*   **Target Output**: This toolchain supports Cross-Compilation. The generated executables can be **Aethelium Native** (.let / .aki / .srv / .hda), **Bare-metal BIN/ROM**, **Mach-O**, or **Windows x86_64 Native Applications**, or **any target binary (via `.aecb`)**, depending on command-line arguments.
 *   **Rejecting POSIX Historical Baggage**: Aethelium will never self-host through traditional POSIX libraries. Its long-term goal is to rewrite its compiler natively in Aethelium within future, pure system architectures untainted by UNIX/POSIX.
 
 ---
