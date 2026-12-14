@@ -5384,9 +5384,21 @@ static int mc_emit_mov_acc_arg(McCtx *ctx, int arg_idx) {
     int disp;
     if (!ctx) return -1;
     if (mc_is_aarch64(ctx)) {
-        if (arg_idx < 0 || arg_idx > 7) return mc_emit_mov_acc_imm(ctx, 0);
-        if (arg_idx == 0) return 0;
-        return mc_emit_a64_move_reg(ctx, 0, arg_idx);
+        if (arg_idx < 0) return mc_emit_mov_acc_imm(ctx, 0);
+        if (arg_idx <= 7) {
+            if (arg_idx == 0) return 0;
+            return mc_emit_a64_move_reg(ctx, 0, arg_idx);
+        }
+        /* Parameters nine and up travel on the caller's stack: the internal
+         * call site pushes every argument as a 16-byte slot and pops the first
+         * eight into x0-x7, so at the `bl` the remainder sits at [SP],
+         * [SP+16], ... .  The prologue (STP FP,LR / MOV FP,SP) parks FP
+         * exactly 16 bytes below that SP, which makes parameter k (k >= 8)
+         * live at [FP + 16 + (k - 8) * 16].  Returning a zero here (the old
+         * behaviour) silently dropped the ninth argument - e.g. the `h` of
+         * Darwin/UI/Ct/Draw - so centered text lost its box height. */
+        disp = 16 + (arg_idx - 8) * 16;
+        return mc_emit_a64_insn(&ctx->code, a64_insn_ldr_imm(0, 29, (uint32_t)disp, 8));
     }
     
     if (ctx->machine_bits == 64) {

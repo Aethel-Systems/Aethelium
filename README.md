@@ -21,6 +21,7 @@ Aethelium's multi-platform build capability can be freely emitted through the sa
 > - **Modern by construction**: the OS composites the window — Mica/acrylic materials, rounded corners and 60 fps vsync-locked paint lists; light/dark theming and IME included.
 > - **Declarative and typed**: node tree with a one-pass flex layout; mouse, keyboard and IME arrive as typed event records and widgets emit typed actions; a bounded paint list fails closed instead of half-drawing a frame.
 > - **A real widget set**: buttons, text fields, lists, menus, sliders, charts, dialogs, navigation and more.
+> - **Reproducible**: build commands — aethelc 'examples/AethUIGallery.ae' /o:AethUIGallery.exe (Windows) or aethelc 'examples/AethUIGallery.ae' -o AethUIGallery.exe (macOS), with cross-compilation support.
 
 ---
 

@@ -1,0 +1,2701 @@
+// -----------------------------------------------------------------------------
+// AELibrary/Core/UI/examples/AethUIGallery - the AethUI component gallery.
+//
+// One window, one retained tree, one command list.  The tree is built once (and
+// rebuilt only when the palette changes, because every surface colour is baked
+// into the node's background); pages are six absolute columns inside a clipping
+// viewport and page switching only flips Hidden plus one slide animation.
+//
+// Everything platform-specific lives in CORE\UI\Example\Host (target-mapped by
+// Library.aecf to Platform/Windows.ae or Platform/Darwin.ae):
+//
+//   --demo        cycle pages every ~2 s and quit after ~10 s
+//   --page <n>    start on page 0..5
+//   --shot        quit after ~4 s (used by run-gallery.ps1)
+//   --dump        build every page headlessly and print command counts
+//
+// The backend owns the 40-DIP self-drawn caption, so the app tree is laid out
+// below UI/Theme/titlebar and never paints in the caption strip.
+// -----------------------------------------------------------------------------
+
+import CORE\String
+import CORE\UI
+import CORE\UI\Types
+import CORE\UI\Node
+import CORE\UI\Theme
+import CORE\UI\Layout
+import CORE\UI\Paint
+import CORE\UI\Event
+import CORE\UI\Anim
+import CORE\UI\App
+import CORE\UI\Backend
+import CORE\UI\Example\Host
+
+let G/Page/Overview: UInt32 = 0
+let G/Page/Components: UInt32 = 1
+let G/Page/Typography: UInt32 = 2
+let G/Page/Inputs: UInt32 = 3
+let G/Page/Charts: UInt32 = 4
+let G/Page/About: UInt32 = 5
+
+let G/Sidebar/Width: Float32 = 232.0
+let G/Content/Pad: Float32 = 24.0
+
+// -----------------------------------------------------------------------------
+// App state: one heap block, every field explicitly initialised.
+// -----------------------------------------------------------------------------
+
+struct G/State {
+    tree: ptr<UI/Tree>
+    theme: ptr<UI/Theme>
+    list: ptr<UI/List>
+    nodes: ptr<UI/Node>
+    commands: ptr<UI/Command>
+    actions: ptr<UI/Action>
+    cards: ptr<Int32>
+    cards/count: UInt32
+    buf/args: ptr<UInt8>
+    buf/slider: ptr<UInt8>
+    buf/live: ptr<UInt8>
+    buf/motion: ptr<UInt8>
+    field1/buffer: ptr<UInt8>
+    field2/buffer: ptr<UInt8>
+    series/a: ptr<Float32>
+    series/b: ptr<Float32>
+    series/bar: ptr<Float32>
+    field1/length: UInt32
+    field2/length: UInt32
+    page: UInt32
+    demo/base: UInt32
+    force/theme: UInt32
+    dark: Bool
+    demo: Bool
+    shot: Bool
+    dump: Bool
+    quit: Bool
+    start: UInt64
+    frame: UInt32
+    size/w: Float32
+    size/h: Float32
+    view/w: Float32
+    view/h: Float32
+    mouse/x: Float32
+    mouse/y: Float32
+    motion/on: Bool
+    slider: Float32
+    dialog/shown: Bool
+    menu/shown: Bool
+    captured: Bool
+    ime/on: Bool
+    ime/x: Float32
+    ime/y: Float32
+    cursor: UInt32
+    nav: Int32
+    page/overview: Int32
+    page/components: Int32
+    page/typography: Int32
+    page/inputs: Int32
+    page/charts: Int32
+    page/about: Int32
+    canvas/theme: Int32
+    button/explore: Int32
+    button/dialog: Int32
+    button/menu: Int32
+    button/tooltip: Int32
+    dialog: Int32
+    dialog/backdrop: Int32
+    dialog/cancel: Int32
+    dialog/create: Int32
+    menu: Int32
+    tip: Int32
+    field/1: Int32
+    field/2: Int32
+    text/theme: Int32
+    slider/node: Int32
+    text/slider: Int32
+    text/live: Int32
+    text/motion: Int32
+    canvas/line: Int32
+    canvas/bar: Int32
+    canvas/motion: Int32
+}
+
+// Series live in one read-only block; the chart painter reads them directly.
+var G/series/line/a: [12]Float32 = [18.0, 26.0, 24.0, 38.0, 34.0, 46.0, 44.0, 58.0, 52.0, 66.0, 63.0, 74.0]
+var G/series/line/b: [12]Float32 = [11.0, 14.0, 13.0, 19.0, 18.0, 24.0, 22.0, 29.0, 27.0, 34.0, 33.0, 40.0]
+var G/series/bar: [7]Float32 = [32.0, 48.0, 41.0, 62.0, 55.0, 74.0, 68.0]
+
+// -----------------------------------------------------------------------------
+// Small value helpers.
+// -----------------------------------------------------------------------------
+
+func G/tint(theme: ptr<UI/Theme>, role: UInt32, alpha: Float32, out: ptr<UI/Color>) : Void {
+    UI/Theme/color(theme, role, out)
+    out\a = alpha
+}
+
+func G/ink(node: ptr<UI/Node>, r: Float32, g: Float32, b: Float32, a: Float32) : Void {
+    UI/Node/set/foreground(node, r, g, b, a)
+}
+
+func G/near(a: Float32, b: Float32) : Bool {
+    var d: Float32 = a - b
+    if d < 0.0 {
+        d = 0.0 - d
+    }
+    return d < 0.25
+}
+
+func G/abs(value: Float32) : Float32 {
+    if value < 0.0 {
+        return 0.0 - value
+    }
+    return value
+}
+
+func G/max(a: Float32, b: Float32) : Float32 {
+    if a > b {
+        return a
+    }
+    return b
+}
+
+func G/clamp(value: Float32, low: Float32, high: Float32) : Float32 {
+    var v: Float32 = value
+    if v < low {
+        v = low
+    }
+    if v > high {
+        v = high
+    }
+    return v
+}
+
+// -----------------------------------------------------------------------------
+// Node constructors.
+// -----------------------------------------------------------------------------
+
+func G/col(s: ptr<G/State>, parent: Int32, gap: Float32, pad: Float32) : Int32 {
+    let idx: Int32 = UI/Tree/add(s\tree, parent, UI/Node/Kind/Column)
+    if idx != UI/Node/None {
+        let n: ptr<UI/Node> = G/node(s, idx)
+        UI/Node/set/pad/all(n, pad)
+        UI/Node/set/gap(n, gap)
+        n\align = UI/Node/Align/Stretch
+    }
+    return idx
+}
+
+func G/row(s: ptr<G/State>, parent: Int32, gap: Float32, pad: Float32) : Int32 {
+    let idx: Int32 = UI/Tree/add(s\tree, parent, UI/Node/Kind/Row)
+    if idx != UI/Node/None {
+        let n: ptr<UI/Node> = G/node(s, idx)
+        UI/Node/set/pad/all(n, pad)
+        UI/Node/set/gap(n, gap)
+        n\align = UI/Node/Align/Stretch
+    }
+    return idx
+}
+
+func G/stack(s: ptr<G/State>, parent: Int32, gap: Float32, pad: Float32) : Int32 {
+    let idx: Int32 = UI/Tree/add(s\tree, parent, UI/Node/Kind/Stack)
+    if idx != UI/Node/None {
+        let n: ptr<UI/Node> = G/node(s, idx)
+        UI/Node/set/pad/all(n, pad)
+        UI/Node/set/gap(n, gap)
+        n\align = UI/Node/Align/Stretch
+    }
+    return idx
+}
+
+func G/center(s: ptr<G/State>, index: Int32) : Void {
+    if index != UI/Node/None {
+        UI/Node/set/align(G/node(s, index), UI/Node/Align/Center)
+    }
+}
+
+func G/node(s: ptr<G/State>, index: Int32) : ptr<UI/Node> {
+    let nodes: ptr<UI/Node> = s\nodes
+    return &nodes[index]
+}
+
+// UI/Anim storage lives behind the card-index block; keeping it out of the
+// state struct avoids the compiler's aggregate-field layout limit.
+func G/anim/slide(s: ptr<G/State>) : ptr<UI/Anim> {
+    return cast<ptr<UI/Anim>>(cast<ptr<UInt8>>(s\cards) + 256)
+}
+
+func G/anim/hero(s: ptr<G/State>) : ptr<UI/Anim> {
+    return cast<ptr<UI/Anim>>(cast<ptr<UInt8>>(s\cards) + 320)
+}
+
+func G/anim/motion(s: ptr<G/State>) : ptr<UI/Anim> {
+    return cast<ptr<UI/Anim>>(cast<ptr<UInt8>>(s\cards) + 384)
+}
+
+func G/hidden(s: ptr<G/State>, index: Int32) : Bool {
+    let n: ptr<UI/Node> = G/node(s, index)
+    return (n\flags & UI/Node/Flag/Hidden) != 0
+}
+
+func G/diag(s: ptr<G/State>) : Void {
+    print("pages", s\page/overview, s\page/components, s\page/typography,
+          s\page/inputs, s\page/charts, s\page/about)
+    let list: ptr<UI/List> = s\list
+    let commands: ptr<UI/Command> = list\commands
+    var overview: UInt32 = 0
+    var about: UInt32 = 0
+    var index: UInt32 = 0
+    while index < list\count {
+        let c: ptr<UI/Command> = &commands[index]
+        if c\kind == UI/Cmd/Text && c\text != nil {
+            if c\text/length == 8 && c\text[0] == 79 {
+                overview = overview + 1
+            }
+            if c\text/length == 5 && c\text[0] == 65 {
+                about = about + 1
+            }
+        }
+        index = index + 1
+    }
+    print("list titles", overview, about)
+    var scan: UInt32 = 0
+    var about/nodes: UInt32 = 0
+    var overview/nodes: UInt32 = 0
+    while scan < s\tree\allocated {
+        if UI/Node/valid(s\tree, scan as Int32) {
+            let n: ptr<UI/Node> = G/node(s, scan as Int32)
+            if n\kind == UI/Node/Kind/Text && n\text != nil {
+                if n\text/length == 5 && n\text[0] == 65 {
+                    about/nodes = about/nodes + 1
+                    print("about node", scan, "parent", n\parent,
+                          "vis", UI/Node/visible(n))
+                }
+                if n\text/length == 8 && n\text[0] == 79 {
+                    overview/nodes = overview/nodes + 1
+                    print("overview node", scan, "parent", n\parent,
+                          "vis", UI/Node/visible(n))
+                }
+            }
+        }
+        scan = scan + 1
+    }
+    print("tree titles", overview/nodes, about/nodes)
+    var budget: UInt32 = 0
+    G/walk(s, s\tree\top, 0, &budget)
+    var t: UInt32 = 0
+    var shown: UInt32 = 0
+    while t < list\count && shown < 40 {
+        let c: ptr<UI/Command> = &commands[t]
+        if c\kind == UI/Cmd/Text && c\text != nil {
+            var first: UInt8 = 0
+            if c\text/length > 0 {
+                first = c\text[0]
+            }
+            print("txt", c\text/length, first)
+            shown = shown + 1
+        }
+        t = t + 1
+    }
+    G/page/peek(s, s\page/overview)
+    G/page/peek(s, s\page/components)
+    G/page/peek(s, s\page/about)
+    let nav: ptr<UI/Node> = G/node(s, s\nav)
+    var child: Int32 = nav\first/child
+    var count: UInt32 = 0
+    while child != UI/Node/None && count < 8 {
+        let row: ptr<UI/Node> = G/node(s, child)
+        var icon: Int32 = row\first/child
+        var label: Int32 = UI/Node/None
+        if icon != UI/Node/None {
+            let i: ptr<UI/Node> = G/node(s, icon)
+            label = i\next/sibling
+        }
+        var len: UInt32 = 0
+        var width: Float32 = 0.0
+        if label != UI/Node/None {
+            let l: ptr<UI/Node> = G/node(s, label)
+            len = l\text/length
+            width = l\measured\w
+        }
+        print("navitem", child, "rowh", row\rect\h, "icon", icon, "label", label,
+              "len", len, "w", width)
+        child = row\next/sibling
+        count = count + 1
+    }
+}
+
+func G/walk(s: ptr<G/State>, index: Int32, depth: UInt32, budget: ptr<UInt32>) : Void {
+    if budget[0] > 90 {
+        return
+    }
+    if !UI/Node/valid(s\tree, index) {
+        return
+    }
+    budget[0] = budget[0] + 1
+    let n: ptr<UI/Node> = G/node(s, index)
+    var len: UInt32 = 0
+    var first: UInt8 = 0
+    if n\kind == UI/Node/Kind/Text {
+        len = n\text/length
+        if n\text != nil && len > 0 {
+            first = n\text[0]
+        }
+    }
+    print("walk", depth, index, "kind", n\kind, "hid", (n\flags & UI/Node/Flag/Hidden) != 0,
+          "txt", len, first, "rect", n\rect\x, n\rect\y, n\rect\w, n\rect\h)
+    var child: Int32 = n\first/child
+    while child != UI/Node/None {
+        G/walk(s, child, depth + 1, budget)
+        let c: ptr<UI/Node> = G/node(s, child)
+        child = c\next/sibling
+    }
+}
+
+func G/page/peek(s: ptr<G/State>, page: Int32) : Void {
+    if page == UI/Node/None {
+        print("peek none")
+        return
+    }
+    let p: ptr<UI/Node> = G/node(s, page)
+    let header: Int32 = p\first/child
+    var title: Int32 = UI/Node/None
+    var col: Int32 = UI/Node/None
+    if header != UI/Node/None {
+        let h: ptr<UI/Node> = G/node(s, header)
+        col = h\first/child
+        if col != UI/Node/None {
+            let c: ptr<UI/Node> = G/node(s, col)
+            title = c\first/child
+        }
+    }
+    var len: UInt32 = 0
+    var a: UInt8 = 0
+    var b: UInt8 = 0
+    var d: UInt8 = 0
+    if title != UI/Node/None {
+        let t: ptr<UI/Node> = G/node(s, title)
+        len = t\text/length
+        if t\text != nil && len > 0 {
+            a = t\text[0]
+            if len > 1 {
+                b = t\text[1]
+            }
+            if len > 2 {
+                d = t\text[2]
+            }
+        }
+    }
+    print("peek", page, "parent", p\parent, "children", UI/Tree/child/count(s\tree, page),
+          "title", len, a, b, d, "rect", p\rect\x, p\rect\y, p\rect\w, p\rect\h)
+}
+
+func G/spacer(s: ptr<G/State>, parent: Int32, h: Float32) : Int32 {
+    let idx: Int32 = UI/Tree/add(s\tree, parent, UI/Node/Kind/Column)
+    if idx != UI/Node/None {
+        UI/Node/set/measured(G/node(s, idx), 0.0, h)
+    }
+    return idx
+}
+
+func G/grow/spacer(s: ptr<G/State>, parent: Int32) : Int32 {
+    let idx: Int32 = UI/Tree/add(s\tree, parent, UI/Node/Kind/Column)
+    if idx != UI/Node/None {
+        UI/Node/set/measured(G/node(s, idx), 0.0, 0.0)
+        UI/Node/set/grow(G/node(s, idx), 1.0)
+    }
+    return idx
+}
+
+func G/divider(s: ptr<G/State>, parent: Int32) : Int32 {
+    let idx: Int32 = UI/Tree/add(s\tree, parent, UI/Node/Kind/Column)
+    if idx != UI/Node/None {
+        let n: ptr<UI/Node> = G/node(s, idx)
+        UI/Node/set/measured(n, 0.0, 1.0)
+        var c: UI/Color
+        G/tint(s\theme, UI/Theme/Role/Outline, 0.40, &c)
+        UI/Node/set/background(n, c\r, c\g, c\b, c\a)
+    }
+    return idx
+}
+
+func G/text(s: ptr<G/State>, parent: Int32, body: ptr<UInt8>, size: Float32,
+            weight: UInt16, family: ptr<UInt8>, role: UInt32, stretch: Bool,
+            height: Float32, align: UInt8) : Int32 {
+    let idx: Int32 = UI/Tree/add(s\tree, parent, UI/Node/Kind/Text)
+    if idx == UI/Node/None {
+        return idx
+    }
+    let n: ptr<UI/Node> = G/node(s, idx)
+    UI/Node/set/text(n, body, Str/Len(body) as UInt32)
+    UI/TextStyle/init(&n\style, family, size, weight)
+    n\style\align = align
+    n\style\wrap = UI/Text/Wrap/Word
+    var c: UI/Color
+    G/tint(s\theme, role, 1.0, &c)
+    UI/Node/set/foreground(n, c\r, c\g, c\b, c\a)
+    if stretch {
+        n\align = UI/Node/Align/Stretch
+    } else {
+        n\align = UI/Node/Align/Start
+    }
+    if height > 0.0 {
+        UI/Node/set/flag(n, UI/Node/Flag/Multiline, true)
+        n\value = height
+        UI/Node/set/measured(n, 0.0, height)
+    }
+    return idx
+}
+
+// Force a text node to wrap at `width`: Start alignment makes layout clamp it
+// to max\w instead of stretching to the parent's content width.
+func G/wrap(s: ptr<G/State>, index: Int32, width: Float32) : Void {
+    if index == UI/Node/None {
+        return
+    }
+    let n: ptr<UI/Node> = G/node(s, index)
+    UI/Node/set/max(n, 0.0, 0.0)
+    UI/Node/set/align(n, UI/Node/Align/Start)
+    n\max\w = width
+}
+
+// A fixed-width block: the wrapper owns the width, so the text always shapes
+// inside it even when the surrounding card is inside a flex row.
+func G/block(s: ptr<G/State>, parent: Int32, body: ptr<UInt8>, size: Float32,
+             weight: UInt16, role: UInt32, width: Float32, height: Float32) : Int32 {
+    let wrap: Int32 = G/col(s, parent, 0.0, 0.0)
+    if wrap == UI/Node/None {
+        return wrap
+    }
+    let wn: ptr<UI/Node> = G/node(s, wrap)
+    UI/Node/set/measured(wn, width, height)
+    UI/Node/set/align(wn, UI/Node/Align/Start)
+    return G/text(s, wrap, body, size, weight, G/font/text(), role, true, height,
+                  UI/Text/Align/Left)
+}
+
+func G/font/text() : ptr<UInt8> {
+    return cast<ptr<UInt8>>("Segoe UI Variable Text")
+}
+
+func G/font/display() : ptr<UInt8> {
+    return cast<ptr<UInt8>>("Segoe UI Variable Display")
+}
+
+func G/font/mono() : ptr<UInt8> {
+    return cast<ptr<UInt8>>("Consolas")
+}
+
+func G/card(s: ptr<G/State>, parent: Int32, height: Float32, pad: Float32, gap: Float32) : Int32 {
+    let idx: Int32 = G/col(s, parent, gap, pad)
+    if idx == UI/Node/None {
+        return idx
+    }
+    let n: ptr<UI/Node> = G/node(s, idx)
+    UI/Node/set/measured(n, 0.0, height)
+    UI/Node/set/border(n, 1.0)
+    UI/Node/set/radius(n, 12.0)
+    var c: UI/Color
+    G/tint(s\theme, UI/Theme/Role/Surface, 0.94, &c)
+    UI/Node/set/background(n, c\r, c\g, c\b, c\a)
+    if s\cards/count < 32 {
+        s\cards[s\cards/count as UInt64] = idx
+        s\cards/count = s\cards/count + 1
+    }
+    return idx
+}
+
+func G/card/title(s: ptr<G/State>, card: Int32, title: ptr<UInt8>, note: ptr<UInt8>) : Int32 {
+    let row: Int32 = G/row(s, card, 8.0, 0.0)
+    UI/Node/set/measured(G/node(s, row), 0.0, 22.0)
+    UI/Node/set/align(G/node(s, row), UI/Node/Align/Stretch)
+    let left: Int32 = G/text(s, row, title, 16.0, 600, G/font/text(), UI/Theme/Role/Text,
+                             false, 0.0, UI/Text/Align/Left)
+    G/center(s, left)
+    G/grow/spacer(s, row)
+    if note != nil {
+        let right: Int32 = G/text(s, row, note, 11.0, 400, G/font/text(), UI/Theme/Role/Muted,
+                                  false, 0.0, UI/Text/Align/Right)
+        G/center(s, right)
+    }
+    return row
+}
+
+// -----------------------------------------------------------------------------
+// Buttons, chips and rows.
+// -----------------------------------------------------------------------------
+
+func G/button(s: ptr<G/State>, parent: Int32, label: ptr<UInt8>, kind: UInt32) : Int32 {
+    let idx: Int32 = UI/Widgets/Button/add(s\tree, parent, label)
+    if idx == UI/Node/None {
+        return idx
+    }
+    let n: ptr<UI/Node> = G/node(s, idx)
+    UI/Node/set/min(n, 0.0, 34.0)
+    var bg: UI/Color
+    var fg: UI/Color
+    if kind == 0 {
+        G/tint(s\theme, UI/Theme/Role/Accent, 1.0, &bg)
+        G/tint(s\theme, UI/Theme/Role/Accent/Text, 1.0, &fg)
+        UI/Node/set/border(n, 0.0)
+    } else if kind == 1 {
+        G/tint(s\theme, UI/Theme/Role/Surface/Alt, 1.0, &bg)
+        G/tint(s\theme, UI/Theme/Role/Text, 1.0, &fg)
+    } else {
+        G/tint(s\theme, UI/Theme/Role/Surface/Hover, 0.72, &bg)
+        G/tint(s\theme, UI/Theme/Role/Text, 1.0, &fg)
+    }
+    UI/Node/set/background(n, bg\r, bg\g, bg\b, bg\a)
+    UI/Node/set/foreground(n, fg\r, fg\g, fg\b, fg\a)
+    n\style\weight = 500
+    n\radius = 6.0
+    return idx
+}
+
+func G/icon/button(s: ptr<G/State>, parent: Int32, glyph: ptr<UInt8>) : Int32 {
+    let idx: Int32 = UI/Widgets/Button/add/icon(s\tree, parent, glyph)
+    if idx == UI/Node/None {
+        return idx
+    }
+    let n: ptr<UI/Node> = G/node(s, idx)
+    UI/Node/set/min(n, 34.0, 34.0)
+    UI/TextStyle/init(&n\style, Host/icon/font(), 15.0, 400 as UInt16)
+    n\style\align = UI/Text/Align/Center
+    var bg: UI/Color
+    var fg: UI/Color
+    G/tint(s\theme, UI/Theme/Role/Surface/Alt, 1.0, &bg)
+    G/tint(s\theme, UI/Theme/Role/Text, 1.0, &fg)
+    UI/Node/set/background(n, bg\r, bg\g, bg\b, bg\a)
+    UI/Node/set/foreground(n, fg\r, fg\g, fg\b, fg\a)
+    n\radius = 6.0
+    return idx
+}
+
+func G/chip(s: ptr<G/State>, parent: Int32, label: ptr<UInt8>, w: Float32, h: Float32,
+            role: UInt32, filled: Bool) : Int32 {
+    let idx: Int32 = G/row(s, parent, 6.0, 0.0)
+    if idx == UI/Node/None {
+        return idx
+    }
+    let n: ptr<UI/Node> = G/node(s, idx)
+    UI/Node/set/measured(n, w, h)
+    UI/Node/set/pad(n, 10.0, 0.0, 10.0, 0.0)
+    n\align = UI/Node/Align/Center
+    n\radius = 999.0
+    var bg: UI/Color
+    if filled {
+        G/tint(s\theme, role, 0.18, &bg)
+    } else {
+        G/tint(s\theme, UI/Theme/Role/Surface/Alt, 1.0, &bg)
+    }
+    UI/Node/set/background(n, bg\r, bg\g, bg\b, bg\a)
+    let text: Int32 = G/text(s, idx, label, 11.0, 500, G/font/text(), role,
+                             false, 0.0, UI/Text/Align/Left)
+    G/center(s, text)
+    return idx
+}
+
+func G/dot(s: ptr<G/State>, parent: Int32, role: UInt32, size: Float32) : Int32 {
+    let idx: Int32 = UI/Tree/add(s\tree, parent, UI/Node/Kind/Stack)
+    if idx == UI/Node/None {
+        return idx
+    }
+    let n: ptr<UI/Node> = G/node(s, idx)
+    UI/Node/set/measured(n, size, size)
+    UI/Node/set/radius(n, size * 0.5)
+    n\align = UI/Node/Align/Center
+    var c: UI/Color
+    G/tint(s\theme, role, 1.0, &c)
+    UI/Node/set/background(n, c\r, c\g, c\b, c\a)
+    return idx
+}
+
+// -----------------------------------------------------------------------------
+// Page scaffolding and sidebar.
+// -----------------------------------------------------------------------------
+
+func G/page/new(s: ptr<G/State>, viewport: Int32) : Int32 {
+    let idx: Int32 = UI/Tree/add(s\tree, viewport, UI/Node/Kind/Column)
+    if idx == UI/Node/None {
+        return idx
+    }
+    let n: ptr<UI/Node> = G/node(s, idx)
+    UI/Node/set/measured(n, s\view/w, s\view/h)
+    UI/Node/set/absolute(n, 0.0, 0.0)
+    UI/Node/set/gap(n, 14.0)
+    UI/Node/set/pad/all(n, 0.0)
+    n\align = UI/Node/Align/Stretch
+    return idx
+}
+
+func G/page/header(s: ptr<G/State>, page: Int32, title: ptr<UInt8>, subtitle: ptr<UInt8>) : Void {
+    let row: Int32 = G/row(s, page, 12.0, 0.0)
+    UI/Node/set/measured(G/node(s, row), 0.0, 64.0)
+    let col: Int32 = G/col(s, row, 4.0, 0.0)
+    UI/Node/set/measured(G/node(s, col), 0.0, 64.0)
+    UI/Node/set/grow(G/node(s, col), 1.0)
+    G/text(s, col, title, 30.0, 600, G/font/display(), UI/Theme/Role/Text,
+           true, 40.0, UI/Text/Align/Left)
+    G/text(s, col, subtitle, 14.0, 400, G/font/text(), UI/Theme/Role/Muted,
+           true, 20.0, UI/Text/Align/Left)
+}
+
+func G/nav/item(s: ptr<G/State>, nav: Int32, glyph: ptr<UInt8>, label: ptr<UInt8>) : Int32 {
+    let row: Int32 = G/row(s, nav, 10.0, 0.0)
+    if row == UI/Node/None {
+        return row
+    }
+    let n: ptr<UI/Node> = G/node(s, row)
+    UI/Node/set/measured(n, 0.0, 40.0)
+    UI/Node/set/pad(n, 10.0, 0.0, 10.0, 0.0)
+    n\radius = 7.0
+    let icon: Int32 = G/text(s, row, glyph, 15.0, 400, Host/icon/font(), UI/Theme/Role/Muted,
+                             false, 0.0, UI/Text/Align/Center)
+    if icon != UI/Node/None {
+        UI/Node/set/measured(G/node(s, icon), 18.0, 22.0)
+        UI/Node/set/align(G/node(s, icon), UI/Node/Align/Center)
+    }
+    let text: Int32 = G/text(s, row, label, 14.0, 400, G/font/text(), UI/Theme/Role/Text,
+                             false, 0.0, UI/Text/Align/Left)
+    G/center(s, text)
+    return row
+}
+
+func G/sidebar(s: ptr<G/State>, shell: Int32) : Void {
+    let side: Int32 = G/col(s, shell, 4.0, 0.0)
+    if side == UI/Node/None {
+        return
+    }
+    let n: ptr<UI/Node> = G/node(s, side)
+    UI/Node/set/measured(n, G/Sidebar/Width, 0.0)
+    UI/Node/set/grow(n, 0.0)
+    UI/Node/set/pad(n, 12.0, 16.0, 12.0, 14.0)
+    var bg: UI/Color
+    G/tint(s\theme, UI/Theme/Role/Surface, 0.55, &bg)
+    UI/Node/set/background(n, bg\r, bg\g, bg\b, bg\a)
+
+    let brand: Int32 = G/row(s, side, 10.0, 0.0)
+    UI/Node/set/measured(G/node(s, brand), 0.0, 48.0)
+    let mark: Int32 = G/stack(s, brand, 0.0, 0.0)
+    let mn: ptr<UI/Node> = G/node(s, mark)
+    UI/Node/set/measured(mn, 34.0, 34.0)
+    UI/Node/set/radius(mn, 10.0)
+    UI/Node/set/justify(mn, UI/Node/Justify/Center)
+    mn\align = UI/Node/Align/Center
+    var a1: UI/Color
+    var a2: UI/Color
+    G/tint(s\theme, UI/Theme/Role/Accent, 1.0, &a1)
+    UI/Color/rgba(&a2, 0.36, 0.20, 0.86, 1.0)
+    UI/Node/set/background(mn, a1\r, a1\g, a1\b, a1\a)
+    UI/Node/set/gradient(mn, a2\r, a2\g, a2\b, a2\a, 35.0)
+    let letter: Int32 = G/text(s, mark, cast<ptr<UInt8>>("A"), 18.0, 700, G/font/display(),
+                               UI/Theme/Role/Accent/Text, false, 0.0, UI/Text/Align/Center)
+    if letter != UI/Node/None {
+        UI/Node/set/measured(G/node(s, letter), 30.0, 24.0)
+        UI/Node/set/align(G/node(s, letter), UI/Node/Align/Center)
+    }
+    let brand/col: Int32 = G/col(s, brand, 0.0, 0.0)
+    UI/Node/set/measured(G/node(s, brand/col), 160.0, 40.0)
+    G/text(s, brand/col, cast<ptr<UInt8>>("AethUI"), 16.0, 600, G/font/display(),
+           UI/Theme/Role/Text, true, 0.0, UI/Text/Align/Left)
+    G/text(s, brand/col, cast<ptr<UInt8>>("Aethelium gallery"), 11.0, 400, G/font/text(),
+           UI/Theme/Role/Muted, true, 0.0, UI/Text/Align/Left)
+    // The two brand lines are shorter than the 40-DIP column (Core Text line
+    // boxes are tighter than DirectWrite's), so a top-aligned flow left the
+    // block hugging the column's top edge and visibly above the logo.  Centre
+    // the lines inside the column and the column inside the 48-DIP row so the
+    // block sits at the logo's vertical centre on every platform.
+    UI/Node/set/justify(G/node(s, brand/col), UI/Node/Justify/Center)
+    G/center(s, brand/col)
+
+    G/spacer(s, side, 12.0)
+    G/text(s, side, cast<ptr<UInt8>>("NAVIGATION"), 10.0, 600, G/font/text(),
+           UI/Theme/Role/Muted, true, 16.0, UI/Text/Align/Left)
+
+    // Only nav items are direct children of the Sidebar node, so the built-in
+    // selected pill and the press target both resolve to a nav row.
+    let nav: Int32 = UI/Tree/add(s\tree, side, UI/Node/Kind/Sidebar)
+    s\nav = nav
+    let nn: ptr<UI/Node> = G/node(s, nav)
+    UI/Node/set/measured(nn, 0.0, 250.0)
+    UI/Node/set/gap(nn, 2.0)
+    UI/Node/set/pad/all(nn, 0.0)
+    nn\align = UI/Node/Align/Stretch
+    UI/Node/set/background(nn, 1.0, 1.0, 1.0, 0.01)
+    nn\radius = 0.0
+
+    G/nav/item(s, nav, Host/icon(0), cast<ptr<UInt8>>("Overview"))
+    G/nav/item(s, nav, Host/icon(1), cast<ptr<UInt8>>("Components"))
+    G/nav/item(s, nav, Host/icon(2), cast<ptr<UInt8>>("Typography"))
+    G/nav/item(s, nav, Host/icon(3), cast<ptr<UInt8>>("Inputs"))
+    G/nav/item(s, nav, Host/icon(4), cast<ptr<UInt8>>("Charts"))
+    G/nav/item(s, nav, Host/icon(5), cast<ptr<UInt8>>("About"))
+
+    G/grow/spacer(s, side)
+    G/divider(s, side)
+    G/spacer(s, side, 2.0)
+    G/text(s, side, cast<ptr<UInt8>>("APPEARANCE"), 10.0, 600, G/font/text(),
+           UI/Theme/Role/Muted, true, 16.0, UI/Text/Align/Left)
+    let theme/row: Int32 = G/row(s, side, 8.0, 0.0)
+    UI/Node/set/measured(G/node(s, theme/row), 0.0, 30.0)
+    let theme/label: Int32 = G/text(s, theme/row, cast<ptr<UInt8>>("Light"), 13.0, 400,
+                                    G/font/text(), UI/Theme/Role/Text, false, 0.0,
+                                    UI/Text/Align/Left)
+    s\text/theme = theme/label
+    G/center(s, theme/label)
+    G/grow/spacer(s, theme/row)
+    let theme/switch: Int32 = UI/Widgets/Canvas/add/marker(s\tree, theme/row, 44.0, 24.0, 9004)
+    s\canvas/theme = theme/switch
+    UI/Node/set/align(G/node(s, theme/switch), UI/Node/Align/Center)
+    G/text(s, side, cast<ptr<UInt8>>("v1.0.0 preview"), 11.0, 400, G/font/text(),
+           UI/Theme/Role/Muted, true, 16.0, UI/Text/Align/Left)
+}
+
+// -----------------------------------------------------------------------------
+// Overview.
+// -----------------------------------------------------------------------------
+
+func G/metric(s: ptr<G/State>, parent: Int32, big: ptr<UInt8>, label: ptr<UInt8>,
+              note: ptr<UInt8>) : Void {
+    let card: Int32 = G/card(s, parent, 104.0, 16.0, 2.0)
+    UI/Node/set/grow(G/node(s, card), 1.0)
+    G/text(s, card, big, 24.0, 600, G/font/display(), UI/Theme/Role/Accent,
+           true, 30.0, UI/Text/Align/Left)
+    G/text(s, card, label, 13.0, 500, G/font/text(), UI/Theme/Role/Text,
+           true, 0.0, UI/Text/Align/Left)
+    G/text(s, card, note, 11.0, 400, G/font/text(), UI/Theme/Role/Muted,
+           true, 0.0, UI/Text/Align/Left)
+}
+
+func G/feature(s: ptr<G/State>, parent: Int32, title: ptr<UInt8>, note: ptr<UInt8>) : Void {
+    let row: Int32 = G/row(s, parent, 10.0, 0.0)
+    UI/Node/set/measured(G/node(s, row), 0.0, 36.0)
+    UI/Node/set/align(G/node(s, row), UI/Node/Align/Stretch)
+    let mark: Int32 = G/stack(s, row, 0.0, 0.0)
+    let mn: ptr<UI/Node> = G/node(s, mark)
+    UI/Node/set/measured(mn, 24.0, 24.0)
+    UI/Node/set/radius(mn, 7.0)
+    UI/Node/set/justify(mn, UI/Node/Justify/Center)
+    mn\align = UI/Node/Align/Center
+    var bg: UI/Color
+    G/tint(s\theme, UI/Theme/Role/Accent, 0.16, &bg)
+    UI/Node/set/background(mn, bg\r, bg\g, bg\b, bg\a)
+    let check: Int32 = G/text(s, mark, cast<ptr<UInt8>>("✓"), 11.0, 700, G/font/text(),
+                              UI/Theme/Role/Accent, false, 0.0, UI/Text/Align/Center)
+    if check != UI/Node/None {
+        UI/Node/set/measured(G/node(s, check), 24.0, 18.0)
+        UI/Node/set/align(G/node(s, check), UI/Node/Align/Center)
+    }
+    let col: Int32 = G/col(s, row, 0.0, 0.0)
+    UI/Node/set/measured(G/node(s, col), 0.0, 34.0)
+    UI/Node/set/grow(G/node(s, col), 1.0)
+    G/text(s, col, title, 13.0, 600, G/font/text(), UI/Theme/Role/Text,
+           true, 0.0, UI/Text/Align/Left)
+    G/text(s, col, note, 11.0, 400, G/font/text(), UI/Theme/Role/Muted,
+           true, 0.0, UI/Text/Align/Left)
+}
+
+func G/page/overview(s: ptr<G/State>, viewport: Int32) : Int32 {
+    let page: Int32 = G/page/new(s, viewport)
+    G/page/header(s, page, cast<ptr<UInt8>>("Overview"),
+                  cast<ptr<UInt8>>("A native, composited UI toolkit for Aethelium"))
+
+    let hero: Int32 = G/col(s, page, 4.0, 24.0)
+    let hn: ptr<UI/Node> = G/node(s, hero)
+    UI/Node/set/measured(hn, 0.0, 188.0)
+    UI/Node/set/radius(hn, 14.0)
+    UI/Node/set/justify(hn, UI/Node/Justify/Center)
+    var accent: UI/Color
+    var violet: UI/Color
+    UI/Color/rgba(&accent, 0.16, 0.40, 0.86, 1.0)
+    UI/Color/rgba(&violet, 0.42, 0.20, 0.82, 1.0)
+    UI/Node/set/background(hn, accent\r, accent\g, accent\b, accent\a)
+    UI/Node/set/gradient(hn, violet\r, violet\g, violet\b, violet\a, 20.0)
+    if s\cards/count < 32 {
+        s\cards[s\cards/count as UInt64] = hero
+        s\cards/count = s\cards/count + 1
+    }
+    let eyebrow: Int32 = G/text(s, hero, cast<ptr<UInt8>>("AETHUI 1.0  -  STAGE B"), 10.0, 600,
+                                G/font/text(), UI/Theme/Role/Accent/Text, true, 16.0,
+                                UI/Text/Align/Left)
+    G/ink(G/node(s, eyebrow), 1.0, 1.0, 1.0, 0.78)
+    let ht: Int32 = G/text(s, hero, cast<ptr<UInt8>>("AethUI — native, composited, fast"),
+                           30.0, 600, G/font/display(), UI/Theme/Role/Accent/Text,
+                           true, 40.0, UI/Text/Align/Left)
+    G/ink(G/node(s, ht), 1.0, 1.0, 1.0, 1.0)
+    let hs: Int32 = G/text(s, hero,
+                           cast<ptr<UInt8>>("Declarative trees, Direct2D paint lists and OS materials. No runtime, no web view, 60 fps."),
+                           14.0, 400, G/font/text(), UI/Theme/Role/Accent/Text,
+                           true, 20.0, UI/Text/Align/Left)
+    G/ink(G/node(s, hs), 1.0, 1.0, 1.0, 0.82)
+    let actions: Int32 = G/row(s, hero, 10.0, 0.0)
+    UI/Node/set/measured(G/node(s, actions), 0.0, 34.0)
+    UI/Node/set/align(G/node(s, actions), UI/Node/Align/Stretch)
+    let explore: Int32 = UI/Widgets/Button/add(s\tree, actions,
+                                               cast<ptr<UInt8>>("Explore components"))
+    s\button/explore = explore
+    let en: ptr<UI/Node> = G/node(s, explore)
+    UI/Node/set/min(en, 0.0, 34.0)
+    UI/Node/set/background(en, 1.0, 1.0, 1.0, 1.0)
+    UI/Node/set/foreground(en, 0.03, 0.15, 0.28, 1.0)
+    en\style\weight = 600
+    en\radius = 6.0
+    let source: Int32 = G/button(s, actions, cast<ptr<UInt8>>("View source"), 2)
+    G/ink(G/node(s, source), 1.0, 1.0, 1.0, 1.0)
+    var hero/bg: UI/Color
+    UI/Color/rgba(&hero/bg, 1.0, 1.0, 1.0, 0.16)
+    UI/Node/set/background(G/node(s, source), hero/bg\r, hero/bg\g, hero/bg\b, hero/bg\a)
+    UI/Node/set/border(G/node(s, source), 0.0)
+
+    let stats: Int32 = G/row(s, page, 14.0, 0.0)
+    UI/Node/set/measured(G/node(s, stats), 0.0, 104.0)
+    G/metric(s, stats, cast<ptr<UInt8>>("60 fps"), cast<ptr<UInt8>>("Frame rate"),
+             cast<ptr<UInt8>>("Vsync-locked, 16.7 ms budget"))
+    G/metric(s, stats, cast<ptr<UInt8>>("D2D/DWrite"), cast<ptr<UInt8>>("Renderer"),
+             cast<ptr<UInt8>>("Direct2D 1.1 + DirectWrite"))
+    G/metric(s, stats, cast<ptr<UInt8>>("Mica"), cast<ptr<UInt8>>("Backdrop"),
+             cast<ptr<UInt8>>("DWM material, acrylic fallback"))
+
+    let features: Int32 = G/card(s, page, 334.0, 20.0, 10.0)
+    G/card/title(s, features, cast<ptr<UInt8>>("Why AethUI"),
+                 cast<ptr<UInt8>>("no runtime, no web view"))
+    G/feature(s, features, cast<ptr<UInt8>>("Composited by the OS"),
+              cast<ptr<UInt8>>("Mica, Acrylic and rounded corners come from DWM; the app owns every other pixel."))
+    G/feature(s, features, cast<ptr<UInt8>>("Flex layout, one pass"),
+              cast<ptr<UInt8>>("One deterministic layout pass over caller-owned nodes; nothing allocates per frame."))
+    G/feature(s, features, cast<ptr<UInt8>>("Typed input pipeline"),
+              cast<ptr<UInt8>>("Mouse, keyboard and IME become UI/Event records; widgets emit UI/Action values."))
+    G/feature(s, features, cast<ptr<UInt8>>("Bounded paint list"),
+              cast<ptr<UInt8>>("A fixed command buffer fails closed instead of silently drawing half a frame."))
+    G/grow/spacer(s, features)
+    let foot: Int32 = G/row(s, features, 8.0, 0.0)
+    UI/Node/set/measured(G/node(s, foot), 0.0, 34.0)
+    G/button(s, foot, cast<ptr<UInt8>>("Browse components"), 0)
+    G/button(s, foot, cast<ptr<UInt8>>("Read the docs"), 1)
+    G/grow/spacer(s, foot)
+    let version: Int32 = G/text(s, foot, cast<ptr<UInt8>>("AELibrary 1.0"), 11.0, 400,
+                                G/font/text(), UI/Theme/Role/Muted, false, 0.0, UI/Text/Align/Right)
+    G/center(s, version)
+    return page
+}
+
+// -----------------------------------------------------------------------------
+// Components.
+// -----------------------------------------------------------------------------
+
+func G/page/components(s: ptr<G/State>, viewport: Int32) : Int32 {
+    let page: Int32 = G/page/new(s, viewport)
+    G/page/header(s, page, cast<ptr<UInt8>>("Components"),
+                  cast<ptr<UInt8>>("Every control is a node; every reaction is a UI/Action"))
+
+    let row: Int32 = G/row(s, page, 14.0, 0.0)
+    UI/Node/set/measured(G/node(s, row), 0.0, 160.0)
+
+    let buttons: Int32 = G/card(s, row, 160.0, 16.0, 8.0)
+    UI/Node/set/grow(G/node(s, buttons), 1.0)
+    G/card/title(s, buttons, cast<ptr<UInt8>>("Buttons"), cast<ptr<UInt8>>("default - ghost - icon"))
+    let line: Int32 = G/row(s, buttons, 8.0, 0.0)
+    UI/Node/set/measured(G/node(s, line), 0.0, 34.0)
+    G/button(s, line, cast<ptr<UInt8>>("Get started"), 0)
+    G/button(s, line, cast<ptr<UInt8>>("Secondary"), 1)
+    let disabled: Int32 = G/button(s, line, cast<ptr<UInt8>>("Disabled"), 1)
+    UI/Widgets/Button/set/disabled(s\tree, disabled, true)
+    let icons: Int32 = G/row(s, buttons, 8.0, 0.0)
+    UI/Node/set/measured(G/node(s, icons), 0.0, 34.0)
+    G/icon/button(s, icons, Host/icon(6))
+    G/icon/button(s, icons, Host/icon(7))
+    G/icon/button(s, icons, Host/icon(8))
+    G/text(s, buttons, cast<ptr<UInt8>>("Radius 6, 1-DIP outline, hover/press states from UI/Paint."),
+           11.0, 400, G/font/text(), UI/Theme/Role/Muted, true, 0.0, UI/Text/Align/Left)
+
+    let selection: Int32 = G/card(s, row, 160.0, 16.0, 6.0)
+    UI/Node/set/measured(G/node(s, selection), 380.0, 160.0)
+    G/card/title(s, selection, cast<ptr<UInt8>>("Selection"), cast<ptr<UInt8>>("switch - check - radio"))
+    G/center(s, UI/Widgets/Toggle/add(s\tree, selection,
+                                      cast<ptr<UInt8>>("Live preview"), true))
+    G/center(s, UI/Widgets/Checkbox/add(s\tree, selection,
+                                        cast<ptr<UInt8>>("Snap to grid"), true))
+    let radios: Int32 = G/row(s, selection, 16.0, 0.0)
+    UI/Node/set/measured(G/node(s, radios), 0.0, 26.0)
+    G/center(s, UI/Widgets/Radio/add(s\tree, radios, cast<ptr<UInt8>>("Comfortable"), true))
+    G/center(s, UI/Widgets/Radio/add(s\tree, radios, cast<ptr<UInt8>>("Compact"), false))
+
+    let row2: Int32 = G/row(s, page, 14.0, 0.0)
+    UI/Node/set/measured(G/node(s, row2), 0.0, 126.0)
+
+    let slider/card: Int32 = G/card(s, row2, 126.0, 16.0, 8.0)
+    UI/Node/set/grow(G/node(s, slider/card), 1.0)
+    let slider/title: Int32 = G/card/title(s, slider/card, cast<ptr<UInt8>>("Slider"),
+                                           cast<ptr<UInt8>>("drag me"))
+    let value: Int32 = G/text(s, slider/title, cast<ptr<UInt8>>("64"), 13.0, 600,
+                              G/font/text(), UI/Theme/Role/Accent, false, 0.0, UI/Text/Align/Right)
+    s\text/slider = value
+    G/center(s, value)
+    let slider: Int32 = UI/Widgets/Slider/add(s\tree, slider/card, 0.0, 100.0, s\slider)
+    s\slider/node = slider
+    UI/Node/set/min(G/node(s, slider), 0.0, 24.0)
+    UI/Node/set/align(G/node(s, slider), UI/Node/Align/Stretch)
+    G/text(s, slider/card, cast<ptr<UInt8>>("UI/Action/Change carries the value; Arrow keys nudge by one step."),
+           11.0, 400, G/font/text(), UI/Theme/Role/Muted, true, 0.0, UI/Text/Align/Left)
+
+    let progress/card: Int32 = G/card(s, row2, 126.0, 16.0, 8.0)
+    UI/Node/set/measured(G/node(s, progress/card), 380.0, 126.0)
+    G/card/title(s, progress/card, cast<ptr<UInt8>>("Progress"), cast<ptr<UInt8>>("0.62"))
+    let progress: Int32 = UI/Tree/add(s\tree, progress/card, UI/Node/Kind/Progress)
+    UI/Node/set/measured(G/node(s, progress), 0.0, 10.0)
+    UI/Node/set/value(G/node(s, progress), 0.62)
+    let progress/row: Int32 = G/row(s, progress/card, 10.0, 0.0)
+    UI/Node/set/measured(G/node(s, progress/row), 0.0, 28.0)
+    let spinner: Int32 = UI/Tree/add(s\tree, progress/row, UI/Node/Kind/Spinner)
+    UI/Node/set/measured(G/node(s, spinner), 22.0, 22.0)
+    UI/Node/set/value(G/node(s, spinner), 0.35)
+    UI/Node/set/align(G/node(s, spinner), UI/Node/Align/Center)
+    G/center(s, G/text(s, progress/row, cast<ptr<UInt8>>("Rendering frame 120"), 11.0, 400,
+                       G/font/text(), UI/Theme/Role/Muted, false, 0.0, UI/Text/Align/Left))
+
+    let overlay/card: Int32 = G/card(s, page, 152.0, 16.0, 8.0)
+    G/card/title(s, overlay/card, cast<ptr<UInt8>>("Overlays"),
+                 cast<ptr<UInt8>>("real nodes, real focus"))
+    let overlay/row: Int32 = G/row(s, overlay/card, 8.0, 0.0)
+    UI/Node/set/measured(G/node(s, overlay/row), 0.0, 34.0)
+    let dialog/button: Int32 = G/button(s, overlay/row, cast<ptr<UInt8>>("Open dialog"), 0)
+    s\button/dialog = dialog/button
+    let menu/button: Int32 = G/button(s, overlay/row, cast<ptr<UInt8>>("Open menu"), 1)
+    s\button/menu = menu/button
+    let tip/button: Int32 = G/button(s, overlay/row, cast<ptr<UInt8>>("Hover for tooltip"), 1)
+    s\button/tooltip = tip/button
+    G/text(s, overlay/card,
+           cast<ptr<UInt8>>("The dialog, menu and tooltip are absolute children of the root with z=90..300; Escape closes the top one."),
+           11.0, 400, G/font/text(), UI/Theme/Role/Muted, true, 0.0, UI/Text/Align/Left)
+
+    let motion: Int32 = G/card(s, page, 174.0, 18.0, 8.0)
+    G/card/title(s, motion, cast<ptr<UInt8>>("Motion"), cast<ptr<UInt8>>("UI/Anim springs"))
+    let motion/row: Int32 = G/row(s, motion, 14.0, 0.0)
+    UI/Node/set/measured(G/node(s, motion/row), 0.0, 44.0)
+    let motion/switch: Int32 = UI/Widgets/Canvas/add/marker(s\tree, motion/row, 44.0, 24.0, 9001)
+    s\canvas/motion = motion/switch
+    UI/Node/set/align(G/node(s, motion/switch), UI/Node/Align/Center)
+    let motion/col: Int32 = G/col(s, motion/row, 0.0, 0.0)
+    UI/Node/set/measured(G/node(s, motion/col), 0.0, 44.0)
+    UI/Node/set/grow(G/node(s, motion/col), 1.0)
+    G/text(s, motion/col, cast<ptr<UInt8>>("Animated switch"), 13.0, 600, G/font/text(),
+           UI/Theme/Role/Text, true, 0.0, UI/Text/Align/Left)
+    let motion/label: Int32 = G/text(s, motion/col,
+                                     cast<ptr<UInt8>>("On"), 11.0, 400, G/font/text(),
+                                     UI/Theme/Role/Muted, true, 0.0, UI/Text/Align/Left)
+    s\text/motion = motion/label
+    G/text(s, motion, cast<ptr<UInt8>>("Page switching slides 10 DIP; hover eases the primary button; the knob is a spring."),
+           11.0, 400, G/font/text(), UI/Theme/Role/Muted, true, 0.0, UI/Text/Align/Left)
+    return page
+}
+
+// -----------------------------------------------------------------------------
+// Typography.
+// -----------------------------------------------------------------------------
+
+func G/specimen(s: ptr<G/State>, parent: Int32, sample: ptr<UInt8>, size: Float32,
+                weight: UInt16, family: ptr<UInt8>, meta: ptr<UInt8>) : Void {
+    let row: Int32 = G/row(s, parent, 10.0, 0.0)
+    UI/Node/set/measured(G/node(s, row), 0.0, 40.0)
+    G/center(s, G/text(s, row, sample, size, weight, family, UI/Theme/Role/Text,
+                       false, 0.0, UI/Text/Align/Left))
+    G/grow/spacer(s, row)
+    let col: Int32 = G/col(s, row, 0.0, 0.0)
+    UI/Node/set/measured(G/node(s, col), 150.0, 22.0)
+    UI/Node/set/align(G/node(s, col), UI/Node/Align/Center)
+    G/text(s, col, meta, 11.0, 400, G/font/mono(), UI/Theme/Role/Muted,
+           true, 0.0, UI/Text/Align/Right)
+}
+
+func G/metric/row(s: ptr<G/State>, parent: Int32, label: ptr<UInt8>, value: ptr<UInt8>) : Void {
+    let row: Int32 = G/row(s, parent, 8.0, 0.0)
+    UI/Node/set/measured(G/node(s, row), 0.0, 28.0)
+    G/center(s, G/text(s, row, label, 12.0, 400, G/font/text(), UI/Theme/Role/Muted,
+                       false, 0.0, UI/Text/Align/Left))
+    G/grow/spacer(s, row)
+    G/center(s, G/text(s, row, value, 12.0, 500, G/font/mono(), UI/Theme/Role/Text,
+                       false, 0.0, UI/Text/Align/Right))
+}
+
+func G/weight(s: ptr<G/State>, parent: Int32, weight: UInt16) : Void {
+    let col: Int32 = G/col(s, parent, 2.0, 0.0)
+    UI/Node/set/grow(G/node(s, col), 1.0)
+    UI/Node/set/measured(G/node(s, col), 0.0, 64.0)
+    UI/Node/set/align(G/node(s, col), UI/Node/Align/Center)
+    G/center(s, G/text(s, col, cast<ptr<UInt8>>("Aa"), 22.0, weight, G/font/text(),
+                       UI/Theme/Role/Text, false, 0.0, UI/Text/Align/Center))
+    var meta: [8]UInt8
+    var at: UInt32 = G/put(&meta[0], 0, cast<ptr<UInt8>>("w "), 8)
+    at = G/put/number(&meta[0], at, weight as UInt32, 8)
+    G/center(s, G/text(s, col, &meta[0], 10.0, 400, G/font/mono(),
+                       UI/Theme/Role/Muted, false, 0.0, UI/Text/Align/Center))
+}
+
+func G/page/typography(s: ptr<G/State>, viewport: Int32) : Int32 {
+    let page: Int32 = G/page/new(s, viewport)
+    G/page/header(s, page, cast<ptr<UInt8>>("Typography"),
+                  cast<ptr<UInt8>>("Segoe UI Variable Text and Display, measured by DirectWrite"))
+
+    let row: Int32 = G/row(s, page, 14.0, 0.0)
+    UI/Node/set/measured(G/node(s, row), 0.0, 300.0)
+    let spec: Int32 = G/card(s, row, 300.0, 20.0, 4.0)
+    UI/Node/set/grow(G/node(s, spec), 1.0)
+    G/card/title(s, spec, cast<ptr<UInt8>>("Type scale"), cast<ptr<UInt8>>("family - weight"))
+    G/specimen(s, spec, cast<ptr<UInt8>>("Display"), 34.0, 600 as UInt16, G/font/display(),
+               cast<ptr<UInt8>>("34 - 600"))
+    G/specimen(s, spec, cast<ptr<UInt8>>("Heading"), 24.0, 600 as UInt16, G/font/text(),
+               cast<ptr<UInt8>>("24 - 600"))
+    G/specimen(s, spec, cast<ptr<UInt8>>("Body copy reads at fourteen."), 14.0, 400 as UInt16,
+               G/font/text(), cast<ptr<UInt8>>("14 - 400"))
+    G/specimen(s, spec, cast<ptr<UInt8>>("CAPTION LABEL"), 11.0, 600 as UInt16, G/font/text(),
+               cast<ptr<UInt8>>("11 - 600"))
+    G/specimen(s, spec, cast<ptr<UInt8>>("let frame = 0"), 13.0, 400 as UInt16, G/font/mono(),
+               cast<ptr<UInt8>>("13 - 400 mono"))
+
+    let scale: Int32 = G/card(s, row, 300.0, 20.0, 10.0)
+    UI/Node/set/measured(G/node(s, scale), 300.0, 300.0)
+    G/card/title(s, scale, cast<ptr<UInt8>>("Metrics"), nil)
+    G/metric/row(s, scale, cast<ptr<UInt8>>("Display"), cast<ptr<UInt8>>("34 - 40"))
+    G/metric/row(s, scale, cast<ptr<UInt8>>("Heading"), cast<ptr<UInt8>>("24 - 30"))
+    G/metric/row(s, scale, cast<ptr<UInt8>>("Body"), cast<ptr<UInt8>>("14 - 20"))
+    G/metric/row(s, scale, cast<ptr<UInt8>>("Caption"), cast<ptr<UInt8>>("11 - 16"))
+    G/metric/row(s, scale, cast<ptr<UInt8>>("Mono"), cast<ptr<UInt8>>("13 - 18"))
+    G/text(s, scale, cast<ptr<UInt8>>("Every specimen is measured once per frame"),
+           11.0, 400, G/font/text(), UI/Theme/Role/Muted, true, 16.0, UI/Text/Align/Left)
+    G/text(s, scale, cast<ptr<UInt8>>("and laid out from the result."),
+           11.0, 400, G/font/text(), UI/Theme/Role/Muted, true, 16.0, UI/Text/Align/Left)
+
+    let row2: Int32 = G/row(s, page, 14.0, 0.0)
+    UI/Node/set/measured(G/node(s, row2), 0.0, 180.0)
+    let paragraph: Int32 = G/card(s, row2, 180.0, 20.0, 6.0)
+    UI/Node/set/grow(G/node(s, paragraph), 1.0)
+    G/card/title(s, paragraph, cast<ptr<UInt8>>("Paragraph"), cast<ptr<UInt8>>("wrap: word"))
+    G/text(s, paragraph, cast<ptr<UInt8>>("AethUI keeps the whole interface in one tree of plain nodes. The layout pass"),
+           14.0, 400, G/font/text(), UI/Theme/Role/Muted, true, 22.0, UI/Text/Align/Left)
+    G/text(s, paragraph, cast<ptr<UInt8>>("measures text once, resolves flex sizes in a single walk, and hands the paint"),
+           14.0, 400, G/font/text(), UI/Theme/Role/Muted, true, 22.0, UI/Text/Align/Left)
+    G/text(s, paragraph, cast<ptr<UInt8>>("list to the platform backend. Nothing allocates, nothing runs on a timer, and"),
+           14.0, 400, G/font/text(), UI/Theme/Role/Muted, true, 22.0, UI/Text/Align/Left)
+    G/text(s, paragraph, cast<ptr<UInt8>>("a frame can be reproduced from the same inputs."),
+           14.0, 400, G/font/text(), UI/Theme/Role/Muted, true, 22.0, UI/Text/Align/Left)
+    G/text(s, paragraph, cast<ptr<UInt8>>("Wrapped inside the card; clipped by the command rect."),
+           11.0, 400, G/font/text(), UI/Theme/Role/Muted, true, 0.0, UI/Text/Align/Left)
+
+    let rich: Int32 = G/card(s, row2, 180.0, 20.0, 8.0)
+    UI/Node/set/measured(G/node(s, rich), 380.0, 180.0)
+    G/card/title(s, rich, cast<ptr<UInt8>>("Rich text run"), nil)
+    let run: Int32 = G/row(s, rich, 4.0, 0.0)
+    UI/Node/set/measured(G/node(s, run), 0.0, 34.0)
+    UI/Node/set/align(G/node(s, run), UI/Node/Align/Stretch)
+    G/center(s, G/text(s, run, cast<ptr<UInt8>>("AethUI"), 17.0, 600, G/font/display(),
+                       UI/Theme/Role/Accent, false, 0.0, UI/Text/Align/Left))
+    G/center(s, G/text(s, run, cast<ptr<UInt8>>("melds "), 14.0, 400, G/font/text(),
+                       UI/Theme/Role/Text, false, 0.0, UI/Text/Align/Left))
+    G/center(s, G/text(s, run, cast<ptr<UInt8>>("native"), 14.0, 700, G/font/text(),
+                       UI/Theme/Role/Text, false, 0.0, UI/Text/Align/Left))
+    G/center(s, G/text(s, run, cast<ptr<UInt8>>(" paint with "), 14.0, 400, G/font/text(),
+                       UI/Theme/Role/Text, false, 0.0, UI/Text/Align/Left))
+    G/center(s, G/text(s, run, cast<ptr<UInt8>>("typed "), 14.0, 600, G/font/text(),
+                       UI/Theme/Role/Accent, false, 0.0, UI/Text/Align/Left))
+    G/center(s, G/text(s, run, cast<ptr<UInt8>>("input."), 14.0, 400, G/font/text(),
+                       UI/Theme/Role/Text, false, 0.0, UI/Text/Align/Left))
+    G/text(s, rich, cast<ptr<UInt8>>("Runs are adjacent Text nodes with their own style;"),
+           11.0, 400, G/font/text(), UI/Theme/Role/Muted, true, 16.0, UI/Text/Align/Left)
+    G/text(s, rich, cast<ptr<UInt8>>("the row keeps them on one baseline."),
+           11.0, 400, G/font/text(), UI/Theme/Role/Muted, true, 16.0, UI/Text/Align/Left)
+
+    let weights: Int32 = G/card(s, page, 146.0, 20.0, 8.0)
+    G/card/title(s, weights, cast<ptr<UInt8>>("Weights"), cast<ptr<UInt8>>("300 - 400 - 500 - 600 - 700"))
+    let weight/row: Int32 = G/row(s, weights, 12.0, 0.0)
+    UI/Node/set/measured(G/node(s, weight/row), 0.0, 64.0)
+    G/weight(s, weight/row, 300 as UInt16)
+    G/weight(s, weight/row, 400 as UInt16)
+    G/weight(s, weight/row, 500 as UInt16)
+    G/weight(s, weight/row, 600 as UInt16)
+    G/weight(s, weight/row, 700 as UInt16)
+    return page
+}
+
+// -----------------------------------------------------------------------------
+// Inputs.
+// -----------------------------------------------------------------------------
+
+func G/field(s: ptr<G/State>, parent: Int32, hint: ptr<UInt8>, buffer: ptr<UInt8>,
+             length: UInt32) : Int32 {
+    let wrap: Int32 = G/col(s, parent, 0.0, 0.0)
+    UI/Node/set/measured(G/node(s, wrap), 420.0, 38.0)
+    let binder: ptr<UInt8> = buffer
+    let field: Int32 = UI/Widgets/TextField/add/buffer(s\tree, wrap, hint, binder, 512, length)
+    if field != UI/Node/None {
+        UI/Node/set/min(G/node(s, field), 0.0, 38.0)
+        UI/Node/set/align(G/node(s, field), UI/Node/Align/Stretch)
+    }
+    return field
+}
+
+func G/page/inputs(s: ptr<G/State>, viewport: Int32) : Int32 {
+    let page: Int32 = G/page/new(s, viewport)
+    G/page/header(s, page, cast<ptr<UInt8>>("Inputs"),
+                  cast<ptr<UInt8>>("Live text editing, focus traversal and IME anchoring"))
+
+    let card: Int32 = G/card(s, page, 226.0, 18.0, 8.0)
+    G/card/title(s, card, cast<ptr<UInt8>>("Text fields"), cast<ptr<UInt8>>("click, type, Tab"))
+    let row: Int32 = G/row(s, card, 16.0, 0.0)
+    UI/Node/set/measured(G/node(s, row), 0.0, 38.0)
+    let first/buffer: ptr<UInt8> = s\field1/buffer
+    let first/field: Int32 = G/field(s, row, cast<ptr<UInt8>>("Type something..."),
+                                     first/buffer, s\field1/length)
+    s\field/1 = first/field
+    let info: Int32 = G/col(s, row, 0.0, 0.0)
+    UI/Node/set/grow(G/node(s, info), 1.0)
+    G/text(s, info, cast<ptr<UInt8>>("LIVE STATE"), 10.0, 600, G/font/text(),
+           UI/Theme/Role/Muted, true, 0.0, UI/Text/Align/Left)
+    let live/text: Int32 = G/text(s, info, cast<ptr<UInt8>>("chars 0   caret 0"), 12.0, 400,
+                                  G/font/mono(), UI/Theme/Role/Accent, true, 0.0,
+                                  UI/Text/Align/Left)
+    s\text/live = live/text
+    let row2: Int32 = G/row(s, card, 16.0, 0.0)
+    UI/Node/set/measured(G/node(s, row2), 0.0, 38.0)
+    let second/buffer: ptr<UInt8> = s\field2/buffer
+    let second/field: Int32 = G/field(s, row2, cast<ptr<UInt8>>("Second field with a placeholder"),
+                                      second/buffer, s\field2/length)
+    s\field/2 = second/field
+    G/center(s, UI/Widgets/Toggle/add(s\tree, row2,
+                                      cast<ptr<UInt8>>("Remember this value"), false))
+    G/text(s, card, cast<ptr<UInt8>>("UTF-8 buffers are caller-owned; UI/Event handles caret, selection, Home/End and IME commits."),
+           11.0, 400, G/font/text(), UI/Theme/Role/Muted, true, 0.0, UI/Text/Align/Left)
+
+    let keys: Int32 = G/card(s, page, 200.0, 18.0, 8.0)
+    G/card/title(s, keys, cast<ptr<UInt8>>("Focus & shortcuts"), cast<ptr<UInt8>>("Tab cycles focus"))
+    let chips: Int32 = G/row(s, keys, 8.0, 0.0)
+    UI/Node/set/measured(G/node(s, chips), 0.0, 28.0)
+    G/chip(s, chips, cast<ptr<UInt8>>("Tab"), 62.0, 26.0, UI/Theme/Role/Accent, true)
+    G/chip(s, chips, cast<ptr<UInt8>>("Shift+Tab"), 92.0, 26.0, UI/Theme/Role/Accent, false)
+    G/chip(s, chips, cast<ptr<UInt8>>("Enter"), 66.0, 26.0, UI/Theme/Role/Accent, false)
+    G/chip(s, chips, cast<ptr<UInt8>>("Escape"), 72.0, 26.0, UI/Theme/Role/Accent, false)
+    G/text(s, keys, cast<ptr<UInt8>>("Focus rings come from UI/Paint and follow the tree's focus index."),
+           12.0, 400, G/font/text(), UI/Theme/Role/Muted, true, 0.0, UI/Text/Align/Left)
+    G/text(s, keys, cast<ptr<UInt8>>("Tab is delivered as Key/Down with no modifiers; Shift+Tab walks backwards."),
+           11.0, 400, G/font/text(), UI/Theme/Role/Muted, true, 0.0, UI/Text/Align/Left)
+    let key/toggles: Int32 = G/row(s, keys, 20.0, 0.0)
+    UI/Node/set/measured(G/node(s, key/toggles), 0.0, 26.0)
+    G/center(s, UI/Widgets/Toggle/add(s\tree, key/toggles,
+                                      cast<ptr<UInt8>>("Tab moves focus"), true))
+
+    let state: Int32 = G/card(s, page, 200.0, 18.0, 8.0)
+    G/card/title(s, state, cast<ptr<UInt8>>("Editing state"), cast<ptr<UInt8>>("UTF-8 - 512 bytes"))
+    G/text(s, state, cast<ptr<UInt8>>("The buffer lives in the app, not the widget: a text field binds a pointer and a capacity."),
+           13.0, 400, G/font/text(), UI/Theme/Role/Muted, true, 22.0, UI/Text/Align/Left)
+    G/text(s, state, cast<ptr<UInt8>>("Edits mutate those bytes in place, so a rebuild can rebind the same storage without copying."),
+           13.0, 400, G/font/text(), UI/Theme/Role/Muted, true, 22.0, UI/Text/Align/Left)
+    let foot: Int32 = G/row(s, state, 10.0, 0.0)
+    UI/Node/set/measured(G/node(s, foot), 0.0, 26.0)
+    G/center(s, UI/Widgets/Checkbox/add(s\tree, foot,
+                                        cast<ptr<UInt8>>("Select all on focus"), false))
+    return page
+}
+
+// -----------------------------------------------------------------------------
+// Charts: series arrays painted by the app into Canvas command runs.
+// -----------------------------------------------------------------------------
+
+func G/legend/item(s: ptr<G/State>, parent: Int32, role: UInt32, label: ptr<UInt8>) : Void {
+    let row: Int32 = G/row(s, parent, 6.0, 0.0)
+    var w: Float32 = 20.0 + (Str/Len(label) as Float32) * 6.2
+    UI/Node/set/measured(G/node(s, row), w, 18.0)
+    UI/Node/set/align(G/node(s, row), UI/Node/Align/Center)
+    G/dot(s, row, role, 8.0)
+    G/center(s, G/text(s, row, label, 11.0, 400, G/font/text(), UI/Theme/Role/Muted,
+                       false, 0.0, UI/Text/Align/Left))
+}
+
+func G/xlabel(s: ptr<G/State>, parent: Int32, label: ptr<UInt8>) : Void {
+    let idx: Int32 = G/text(s, parent, label, 10.0, 400, G/font/text(),
+                            UI/Theme/Role/Muted, false, 0.0, UI/Text/Align/Center)
+    if idx != UI/Node/None {
+        G/center(s, idx)
+        UI/Node/set/grow(G/node(s, idx), 1.0)
+        UI/Node/set/measured(G/node(s, idx), 0.0, 16.0)
+    }
+}
+
+func G/bar/row(s: ptr<G/State>, parent: Int32, label: ptr<UInt8>, value: ptr<UInt8>,
+               filled: Bool) : Void {
+    let row: Int32 = G/row(s, parent, 8.0, 0.0)
+    UI/Node/set/measured(G/node(s, row), 0.0, 24.0)
+    G/center(s, G/text(s, row, label, 12.0, 400, G/font/text(), UI/Theme/Role/Muted,
+                       false, 0.0, UI/Text/Align/Left))
+    G/grow/spacer(s, row)
+    let bar: Int32 = G/stack(s, row, 0.0, 0.0)
+    let bn: ptr<UI/Node> = G/node(s, bar)
+    UI/Node/set/measured(bn, 80.0, 6.0)
+    bn\align = UI/Node/Align/Center
+    bn\radius = 3.0
+    var bg: UI/Color
+    if filled {
+        G/tint(s\theme, UI/Theme/Role/Accent, 1.0, &bg)
+    } else {
+        G/tint(s\theme, UI/Theme/Role/Surface/Alt, 1.0, &bg)
+    }
+    UI/Node/set/background(bn, bg\r, bg\g, bg\b, bg\a)
+    G/center(s, G/text(s, row, value, 12.0, 600, G/font/mono(),
+                       UI/Theme/Role/Text, false, 0.0, UI/Text/Align/Right))
+}
+
+func G/page/charts(s: ptr<G/State>, viewport: Int32) : Int32 {
+    let page: Int32 = G/page/new(s, viewport)
+    G/page/header(s, page, cast<ptr<UInt8>>("Charts"),
+                  cast<ptr<UInt8>>("Series arrays rendered by the app into a Canvas command run"))
+
+    let row: Int32 = G/row(s, page, 14.0, 0.0)
+    UI/Node/set/measured(G/node(s, row), 0.0, 288.0)
+    let line: Int32 = G/card(s, row, 288.0, 18.0, 8.0)
+    UI/Node/set/grow(G/node(s, line), 1.0)
+    let line/title: Int32 = G/card/title(s, line, cast<ptr<UInt8>>("Requests"),
+                                         cast<ptr<UInt8>>("last 12 months"))
+    G/legend/item(s, line/title, UI/Theme/Role/Accent, cast<ptr<UInt8>>("Requests"))
+    let line/chart: Int32 = UI/Widgets/Chart/add/line(s\tree, line, s\series/a, 12)
+    UI/Node/set/measured(G/node(s, line/chart), 0.0, 160.0)
+    UI/Node/set/align(G/node(s, line/chart), UI/Node/Align/Stretch)
+    let line/labels: Int32 = G/row(s, line, 0.0, 0.0)
+    UI/Node/set/measured(G/node(s, line/labels), 0.0, 16.0)
+    G/xlabel(s, line/labels, cast<ptr<UInt8>>("Jan"))
+    G/xlabel(s, line/labels, cast<ptr<UInt8>>("Mar"))
+    G/xlabel(s, line/labels, cast<ptr<UInt8>>("May"))
+    G/xlabel(s, line/labels, cast<ptr<UInt8>>("Jul"))
+    G/xlabel(s, line/labels, cast<ptr<UInt8>>("Sep"))
+    G/xlabel(s, line/labels, cast<ptr<UInt8>>("Nov"))
+
+    let peak: Int32 = G/card(s, row, 288.0, 18.0, 8.0)
+    UI/Node/set/measured(G/node(s, peak), 300.0, 288.0)
+    G/card/title(s, peak, cast<ptr<UInt8>>("Peak hour"), cast<ptr<UInt8>>("13 Mar"))
+    G/text(s, peak, cast<ptr<UInt8>>("74"), 34.0, 600, G/font/display(), UI/Theme/Role/Accent,
+           true, 42.0, UI/Text/Align/Left)
+    G/text(s, peak, cast<ptr<UInt8>>("requests - second"), 12.0, 400, G/font/text(),
+           UI/Theme/Role/Muted, true, 0.0, UI/Text/Align/Left)
+    G/spacer(s, peak, 6.0)
+    G/metric/row(s, peak, cast<ptr<UInt8>>("P50"), cast<ptr<UInt8>>("12 ms"))
+    G/metric/row(s, peak, cast<ptr<UInt8>>("P95"), cast<ptr<UInt8>>("41 ms"))
+    G/metric/row(s, peak, cast<ptr<UInt8>>("Errors"), cast<ptr<UInt8>>("0.2%"))
+    G/grow/spacer(s, peak)
+    G/chip(s, peak, cast<ptr<UInt8>>("+18% week over week"), 160.0, 26.0, UI/Theme/Role/Success, true)
+
+    let row2: Int32 = G/row(s, page, 14.0, 0.0)
+    UI/Node/set/measured(G/node(s, row2), 0.0, 288.0)
+    let bars: Int32 = G/card(s, row2, 288.0, 18.0, 8.0)
+    UI/Node/set/grow(G/node(s, bars), 1.0)
+    G/card/title(s, bars, cast<ptr<UInt8>>("Sessions by weekday"), cast<ptr<UInt8>>("last 7 days"))
+    let bar/chart: Int32 = UI/Widgets/Chart/add/bar(s\tree, bars, s\series/bar, 7)
+    UI/Node/set/measured(G/node(s, bar/chart), 0.0, 160.0)
+    UI/Node/set/align(G/node(s, bar/chart), UI/Node/Align/Stretch)
+    let bar/labels: Int32 = G/row(s, bars, 0.0, 0.0)
+    UI/Node/set/measured(G/node(s, bar/labels), 0.0, 16.0)
+    G/xlabel(s, bar/labels, cast<ptr<UInt8>>("Mon"))
+    G/xlabel(s, bar/labels, cast<ptr<UInt8>>("Tue"))
+    G/xlabel(s, bar/labels, cast<ptr<UInt8>>("Wed"))
+    G/xlabel(s, bar/labels, cast<ptr<UInt8>>("Thu"))
+    G/xlabel(s, bar/labels, cast<ptr<UInt8>>("Fri"))
+    G/xlabel(s, bar/labels, cast<ptr<UInt8>>("Sat"))
+    G/xlabel(s, bar/labels, cast<ptr<UInt8>>("Sun"))
+
+    let summary: Int32 = G/card(s, row2, 288.0, 18.0, 8.0)
+    UI/Node/set/measured(G/node(s, summary), 300.0, 288.0)
+    G/card/title(s, summary, cast<ptr<UInt8>>("Weekday load"), nil)
+    G/bar/row(s, summary, cast<ptr<UInt8>>("Friday"), cast<ptr<UInt8>>("74"), true)
+    G/bar/row(s, summary, cast<ptr<UInt8>>("Sunday"), cast<ptr<UInt8>>("68"), false)
+    G/bar/row(s, summary, cast<ptr<UInt8>>("Tuesday"), cast<ptr<UInt8>>("62"), false)
+    G/bar/row(s, summary, cast<ptr<UInt8>>("Monday"), cast<ptr<UInt8>>("48"), false)
+    G/grow/spacer(s, summary)
+    G/text(s, summary, cast<ptr<UInt8>>("Bars are rounded rectangles; grid and labels are"),
+           11.0, 400, G/font/text(), UI/Theme/Role/Muted, true, 16.0, UI/Text/Align/Left)
+    G/text(s, summary, cast<ptr<UInt8>>("text commands inserted at the Canvas marker."),
+           11.0, 400, G/font/text(), UI/Theme/Role/Muted, true, 16.0, UI/Text/Align/Left)
+
+    let foot: Int32 = G/row(s, page, 8.0, 0.0)
+    UI/Node/set/measured(G/node(s, foot), 0.0, 50.0)
+    G/text(s, foot, cast<ptr<UInt8>>("Axis labels, grid lines and legend are ordinary text and fill commands."),
+           11.0, 400, G/font/text(), UI/Theme/Role/Muted, false, 0.0, UI/Text/Align/Left)
+    G/grow/spacer(s, foot)
+    G/chip(s, foot, cast<ptr<UInt8>>("line"), 64.0, 26.0, UI/Theme/Role/Accent, true)
+    G/chip(s, foot, cast<ptr<UInt8>>("bar"), 60.0, 26.0, UI/Theme/Role/Success, false)
+    return page
+}
+
+// -----------------------------------------------------------------------------
+// About.
+// -----------------------------------------------------------------------------
+
+func G/badge(s: ptr<G/State>, parent: Int32, label: ptr<UInt8>, role: UInt32, w: Float32) : Void {
+    let row: Int32 = G/row(s, parent, 8.0, 0.0)
+    let n: ptr<UI/Node> = G/node(s, row)
+    UI/Node/set/measured(n, w, 38.0)
+    UI/Node/set/pad(n, 12.0, 0.0, 12.0, 0.0)
+    n\align = UI/Node/Align/Center
+    n\radius = 9.0
+    var bg: UI/Color
+    G/tint(s\theme, UI/Theme/Role/Surface/Alt, 1.0, &bg)
+    UI/Node/set/background(n, bg\r, bg\g, bg\b, bg\a)
+    G/dot(s, row, role, 8.0)
+    G/center(s, G/text(s, row, label, 12.0, 500, G/font/text(), UI/Theme/Role/Text,
+                       false, 0.0, UI/Text/Align/Left))
+}
+
+func G/page/about(s: ptr<G/State>, viewport: Int32) : Int32 {
+    let page: Int32 = G/page/new(s, viewport)
+    G/page/header(s, page, cast<ptr<UInt8>>("About"),
+                  cast<ptr<UInt8>>("Architecture, backends and this build"))
+
+    let arch: Int32 = G/card(s, page, 240.0, 22.0, 8.0)
+    G/card/title(s, arch, cast<ptr<UInt8>>("Architecture"), cast<ptr<UInt8>>("AELibrary - AethUI"))
+    G/text(s, arch, cast<ptr<UInt8>>("AethUI is the portable UI layer of AELibrary. The application owns the node pool and the command buffer;"),
+           14.0, 400, G/font/text(), UI/Theme/Role/Muted, true, 22.0, UI/Text/Align/Left)
+    G/text(s, arch, cast<ptr<UInt8>>("CORE/UI/Node, Layout, Paint and Event turn a tree into a deterministic frame, and the selected platform"),
+           14.0, 400, G/font/text(), UI/Theme/Role/Muted, true, 22.0, UI/Text/Align/Left)
+    G/text(s, arch, cast<ptr<UInt8>>("backend presents it through DWM Mica on Windows or AppKit on macOS. No runtime, no hidden allocation,"),
+           14.0, 400, G/font/text(), UI/Theme/Role/Muted, true, 22.0, UI/Text/Align/Left)
+    G/text(s, arch, cast<ptr<UInt8>>("no function pointers across the boundary."),
+           14.0, 400, G/font/text(), UI/Theme/Role/Muted, true, 22.0, UI/Text/Align/Left)
+    let chips: Int32 = G/row(s, arch, 8.0, 0.0)
+    UI/Node/set/measured(G/node(s, chips), 0.0, 26.0)
+    G/chip(s, chips, cast<ptr<UInt8>>("one tree"), 92.0, 26.0, UI/Theme/Role/Accent, true)
+    G/chip(s, chips, cast<ptr<UInt8>>("one layout pass"), 130.0, 26.0, UI/Theme/Role/Accent, false)
+    G/chip(s, chips, cast<ptr<UInt8>>("bounded paint list"), 146.0, 26.0, UI/Theme/Role/Accent, false)
+
+    let backends: Int32 = G/card(s, page, 160.0, 22.0, 8.0)
+    G/card/title(s, backends, cast<ptr<UInt8>>("Platform backends"), cast<ptr<UInt8>>("stage B"))
+    let badges: Int32 = G/row(s, backends, 12.0, 0.0)
+    UI/Node/set/measured(G/node(s, badges), 0.0, 38.0)
+    G/badge(s, badges, cast<ptr<UInt8>>("Windows 11  D2D/DWrite"), UI/Theme/Role/Success, 190.0)
+    G/badge(s, badges, cast<ptr<UInt8>>("macOS  AppKit"), UI/Theme/Role/Accent, 150.0)
+    G/badge(s, badges, cast<ptr<UInt8>>("Linux  planned"), UI/Theme/Role/Muted, 150.0)
+
+    let build: Int32 = G/card(s, page, 226.0, 22.0, 6.0)
+    G/card/title(s, build, cast<ptr<UInt8>>("Build line"), cast<ptr<UInt8>>("reproducible"))
+    G/text(s, build, cast<ptr<UInt8>>("aethelc AethUIGallery.ae /format:exe /o:AethUIGallery.exe"),
+           12.0, 400, G/font/mono(), UI/Theme/Role/Text, true, 0.0, UI/Text/Align/Left)
+    G/text(s, build, cast<ptr<UInt8>>("backend   UI/Backend - D3D11 - DXGI - DComp - D2D - DWrite"),
+           12.0, 400, G/font/mono(), UI/Theme/Role/Muted, true, 0.0, UI/Text/Align/Left)
+    G/text(s, build, cast<ptr<UInt8>>("core      UI/Node - Layout - Paint - Event - Anim - Theme"),
+           12.0, 400, G/font/mono(), UI/Theme/Role/Muted, true, 0.0, UI/Text/Align/Left)
+    G/text(s, build, cast<ptr<UInt8>>("host      Platform/Windows.ae (target-mapped by Library.aecf)"),
+           12.0, 400, G/font/mono(), UI/Theme/Role/Muted, true, 0.0, UI/Text/Align/Left)
+    G/grow/spacer(s, build)
+    G/text(s, build, cast<ptr<UInt8>>("2026-12-13  -  AELibrary 1.0  -  aethelc 1.0"),
+           11.0, 400, G/font/text(), UI/Theme/Role/Muted, true, 0.0, UI/Text/Align/Left)
+    return page
+}
+
+// -----------------------------------------------------------------------------
+// Overlays (built once, hidden/shown by state).
+// -----------------------------------------------------------------------------
+
+func G/menu/item(s: ptr<G/State>, menu: Int32, label: ptr<UInt8>) : Void {
+    let row: Int32 = G/row(s, menu, 8.0, 0.0)
+    let n: ptr<UI/Node> = G/node(s, row)
+    UI/Node/set/measured(n, 0.0, 32.0)
+    UI/Node/set/pad(n, 10.0, 0.0, 10.0, 0.0)
+    n\radius = 5.0
+    G/center(s, G/text(s, row, label, 13.0, 400, G/font/text(), UI/Theme/Role/Text,
+                       false, 0.0, UI/Text/Align/Left))
+}
+
+func G/overlays(s: ptr<G/State>, top: Int32) : Void {
+    let catcher: Int32 = G/stack(s, top, 0.0, 0.0)
+    let cn: ptr<UI/Node> = G/node(s, catcher)
+    UI/Node/set/measured(cn, 0.0, 0.0)
+    UI/Node/set/absolute(cn, 0.0, 0.0)
+    UI/Node/set/background(cn, 0.0, 0.0, 0.0, 0.001)
+    UI/Node/set/flag(cn, UI/Node/Flag/Hidden, true)
+    cn\z = 90
+    s\dialog/backdrop = catcher
+
+    let dialog: Int32 = UI/Widgets/Dialog/add(s\tree, top,
+                                             cast<ptr<UInt8>>("Create a component"), 460.0, 320.0)
+    s\dialog = dialog
+    let dn: ptr<UI/Node> = G/node(s, dialog)
+    UI/Node/set/flag(dn, UI/Node/Flag/Hidden, true)
+    let body: Int32 = UI/Widgets/Dialog/body(s\tree, dialog)
+    G/text(s, body, cast<ptr<UInt8>>("Components are plain nodes with typed properties. A modal is just an absolute card with a z index - it lives in the same tree, so focus and input keep working."),
+           13.0, 400, G/font/text(), UI/Theme/Role/Muted, true, 54.0, UI/Text/Align/Left)
+    let dialog/buffer: ptr<UInt8> = s\field1/buffer
+    let field: Int32 = UI/Widgets/TextField/add/buffer(s\tree, body,
+                                                       cast<ptr<UInt8>>("Component name"),
+                                                       dialog/buffer, 512, s\field1/length)
+    UI/Node/set/min(G/node(s, field), 0.0, 36.0)
+    G/grow/spacer(s, body)
+    let row: Int32 = G/row(s, body, 8.0, 0.0)
+    UI/Node/set/measured(G/node(s, row), 0.0, 36.0)
+    UI/Node/set/justify(G/node(s, row), UI/Node/Justify/End)
+    let cancel: Int32 = G/button(s, row, cast<ptr<UInt8>>("Cancel"), 1)
+    s\dialog/cancel = cancel
+    let create: Int32 = G/button(s, row, cast<ptr<UInt8>>("Create"), 0)
+    s\dialog/create = create
+
+    let menu: Int32 = UI/Widgets/Menu/add(s\tree, top, 232.0)
+    s\menu = menu
+    let mn: ptr<UI/Node> = G/node(s, menu)
+    UI/Node/set/measured(mn, 232.0, 136.0)
+    UI/Node/set/flag(mn, UI/Node/Flag/Hidden, true)
+    mn\z = 200
+    G/menu/item(s, menu, cast<ptr<UInt8>>("New component"))
+    G/menu/item(s, menu, cast<ptr<UInt8>>("Import theme..."))
+    G/menu/item(s, menu, cast<ptr<UInt8>>("Copy snapshot"))
+    G/menu/item(s, menu, cast<ptr<UInt8>>("Preferences"))
+
+    let tip: Int32 = UI/Widgets/Menu/add(s\tree, top, 190.0)
+    s\tip = tip
+    let tn: ptr<UI/Node> = G/node(s, tip)
+    UI/Node/set/measured(tn, 190.0, 30.0)
+    UI/Node/set/pad(tn, 10.0, 6.0, 10.0, 6.0)
+    UI/Node/set/flag(tn, UI/Node/Flag/Hidden, true)
+    tn\z = 300
+    G/text(s, tip, cast<ptr<UInt8>>("In-tree tooltip, anchored to the pointer"),
+           12.0, 400, G/font/text(), UI/Theme/Role/Text, true, 0.0, UI/Text/Align/Left)
+}
+
+// -----------------------------------------------------------------------------
+// Build the whole tree.
+// -----------------------------------------------------------------------------
+
+func G/build(s: ptr<G/State>) : Void {
+    let nodes: ptr<UI/Node> = s\nodes
+    let commands: ptr<UI/Command> = s\commands
+    UI/Tree/init(s\tree, nodes, 2048)
+    UI/List/init(s\list, commands, 4096)
+    s\cards/count = 0
+    s\nav = UI/Node/None
+    s\button/explore = UI/Node/None
+    s\button/dialog = UI/Node/None
+    s\button/menu = UI/Node/None
+    s\button/tooltip = UI/Node/None
+    s\dialog = UI/Node/None
+    s\dialog/backdrop = UI/Node/None
+    s\menu = UI/Node/None
+    s\tip = UI/Node/None
+    s\field/1 = UI/Node/None
+    s\field/2 = UI/Node/None
+    s\text/theme = UI/Node/None
+    s\slider/node = UI/Node/None
+    s\text/slider = UI/Node/None
+    s\text/live = UI/Node/None
+    s\text/motion = UI/Node/None
+    s\canvas/line = UI/Node/None
+    s\canvas/bar = UI/Node/None
+    s\canvas/motion = UI/Node/None
+    s\canvas/theme = UI/Node/None
+    let top: Int32 = UI/Tree/add(s\tree, UI/Node/None, UI/Node/Kind/Stack)
+    let tn: ptr<UI/Node> = G/node(s, top)
+    UI/Node/set/pad(tn, 0.0, s\theme\titlebar, 0.0, 0.0)
+    UI/Node/set/gap(tn, 0.0)
+    tn\align = UI/Node/Align/Stretch
+
+    let shell: Int32 = G/row(s, top, 0.0, 0.0)
+    let sn: ptr<UI/Node> = G/node(s, shell)
+    UI/Node/set/measured(sn, 0.0, 0.0)
+    UI/Node/set/grow(sn, 1.0)
+    var wash: UI/Color
+    var wash/alpha: Float32 = 0.62
+    if s\dark {
+        wash/alpha = 0.94
+    }
+    G/tint(s\theme, UI/Theme/Role/Background, wash/alpha, &wash)
+    UI/Node/set/background(sn, wash\r, wash\g, wash\b, wash\a)
+
+    G/sidebar(s, shell)
+
+    let split: Int32 = G/col(s, shell, 0.0, 0.0)
+    let spn: ptr<UI/Node> = G/node(s, split)
+    UI/Node/set/measured(spn, 1.0, 0.0)
+    var split/color: UI/Color
+    G/tint(s\theme, UI/Theme/Role/Outline, 0.42, &split/color)
+    UI/Node/set/background(spn, split/color\r, split/color\g, split/color\b, split/color\a)
+
+    let content: Int32 = G/col(s, shell, 0.0, G/Content/Pad)
+    let cn: ptr<UI/Node> = G/node(s, content)
+    UI/Node/set/measured(cn, 0.0, 0.0)
+    UI/Node/set/grow(cn, 1.0)
+    let viewport: Int32 = UI/Widgets/Scroll/add(s\tree, content)
+    let vn: ptr<UI/Node> = G/node(s, viewport)
+    UI/Node/set/grow(vn, 1.0)
+    UI/Node/set/measured(vn, 0.0, 0.0)
+    UI/Node/set/pad/all(vn, 0.0)
+    vn\radius = 0.0
+
+    let page/a: Int32 = G/page/overview(s, viewport)
+    s\page/overview = page/a
+    let page/b: Int32 = G/page/components(s, viewport)
+    s\page/components = page/b
+    let page/c: Int32 = G/page/typography(s, viewport)
+    s\page/typography = page/c
+    let page/d: Int32 = G/page/inputs(s, viewport)
+    s\page/inputs = page/d
+    let page/e: Int32 = G/page/charts(s, viewport)
+    s\page/charts = page/e
+    let page/f: Int32 = G/page/about(s, viewport)
+    s\page/about = page/f
+
+    G/overlays(s, top)
+    G/show/page(s)
+}
+
+// -----------------------------------------------------------------------------
+// Page visibility, sizing and the frame update.
+// -----------------------------------------------------------------------------
+
+func G/hide/page(s: ptr<G/State>, page: Int32) : Void {
+    if page == UI/Node/None {
+        return
+    }
+    var hidden: Bool = true
+    if s\page == G/Page/Overview && page == s\page/overview {
+        hidden = false
+    }
+    if s\page == G/Page/Components && page == s\page/components {
+        hidden = false
+    }
+    if s\page == G/Page/Typography && page == s\page/typography {
+        hidden = false
+    }
+    if s\page == G/Page/Inputs && page == s\page/inputs {
+        hidden = false
+    }
+    if s\page == G/Page/Charts && page == s\page/charts {
+        hidden = false
+    }
+    if s\page == G/Page/About && page == s\page/about {
+        hidden = false
+    }
+    UI/Node/set/flag(G/node(s, page), UI/Node/Flag/Hidden, hidden)
+}
+
+func G/show/page(s: ptr<G/State>) : Void {
+    G/hide/page(s, s\page/overview)
+    G/hide/page(s, s\page/components)
+    G/hide/page(s, s\page/typography)
+    G/hide/page(s, s\page/inputs)
+    G/hide/page(s, s\page/charts)
+    G/hide/page(s, s\page/about)
+}
+
+func G/current(page: Int32, s: ptr<G/State>) : Bool {
+    if s\page == G/Page/Overview && page == s\page/overview {
+        return true
+    }
+    if s\page == G/Page/Components && page == s\page/components {
+        return true
+    }
+    if s\page == G/Page/Typography && page == s\page/typography {
+        return true
+    }
+    if s\page == G/Page/Inputs && page == s\page/inputs {
+        return true
+    }
+    if s\page == G/Page/Charts && page == s\page/charts {
+        return true
+    }
+    if s\page == G/Page/About && page == s\page/about {
+        return true
+    }
+    return false
+}
+
+func G/page/size(s: ptr<G/State>, page: Int32, offset: Float32) : Void {
+    if page == UI/Node/None {
+        return
+    }
+    let n: ptr<UI/Node> = G/node(s, page)
+    UI/Node/set/measured(n, s\view/w, s\view/h)
+    var slide: Float32 = 0.0
+    if G/current(page, s) {
+        slide = offset
+    }
+    n\at\y = slide
+}
+
+func G/go/page(s: ptr<G/State>, page: UInt32) : Void {
+    if page > G/Page/About {
+        page = 0
+    }
+    s\page = page
+    UI/Anim/init(G/anim/slide(s), 0.0, 1.0)
+    s\menu/shown = false
+}
+
+func G/put(text: ptr<UInt8>, offset: UInt32, body: ptr<UInt8>, capacity: UInt32) : UInt32 {
+    var i: UInt32 = 0
+    while body[i] != 0 && offset + i + 1 < capacity {
+        text[(offset + i) as UInt64] = body[i]
+        i = i + 1
+    }
+    text[(offset + i) as UInt64] = 0
+    return offset + i
+}
+
+func G/put/number(text: ptr<UInt8>, offset: UInt32, value: UInt32, capacity: UInt32) : UInt32 {
+    var digits: [12]UInt8
+    var count: UInt32 = 0
+    var v: UInt32 = value
+    if v == 0 {
+        digits[0] = 48
+        count = 1
+    }
+    while v > 0 && count < 12 {
+        digits[count] = (48 + (v % 10)) as UInt8
+        v = v ÷ 10
+        count = count + 1
+    }
+    var i: UInt32 = count
+    var at: UInt32 = offset
+    while i > 0 && at + 1 < capacity {
+        i = i - 1
+        text[at as UInt64] = digits[i]
+        at = at + 1
+    }
+    text[at as UInt64] = 0
+    return at
+}
+
+func G/set/label(s: ptr<G/State>, index: Int32, body: ptr<UInt8>, length: UInt32) : Void {
+    if index == UI/Node/None {
+        return
+    }
+    let n: ptr<UI/Node> = G/node(s, index)
+    n\text = body
+    n\text/length = length
+}
+
+func G/sync/fields(s: ptr<G/State>) : Void {
+    if s\field/1 != UI/Node/None {
+        let f: ptr<UI/Node> = G/node(s, s\field/1)
+        s\field1/length = f\text/length
+    }
+    if s\field/2 != UI/Node/None {
+        let f: ptr<UI/Node> = G/node(s, s\field/2)
+        s\field2/length = f\text/length
+    }
+}
+
+func G/nav/hover(s: ptr<G/State>) : Void {
+    if s\nav == UI/Node/None {
+        return
+    }
+    let nav: ptr<UI/Node> = G/node(s, s\nav)
+    var child: Int32 = nav\first/child
+    var ordinal: UInt32 = 0
+    while child != UI/Node/None {
+        let n: ptr<UI/Node> = G/node(s, child)
+        var bg: UI/Color
+        if ordinal != s\page && UI/Rect/contains(&n\rect, s\mouse/x, s\mouse/y) {
+            G/tint(s\theme, UI/Theme/Role/Surface/Hover, 0.55, &bg)
+            UI/Node/set/background(n, bg\r, bg\g, bg\b, bg\a)
+        } else {
+            UI/Node/set/background(n, 0.0, 0.0, 0.0, 0.0)
+        }
+        ordinal = ordinal + 1
+        child = n\next/sibling
+    }
+}
+
+func G/overlay/update(s: ptr<G/State>) : Void {
+    if s\dialog/backdrop != UI/Node/None {
+        let n: ptr<UI/Node> = G/node(s, s\dialog/backdrop)
+        UI/Node/set/measured(n, s\size/w, s\size/h - s\theme\titlebar)
+        UI/Node/set/flag(n, UI/Node/Flag/Hidden, true)
+        if s\dialog/shown {
+            UI/Node/set/flag(n, UI/Node/Flag/Hidden, false)
+        }
+    }
+    if s\dialog != UI/Node/None {
+        let n: ptr<UI/Node> = G/node(s, s\dialog)
+        UI/Node/set/flag(n, UI/Node/Flag/Hidden, true)
+        if s\dialog/shown {
+            UI/Node/set/flag(n, UI/Node/Flag/Hidden, false)
+        }
+        let x: Float32 = G/Sidebar/Width + 1.0 + G/Content/Pad +
+                         (s\view/w - 460.0) * 0.5
+        let y: Float32 = G/Content/Pad + (s\view/h - 320.0) * 0.5
+        n\at\x = G/max(0.0, x)
+        n\at\y = G/max(0.0, y)
+    }
+    if s\menu != UI/Node/None {
+        let n: ptr<UI/Node> = G/node(s, s\menu)
+        UI/Node/set/flag(n, UI/Node/Flag/Hidden, true)
+        if s\menu/shown {
+            UI/Node/set/flag(n, UI/Node/Flag/Hidden, false)
+        }
+        n\at\x = 500.0
+        n\at\y = 470.0
+    }
+    if s\tip != UI/Node/None {
+        let n: ptr<UI/Node> = G/node(s, s\tip)
+        var show: Bool = false
+        if s\button/tooltip != UI/Node/None && s\tree\hover == s\button/tooltip && !s\dialog/shown {
+            show = true
+        }
+        UI/Node/set/flag(n, UI/Node/Flag/Hidden, true)
+        if show {
+            UI/Node/set/flag(n, UI/Node/Flag/Hidden, false)
+            n\at\x = G/clamp(s\mouse/x + 14.0, 0.0, s\size/w - 200.0)
+            n\at\y = G/clamp(s\mouse/y - s\theme\titlebar + 18.0, 0.0,
+                             s\size/h - s\theme\titlebar - 34.0)
+        }
+    }
+}
+
+func G/update/cursor(s: ptr<G/State>) : Void {
+    var kind: UInt32 = UI/Cursor/Arrow
+    let hov: Int32 = s\tree\hover
+    if hov != UI/Node/None && UI/Node/valid(s\tree, hov) {
+        let n: ptr<UI/Node> = G/node(s, hov)
+        if n\kind == UI/Node/Kind/TextField {
+            kind = UI/Cursor/IBeam
+        } else if n\kind == UI/Node/Kind/Button || n\kind == UI/Node/Kind/IconButton ||
+                  n\kind == UI/Node/Kind/Toggle || n\kind == UI/Node/Kind/Checkbox ||
+                  n\kind == UI/Node/Kind/Radio || n\kind == UI/Node/Kind/Slider ||
+                  n\kind == UI/Node/Kind/Canvas {
+            kind = UI/Cursor/Hand
+        } else if n\parent == s\nav {
+            kind = UI/Cursor/Hand
+        }
+    }
+    if kind != s\cursor {
+        UI/Backend/set/cursor(kind)
+        s\cursor = kind
+    }
+}
+
+func G/update/ime(s: ptr<G/State>) : Void {
+    var active: Bool = false
+    var caret: UI/Rect
+    let focus: Int32 = s\tree\focus
+    if focus != UI/Node/None && UI/Node/valid(s\tree, focus) {
+        let n: ptr<UI/Node> = G/node(s, focus)
+        if n\kind == UI/Node/Kind/TextField && UI/Node/has/state(n, UI/Node/State/Editing) {
+            active = true
+            let char/w: Float32 = n\style\size * 0.55
+            UI/Rect/init(&caret, n\rect\x + 10.0 + char/w * (n\caret as Float32),
+                         n\rect\y + 4.0, 2.0, n\rect\h - 8.0)
+        }
+    }
+    if active {
+        if !s\ime/on || !G/near(caret\x, s\ime/x) || !G/near(caret\y, s\ime/y) {
+            UI/Backend/set/ime(true, &caret)
+            s\ime/on = true
+            s\ime/x = caret\x
+            s\ime/y = caret\y
+        }
+    } else if s\ime/on {
+        UI/Backend/set/ime(false, nil)
+        s\ime/on = false
+    }
+}
+
+func G/update(s: ptr<G/State>, dt: Float32) : Void {
+    var width: Float32 = 0.0
+    var height: Float32 = 0.0
+    UI/Backend/client/size(&width, &height)
+    if width > 100.0 && height > 100.0 {
+        s\size/w = width
+        s\size/h = height
+    }
+    if s\size/w < 640.0 {
+        s\size/w = 640.0
+    }
+    if s\size/h < 480.0 {
+        s\size/h = 480.0
+    }
+    s\view/w = s\size/w - G/Sidebar/Width - 1.0 - G/Content/Pad * 2.0
+    s\view/h = s\size/h - s\theme\titlebar - G/Content/Pad * 2.0
+    if s\view/w < 320.0 {
+        s\view/w = 320.0
+    }
+    if s\view/h < 320.0 {
+        s\view/h = 320.0
+    }
+
+    let slide: ptr<UI/Anim> = G/anim/slide(s)
+    UI/Anim/advance(slide, dt)
+    var offset: Float32 = (1.0 - slide\current) * 10.0
+    if offset < 0.0 {
+        offset = 0.0
+    }
+    G/page/size(s, s\page/overview, offset)
+    G/page/size(s, s\page/components, offset)
+    G/page/size(s, s\page/typography, offset)
+    G/page/size(s, s\page/inputs, offset)
+    G/page/size(s, s\page/charts, offset)
+    G/page/size(s, s\page/about, offset)
+    G/show/page(s)
+
+    if s\nav != UI/Node/None {
+        UI/Widgets/Navigation/select(s\tree, s\nav, s\page)
+        G/nav/hover(s)
+    }
+    var hot: Bool = false
+    if s\button/explore != UI/Node/None && s\tree\hover == s\button/explore {
+        hot = true
+    }
+    let hero/anim: ptr<UI/Anim> = G/anim/hero(s)
+    hero/anim\target = 0.0
+    if hot {
+        hero/anim\target = 1.0
+    }
+    UI/Anim/advance(hero/anim, dt)
+    if s\button/explore != UI/Node/None {
+        let t: Float32 = hero/anim\current
+        UI/Node/set/background(G/node(s, s\button/explore),
+                               1.0 - 0.10 * t, 1.0 - 0.06 * t, 1.0, 1.0)
+    }
+
+    let motion/anim: ptr<UI/Anim> = G/anim/motion(s)
+    motion/anim\target = 0.0
+    if s\motion/on {
+        motion/anim\target = 1.0
+    }
+    UI/Anim/advance(motion/anim, dt)
+
+    if s\text/slider != UI/Node/None {
+        let slider/buf: ptr<UInt8> = s\buf/slider
+        let count: UInt32 = G/put/number(slider/buf, 0, (s\slider + 0.5) as UInt32, 32)
+        G/set/label(s, s\text/slider, slider/buf, count)
+    }
+    if s\text/theme != UI/Node/None {
+        let theme/label: ptr<UI/Node> = G/node(s, s\text/theme)
+        if s\dark {
+            theme/label\text = cast<ptr<UInt8>>("Dark")
+            theme/label\text/length = 4
+        } else {
+            theme/label\text = cast<ptr<UInt8>>("Light")
+            theme/label\text/length = 5
+        }
+    }
+    if s\text/motion != UI/Node/None {
+        let motion/buf: ptr<UInt8> = s\buf/motion
+        var at: UInt32 = 0
+        if s\motion/on {
+            at = G/put(motion/buf, 0, cast<ptr<UInt8>>("On"), 16)
+        } else {
+            at = G/put(motion/buf, 0, cast<ptr<UInt8>>("Off"), 16)
+        }
+        G/set/label(s, s\text/motion, motion/buf, at)
+    }
+    if s\text/live != UI/Node/None {
+        let live/buf: ptr<UInt8> = s\buf/live
+        var at: UInt32 = G/put(live/buf, 0, cast<ptr<UInt8>>("chars "), 96)
+        at = G/put/number(live/buf, at, s\field1/length, 96)
+        at = G/put(live/buf, at, cast<ptr<UInt8>>("   caret "), 96)
+        if s\field/1 != UI/Node/None {
+            let f: ptr<UI/Node> = G/node(s, s\field/1)
+            var caret: Int32 = f\caret
+            if caret < 0 {
+                caret = 0
+            }
+            at = G/put/number(live/buf, at, caret as UInt32, 96)
+            let anchor: Int32 = f\anchor
+            if anchor != caret {
+                at = G/put(live/buf, at, cast<ptr<UInt8>>("   sel "), 96)
+                var low: Int32 = caret
+                var high: Int32 = anchor
+                if anchor < caret {
+                    low = anchor
+                    high = caret
+                }
+                at = G/put/number(live/buf, at, low as UInt32, 96)
+                at = G/put(live/buf, at, cast<ptr<UInt8>>(".."), 96)
+                at = G/put/number(live/buf, at, high as UInt32, 96)
+            }
+        }
+        G/set/label(s, s\text/live, live/buf, at)
+    }
+
+    G/overlay/update(s)
+    G/update/cursor(s)
+    G/update/ime(s)
+}
+
+// -----------------------------------------------------------------------------
+// Actions and demo pacing.
+// -----------------------------------------------------------------------------
+
+func G/actions(s: ptr<G/State>, actions: ptr<UI/Action>, count: UInt32) : Bool {
+    var rebuild: Bool = false
+    var i: UInt32 = 0
+    while i < count {
+        let a: ptr<UI/Action> = &actions[i]
+        if a\kind == UI/Action/Select {
+            if s\nav != UI/Node/None && a\id == s\nav as UInt32 {
+                G/go/page(s, a\value as UInt32)
+            } else if s\menu != UI/Node/None && a\id == s\menu as UInt32 {
+                s\menu/shown = false
+            }
+        } else if a\kind == UI/Action/Click {
+            if s\button/explore != UI/Node/None && a\id == s\button/explore as UInt32 {
+                G/go/page(s, G/Page/Components)
+            } else if s\button/dialog != UI/Node/None && a\id == s\button/dialog as UInt32 {
+                s\dialog/shown = true
+                UI/Event/focus/set(s\tree, s\dialog)
+            } else if s\button/menu != UI/Node/None && a\id == s\button/menu as UInt32 {
+                s\menu/shown = !s\menu/shown
+            } else if s\dialog/cancel != UI/Node/None && a\id == s\dialog/cancel as UInt32 {
+                s\dialog/shown = false
+            } else if s\dialog/create != UI/Node/None && a\id == s\dialog/create as UInt32 {
+                s\dialog/shown = false
+            } else if s\dialog/backdrop != UI/Node/None && a\id == s\dialog/backdrop as UInt32 {
+                s\dialog/shown = false
+            } else if s\canvas/motion != UI/Node/None && a\id == 9001 {
+                s\motion/on = !s\motion/on
+            } else if s\canvas/theme != UI/Node/None && a\id == 9004 {
+                s\dark = !s\dark
+                if s\dark {
+                    UI/Theme/dark(s\theme)
+                } else {
+                    UI/Theme/light(s\theme)
+                }
+                rebuild = true
+            }
+        } else if a\kind == UI/Action/Close {
+            if s\dialog/shown {
+                s\dialog/shown = false
+            } else {
+                s\menu/shown = false
+            }
+        } else if a\kind == UI/Action/Change {
+            if a\id == s\field/1 as UInt32 || a\id == s\field/2 as UInt32 {
+                G/sync/fields(s)
+            }
+            if a\id < s\tree\allocated {
+                let n: ptr<UI/Node> = G/node(s, a\id as Int32)
+                if n\kind == UI/Node/Kind/Slider {
+                    s\slider = n\value
+                }
+            }
+        }
+        i = i + 1
+    }
+    return rebuild
+}
+
+func G/demo(s: ptr<G/State>) : Void {
+    if !s\demo && !s\shot {
+        return
+    }
+    let now: UInt64 = Host/millis()
+    var elapsed: UInt64 = 0
+    if now > s\start {
+        elapsed = now - s\start
+    } else {
+        elapsed = (s\frame as UInt64) * 16
+    }
+    if s\demo {
+        var page: UInt32 = s\demo/base + ((elapsed ÷ 2000) as UInt32)
+        page = page % 6
+        if page != s\page {
+            G/go/page(s, page)
+        }
+        if elapsed >= 10000 {
+            s\quit = true
+        }
+    }
+    if s\shot && elapsed >= 4000 {
+        s\quit = true
+    }
+}
+
+func G/parse/size(body: ptr<UInt8>) : UInt32 {
+    if body == nil || body[0] == 0 {
+        return 0
+    }
+    if body[0] < 48 || body[0] > 57 {
+        return 0
+    }
+    return (body[0] - 48) as UInt32
+}
+
+func G/parse/args(s: ptr<G/State>) : Void {
+    let argc: UInt32 = Host/argc()
+    var arg/buf: [128]UInt8 = [0]
+    var i: UInt32 = 1
+    while i < argc {
+        Host/arg(i, &arg/buf[0], 128)
+        if Str/Equal(&arg/buf[0], cast<ptr<UInt8>>("--demo")) {
+            s\demo = true
+        } else if Str/Equal(&arg/buf[0], cast<ptr<UInt8>>("--shot")) {
+            s\shot = true
+        } else if Str/Equal(&arg/buf[0], cast<ptr<UInt8>>("--dump")) {
+            s\dump = true
+        } else if Str/Equal(&arg/buf[0], cast<ptr<UInt8>>("--light")) {
+            s\force/theme = 1
+        } else if Str/Equal(&arg/buf[0], cast<ptr<UInt8>>("--dark")) {
+            s\force/theme = 2
+        } else if Str/Equal(&arg/buf[0], cast<ptr<UInt8>>("--page")) {
+            if i + 1 < argc {
+                Host/arg(i + 1, &arg/buf[0], 128)
+                let chosen: UInt32 = G/parse/size(&arg/buf[0])
+                s\page = chosen
+                i = i + 1
+            }
+        }
+        i = i + 1
+    }
+    if s\page > G/Page/About {
+        s\page = 0
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Custom command insertion: card shadows, charts and the animated switch.
+// -----------------------------------------------------------------------------
+
+func G/insert/round(s: ptr<G/State>, at: UInt32, x: Float32, y: Float32, w: Float32,
+                    h: Float32, radius: Float32, c: ptr<UI/Color>) : UInt32 {
+    var cmd: UI/Command
+    UI/Command/reset(&cmd)
+    cmd\kind = UI/Cmd/Round
+    cmd\rect\x = x
+    cmd\rect\y = y
+    cmd\rect\w = w
+    cmd\rect\h = h
+    cmd\radius = radius
+    UI/Color/copy(&cmd\color, c)
+    UI/Paint/insert(s\list, at, &cmd)
+    return at + 1
+}
+
+func G/insert/fill(s: ptr<G/State>, at: UInt32, x: Float32, y: Float32, w: Float32,
+                   h: Float32, c: ptr<UI/Color>) : UInt32 {
+    var cmd: UI/Command
+    UI/Command/reset(&cmd)
+    cmd\kind = UI/Cmd/Fill
+    cmd\rect\x = x
+    cmd\rect\y = y
+    cmd\rect\w = w
+    cmd\rect\h = h
+    UI/Color/copy(&cmd\color, c)
+    UI/Paint/insert(s\list, at, &cmd)
+    return at + 1
+}
+
+func G/insert/border(s: ptr<G/State>, at: UInt32, x: Float32, y: Float32, w: Float32,
+                     h: Float32, radius: Float32, width: Float32, c: ptr<UI/Color>) : UInt32 {
+    var cmd: UI/Command
+    UI/Command/reset(&cmd)
+    cmd\kind = UI/Cmd/Border
+    cmd\rect\x = x
+    cmd\rect\y = y
+    cmd\rect\w = w
+    cmd\rect\h = h
+    cmd\radius = radius
+    cmd\width = width
+    UI/Color/copy(&cmd\color, c)
+    let list: ptr<UI/List> = s\list
+    UI/Paint/insert(list, at, &cmd)
+    return at + 1
+}
+
+func G/insert/text(s: ptr<G/State>, at: UInt32, x: Float32, y: Float32, w: Float32,
+                   h: Float32, body: ptr<UInt8>, length: UInt32, size: Float32,
+                   weight: UInt16, align: UInt8, c: ptr<UI/Color>) : UInt32 {
+    var cmd: UI/Command
+    UI/Command/reset(&cmd)
+    cmd\kind = UI/Cmd/Text
+    cmd\rect\x = x
+    cmd\rect\y = y
+    cmd\rect\w = w
+    cmd\rect\h = h
+    cmd\text = body
+    cmd\text/length = length
+    UI/TextStyle/init(&cmd\style, G/font/text(), size, weight)
+    cmd\style\align = align
+    cmd\style\wrap = UI/Text/Wrap/None
+    UI/Color/copy(&cmd\color, c)
+    UI/Paint/insert(s\list, at, &cmd)
+    return at + 1
+}
+
+func G/insert/shadows(s: ptr<G/State>) : Void {
+    let list: ptr<UI/List> = s\list
+    let commands: ptr<UI/Command> = list\commands
+    let cards: ptr<Int32> = s\cards
+    var i: UInt32 = 0
+    while i < s\cards/count {
+        let index: Int32 = cards[i as UInt64]
+        if UI/Node/valid(s\tree, index) {
+            let n: ptr<UI/Node> = G/node(s, index)
+            if n\rect\w > 2.0 && n\rect\h > 2.0 {
+                var pos: Int32 = UI/Node/None
+                var k: UInt32 = 0
+                while k < list\count {
+                    let c: ptr<UI/Command> = &commands[k]
+                    if (c\kind == UI/Cmd/Round || c\kind == UI/Cmd/Gradient) &&
+                       G/near(c\rect\x, n\rect\x) && G/near(c\rect\y, n\rect\y) &&
+                       G/near(c\rect\w, n\rect\w) && G/near(c\rect\h, n\rect\h) {
+                        pos = k as Int32
+                        break
+                    }
+                    k = k + 1
+                }
+                if pos != UI/Node/None {
+                    var cmd: UI/Command
+                    UI/Command/reset(&cmd)
+                    cmd\kind = UI/Cmd/Shadow
+                    cmd\rect\x = n\rect\x
+                    cmd\rect\y = n\rect\y
+                    cmd\rect\w = n\rect\w
+                    cmd\rect\h = n\rect\h
+                    cmd\radius = 12.0
+                    var shadow: UI/Color
+                    if s\dark {
+                        UI/Color/rgba(&shadow, 0.0, 0.0, 0.0, 0.55)
+                    } else {
+                        UI/Color/rgba(&shadow, 0.08, 0.09, 0.12, 0.20)
+                    }
+                    UI/Color/copy(&cmd\color, &shadow)
+                    UI/Paint/insert(list, pos as UInt32, &cmd)
+                }
+            }
+        }
+        i = i + 1
+    }
+}
+
+func G/insert/custom(s: ptr<G/State>) : Void {
+    let list: ptr<UI/List> = s\list
+    let toggle: Int32 = UI/Paint/find/marker(list, 9001)
+    if toggle != UI/Node/None {
+        G/draw/motion(s, toggle as UInt32)
+    }
+    let theme: Int32 = UI/Paint/find/marker(list, 9004)
+    if theme != UI/Node/None {
+        G/draw/theme(s, theme as UInt32)
+    }
+}
+
+func G/axis/label(index: Int32) : ptr<UInt8> {
+    if index == 0 {
+        return cast<ptr<UInt8>>("80")
+    }
+    if index == 1 {
+        return cast<ptr<UInt8>>("60")
+    }
+    if index == 2 {
+        return cast<ptr<UInt8>>("40")
+    }
+    if index == 3 {
+        return cast<ptr<UInt8>>("20")
+    }
+    return cast<ptr<UInt8>>("0")
+}
+
+func G/month/index(index: Int32) : ptr<UInt8> {
+    if index == 0 {
+        return cast<ptr<UInt8>>("Jan")
+    }
+    if index == 1 {
+        return cast<ptr<UInt8>>("Feb")
+    }
+    if index == 2 {
+        return cast<ptr<UInt8>>("Mar")
+    }
+    if index == 3 {
+        return cast<ptr<UInt8>>("Apr")
+    }
+    if index == 4 {
+        return cast<ptr<UInt8>>("May")
+    }
+    if index == 5 {
+        return cast<ptr<UInt8>>("Jun")
+    }
+    if index == 6 {
+        return cast<ptr<UInt8>>("Jul")
+    }
+    if index == 7 {
+        return cast<ptr<UInt8>>("Aug")
+    }
+    if index == 8 {
+        return cast<ptr<UInt8>>("Sep")
+    }
+    if index == 9 {
+        return cast<ptr<UInt8>>("Oct")
+    }
+    if index == 10 {
+        return cast<ptr<UInt8>>("Nov")
+    }
+    return cast<ptr<UInt8>>("Dec")
+}
+
+func G/day/index(index: Int32) : ptr<UInt8> {
+    if index == 0 {
+        return cast<ptr<UInt8>>("Mon")
+    }
+    if index == 1 {
+        return cast<ptr<UInt8>>("Tue")
+    }
+    if index == 2 {
+        return cast<ptr<UInt8>>("Wed")
+    }
+    if index == 3 {
+        return cast<ptr<UInt8>>("Thu")
+    }
+    if index == 4 {
+        return cast<ptr<UInt8>>("Fri")
+    }
+    if index == 5 {
+        return cast<ptr<UInt8>>("Sat")
+    }
+    return cast<ptr<UInt8>>("Sun")
+}
+
+func G/draw/line(s: ptr<G/State>, marker: UInt32) : Void {
+    print("line start")
+    if s\canvas/line == UI/Node/None {
+        return
+    }
+    let n: ptr<UI/Node> = G/node(s, s\canvas/line)
+    let left: Float32 = n\rect\x + 38.0
+    let top: Float32 = n\rect\y + 6.0
+    let right: Float32 = n\rect\x + n\rect\w - 6.0
+    let bottom: Float32 = n\rect\y + n\rect\h - 22.0
+    if right <= left || bottom <= top {
+        return
+    }
+    var at: UInt32 = marker + 1
+    var muted: UI/Color
+    var grid: UI/Color
+    var accent: UI/Color
+    G/tint(s\theme, UI/Theme/Role/Muted, 1.0, &muted)
+    G/tint(s\theme, UI/Theme/Role/Outline, 0.30, &grid)
+    G/tint(s\theme, UI/Theme/Role/Accent, 1.0, &accent)
+    var i: Int32 = 0
+    while i < 5 {
+        let gy: Float32 = top + (bottom - top) * ((i as Float32) ÷ 4.0)
+        at = G/insert/fill(s, at, left, gy, right - left, 1.0, &grid)
+        let label: ptr<UInt8> = G/axis/label(i)
+        at = G/insert/text(s, at, n\rect\x, gy - 7.0, 32.0, 14.0, label,
+                           Str/Len(label) as UInt32, 10.0, 400 as UInt16,
+                           UI/Text/Align/Right, &muted)
+        i = i + 1
+    }
+    i = 0
+    while i < 12 {
+        if (i % 2) == 0 {
+            let gx: Float32 = left + (right - left) * ((i as Float32) ÷ 11.0)
+            let label: ptr<UInt8> = G/month/index(i)
+            at = G/insert/text(s, at, gx - 20.0, bottom + 5.0, 40.0, 14.0, label,
+                               Str/Len(label) as UInt32, 10.0, 400 as UInt16,
+                               UI/Text/Align/Center, &muted)
+        }
+        i = i + 1
+    }
+    print("line series")
+    var second: UI/Color
+    G/tint(s\theme, UI/Theme/Role/Success, 0.75, &second)
+    at = G/draw/series(s, at, &G/series/line/b[0], 12, left, top, right, bottom, 80.0, &second)
+    at = G/draw/series(s, at, &G/series/line/a[0], 12, left, top, right, bottom, 80.0, &accent)
+    print("line done")
+}
+
+func G/draw/series(s: ptr<G/State>, at: UInt32, values: ptr<Float32>, count: UInt32,
+                   left: Float32, top: Float32, right: Float32, bottom: Float32,
+                   highest: Float32, c: ptr<UI/Color>) : UInt32 {
+    var index: UInt32 = 0
+    while index < count {
+        let x: Float32 = left + (right - left) * ((index as Float32) ÷ ((count - 1) as Float32))
+        let y: Float32 = bottom - (bottom - top) * (values[index] ÷ highest)
+        if index + 1 < count {
+            let nx: Float32 = left + (right - left) * (((index + 1) as Float32) ÷ ((count - 1) as Float32))
+            let ny: Float32 = bottom - (bottom - top) * (values[index + 1] ÷ highest)
+            let dx: Float32 = nx - x
+            let dy: Float32 = ny - y
+            var steps: Int32 = (((G/abs(dx) + G/abs(dy)) ÷ 4.0) as Int32) + 1
+            if steps < 1 {
+                steps = 1
+            }
+            var step: Int32 = 0
+            while step <= steps {
+                let t: Float32 = (step as Float32) ÷ (steps as Float32)
+                at = G/insert/round(s, at, x + dx * t - 1.25, y + dy * t - 1.25,
+                                    2.5, 2.5, 1.25, c)
+                step = step + 1
+            }
+        }
+        at = G/insert/round(s, at, x - 2.5, y - 2.5, 5.0, 5.0, 2.5, c)
+        index = index + 1
+    }
+    return at
+}
+
+func G/draw/bar(s: ptr<G/State>, marker: UInt32) : Void {
+    if s\canvas/bar == UI/Node/None {
+        return
+    }
+    let n: ptr<UI/Node> = G/node(s, s\canvas/bar)
+    let left: Float32 = n\rect\x + 30.0
+    let top: Float32 = n\rect\y + 6.0
+    let right: Float32 = n\rect\x + n\rect\w - 6.0
+    let bottom: Float32 = n\rect\y + n\rect\h - 22.0
+    if right <= left || bottom <= top {
+        return
+    }
+    var at: UInt32 = marker + 1
+    var muted: UI/Color
+    var grid: UI/Color
+    var accent: UI/Color
+    G/tint(s\theme, UI/Theme/Role/Muted, 1.0, &muted)
+    G/tint(s\theme, UI/Theme/Role/Outline, 0.30, &grid)
+    G/tint(s\theme, UI/Theme/Role/Accent, 1.0, &accent)
+    var i: Int32 = 0
+    while i < 5 {
+        let gy: Float32 = top + (bottom - top) * ((i as Float32) ÷ 4.0)
+        at = G/insert/fill(s, at, left, gy, right - left, 1.0, &grid)
+        i = i + 1
+    }
+    let step: Float32 = (right - left) ÷ 7.0
+    let width: Float32 = step * 0.54
+    i = 0
+    while i < 7 {
+        let value: Float32 = G/series/bar[i as UInt64]
+        let height: Float32 = (bottom - top) * (value ÷ 80.0)
+        let x: Float32 = left + step * (i as Float32) + (step - width) * 0.5
+        let y: Float32 = bottom - height
+        at = G/insert/round(s, at, x, y, width, height, 4.0, &accent)
+        let label: ptr<UInt8> = G/day/index(i)
+        at = G/insert/text(s, at, x - 10.0, bottom + 5.0, width + 20.0, 14.0, label,
+                           Str/Len(label) as UInt32, 10.0, 400 as UInt16,
+                           UI/Text/Align/Center, &muted)
+        i = i + 1
+    }
+    at = G/insert/fill(s, at, left, bottom, right - left, 1.0, &muted)
+}
+
+func G/draw/motion(s: ptr<G/State>, marker: UInt32) : Void {
+    if s\canvas/motion == UI/Node/None {
+        return
+    }
+    let n: ptr<UI/Node> = G/node(s, s\canvas/motion)
+    let motion/anim: ptr<UI/Anim> = G/anim/motion(s)
+    let t: Float32 = motion/anim\current
+    var off: UI/Color
+    var on: UI/Color
+    var track: UI/Color
+    var knob: UI/Color
+    G/tint(s\theme, UI/Theme/Role/Surface/Alt, 1.0, &off)
+    G/tint(s\theme, UI/Theme/Role/Accent, 1.0, &on)
+    UI/Color/mix(&off, &on, t, &track)
+    G/tint(s\theme, UI/Theme/Role/Surface, 1.0, &knob)
+    var at: UInt32 = marker + 1
+    at = G/insert/round(s, at, n\rect\x, n\rect\y, n\rect\w, n\rect\h,
+                        n\rect\h * 0.5, &track)
+    var shadow: UI/Color
+    UI/Color/rgba(&shadow, 0.0, 0.0, 0.0, 0.18)
+    let knob/x: Float32 = n\rect\x + 2.0 + (n\rect\w - 24.0) * t
+    at = G/insert/round(s, at, knob/x, n\rect\y + 3.0, 20.0, 20.0, 10.0, &shadow)
+    at = G/insert/round(s, at, knob/x, n\rect\y + 2.0, 20.0, 20.0, 10.0, &knob)
+}
+
+func G/draw/theme(s: ptr<G/State>, marker: UInt32) : Void {
+    if s\canvas/theme == UI/Node/None {
+        return
+    }
+    let n: ptr<UI/Node> = G/node(s, s\canvas/theme)
+    var off: UI/Color
+    var on: UI/Color
+    var track: UI/Color
+    var knob: UI/Color
+    G/tint(s\theme, UI/Theme/Role/Surface/Hover, 1.0, &off)
+    G/tint(s\theme, UI/Theme/Role/Accent, 1.0, &on)
+    if s\dark {
+        UI/Color/copy(&track, &on)
+    } else {
+        UI/Color/copy(&track, &off)
+    }
+    G/tint(s\theme, UI/Theme/Role/Surface, 1.0, &knob)
+    var at: UInt32 = marker + 1
+    let track/x: Float32 = n\rect\x + n\rect\w - 44.0
+    let track/y: Float32 = n\rect\y + (n\rect\h - 24.0) * 0.5
+    at = G/insert/round(s, at, track/x, track/y, 44.0, 24.0, 12.0, &track)
+    var shadow: UI/Color
+    UI/Color/rgba(&shadow, 0.0, 0.0, 0.0, 0.16)
+    var knob/x: Float32 = track/x + 2.0
+    if s\dark {
+        knob/x = track/x + 22.0
+    }
+    at = G/insert/round(s, at, knob/x, track/y + 3.0, 20.0, 20.0, 10.0, &shadow)
+    at = G/insert/round(s, at, knob/x, track/y + 2.0, 20.0, 20.0, 10.0, &knob)
+}
+
+func G/page/file(page: UInt32) : ptr<UInt8> {
+    if page == G/Page/Overview {
+        return cast<ptr<UInt8>>("/tmp/gallery-overview.png")
+    }
+    if page == G/Page/Components {
+        return cast<ptr<UInt8>>("/tmp/gallery-components.png")
+    }
+    if page == G/Page/Typography {
+        return cast<ptr<UInt8>>("/tmp/gallery-typography.png")
+    }
+    if page == G/Page/Inputs {
+        return cast<ptr<UInt8>>("/tmp/gallery-inputs.png")
+    }
+    if page == G/Page/Charts {
+        return cast<ptr<UInt8>>("/tmp/gallery-charts.png")
+    }
+    return cast<ptr<UInt8>>("/tmp/gallery-about.png")
+}
+
+// -----------------------------------------------------------------------------
+// Measurement fixups, headless dump and the main loop.
+// -----------------------------------------------------------------------------
+
+func G/fix/node(s: ptr<G/State>, index: Int32) : Void {
+    if !UI/Node/valid(s\tree, index) {
+        return
+    }
+    let n: ptr<UI/Node> = G/node(s, index)
+    if n\kind == UI/Node/Kind/Text || n\kind == UI/Node/Kind/RichText {
+        if (n\flags & UI/Node/Flag/Multiline) != 0 && n\value > 0.0 {
+            n\measured\h = n\value
+            n\measured/valid = 1
+        }
+    }
+    var child: Int32 = n\first/child
+    while child != UI/Node/None {
+        G/fix/node(s, child)
+        let c: ptr<UI/Node> = G/node(s, child)
+        child = c\next/sibling
+    }
+}
+
+func G/fix(s: ptr<G/State>) : Void {
+    if s\tree\top != UI/Node/None {
+        G/fix/node(s, s\tree\top)
+    }
+}
+
+func G/dump(s: ptr<G/State>) : Void {
+    s\size/w = 1280.0
+    s\size/h = 820.0
+    var page: UInt32 = 0
+    while page < 6 {
+        s\page = page
+        G/update(s, 0.016)
+        UI/App/measure(s\tree, s\theme)
+        G/fix(s)
+        UI/Layout/run(s\tree, s\size/w, s\size/h)
+        UI/List/reset(s\list)
+        UI/Paint/build(s\tree, s\theme, s\list)
+        G/insert/shadows(s)
+        G/insert/custom(s)
+        var text: UInt32 = 0
+        var round: UInt32 = 0
+        var fill: UInt32 = 0
+        var line: UInt32 = 0
+        var shadow: UInt32 = 0
+        var border: UInt32 = 0
+        var gradient: UInt32 = 0
+        var clip: UInt32 = 0
+        var other: UInt32 = 0
+        let list: ptr<UI/List> = s\list
+        let commands: ptr<UI/Command> = list\commands
+        var i: UInt32 = 0
+        while i < list\count {
+            let kind: UInt32 = commands[i]\kind
+            if kind == UI/Cmd/Text {
+                text = text + 1
+            } else if kind == UI/Cmd/Round {
+                round = round + 1
+            } else if kind == UI/Cmd/Fill {
+                fill = fill + 1
+            } else if kind == UI/Cmd/Line {
+                line = line + 1
+            } else if kind == UI/Cmd/Shadow {
+                shadow = shadow + 1
+            } else if kind == UI/Cmd/Border {
+                border = border + 1
+            } else if kind == UI/Cmd/Gradient {
+                gradient = gradient + 1
+            } else if kind == UI/Cmd/Clip/Push || kind == UI/Cmd/Clip/Pop {
+                clip = clip + 1
+            } else {
+                other = other + 1
+            }
+            i = i + 1
+        }
+        print("PAGE", page, "COUNT", list\count, "TEXT", text, "ROUND", round,
+              "FILL", fill, "LINE", line, "SHADOW", shadow, "BORDER", border,
+              "GRADIENT", gradient, "CLIP", clip, "OTHER", other,
+              "OVERFLOW", list\overflow)
+        page = page + 1
+    }
+}
+
+func G/main/loop(s: ptr<G/State>) : Void {
+    var previous: UInt64 = Host/millis()
+    while !s\quit {
+        let now: UInt64 = Host/millis()
+        var dt: Float32 = 0.0166
+        if now > previous && previous != 0 {
+            dt = ((now - previous) as Float32) - 1000.0
+            if dt > 0.05 {
+                dt = 0.05
+            }
+        }
+        previous = now
+        if s\start == 0 {
+            s\start = now
+        }
+
+        var polls: UInt32 = 0
+        while polls < 32 {
+            var ev: UI/Event
+            if !UI/App/loop/step(&ev) {
+                break
+            }
+            if ev\kind == UI/Event/Mouse/Move || ev\kind == UI/Event/Mouse/Down ||
+               ev\kind == UI/Event/Mouse/Up {
+                s\mouse/x = ev\x
+                s\mouse/y = ev\y
+            }
+            var count: UInt32 = 0
+            let actions: ptr<UI/Action> = s\actions
+            UI/Event/dispatch(s\tree, &ev, actions, 32, &count)
+            if G/actions(s, actions, count) {
+                G/sync/fields(s)
+                G/build(s)
+                G/update(s, dt)
+            }
+            polls = polls + 1
+        }
+        if UI/App/should/quit() {
+            s\quit = true
+        }
+        G/sync/fields(s)
+        G/demo(s)
+        G/update(s, dt)
+        UI/App/measure(s\tree, s\theme)
+        G/fix(s)
+        UI/Layout/run(s\tree, s\size/w, s\size/h)
+        UI/List/reset(s\list)
+        UI/Paint/build(s\tree, s\theme, s\list)
+        G/insert/shadows(s)
+        G/insert/custom(s)
+        UI/App/present(s\theme, s\list, true)
+        if s\shot && !s\captured && s\frame >= 45 {
+            let path: ptr<UInt8> = G/page/file(s\page)
+            let saved: Bool = UI/Backend/capture(path)
+            s\captured = true
+            print("capture", s\page, saved)
+        }
+        UI/Backend/wait(15)
+        s\frame = s\frame + 1
+    }
+}
+
+@entry
+func app/start() : Int32 {
+    Host/prepare()
+    let s: ptr<G/State> = cast<ptr<G/State>>(Host/alloc(4096))
+    if s == nil {
+        return 1
+    }
+    s\tree = cast<ptr<UI/Tree>>(Host/alloc(256))
+    s\theme = cast<ptr<UI/Theme>>(Host/alloc(512))
+    s\list = cast<ptr<UI/List>>(Host/alloc(256))
+    let nodes/block: ptr<UI/Node> = cast<ptr<UI/Node>>(Host/alloc(1048576))
+    s\nodes = nodes/block
+    s\commands = cast<ptr<UI/Command>>(Host/alloc(786432))
+    s\actions = cast<ptr<UI/Action>>(Host/alloc(16384))
+    s\cards = cast<ptr<Int32>>(Host/alloc(768))
+    s\buf/args = Host/alloc(128)
+    s\buf/slider = Host/alloc(64)
+    s\buf/live = Host/alloc(160)
+    s\buf/motion = Host/alloc(32)
+    s\field1/buffer = Host/alloc(512)
+    s\field2/buffer = Host/alloc(512)
+    s\series/a = cast<ptr<Float32>>(Host/alloc(64))
+    s\series/b = cast<ptr<Float32>>(Host/alloc(64))
+    s\series/bar = cast<ptr<Float32>>(Host/alloc(64))
+    if s\tree == nil || s\theme == nil || s\list == nil || s\nodes == nil ||
+       s\commands == nil || s\actions == nil || s\cards == nil {
+        return 2
+    }
+    let a: ptr<Float32> = s\series/a
+    let b: ptr<Float32> = s\series/b
+    let bar: ptr<Float32> = s\series/bar
+    a[0] = 18.0
+    a[1] = 26.0
+    a[2] = 24.0
+    a[3] = 38.0
+    a[4] = 34.0
+    a[5] = 46.0
+    a[6] = 44.0
+    a[7] = 58.0
+    a[8] = 52.0
+    a[9] = 66.0
+    a[10] = 63.0
+    a[11] = 74.0
+    b[0] = 11.0
+    b[1] = 14.0
+    b[2] = 13.0
+    b[3] = 19.0
+    b[4] = 18.0
+    b[5] = 24.0
+    b[6] = 22.0
+    b[7] = 29.0
+    b[8] = 27.0
+    b[9] = 34.0
+    b[10] = 33.0
+    b[11] = 40.0
+    bar[0] = 32.0
+    bar[1] = 48.0
+    bar[2] = 41.0
+    bar[3] = 62.0
+    bar[4] = 55.0
+    bar[5] = 74.0
+    bar[6] = 68.0
+
+    s\quit = false
+    s\page = 0
+    s\force/theme = 0
+    s\dark = false
+    s\captured = false
+    s\canvas/theme = UI/Node/None
+    s\slider = 64.0
+    s\motion/on = true
+    s\mouse/x = 0.0
+    s\mouse/y = 0.0
+    s\cursor = 100
+    s\size/w = 1280.0
+    s\size/h = 820.0
+    UI/Anim/init(G/anim/slide(s), 1.0, 1.0)
+    UI/Anim/init(G/anim/hero(s), 0.0, 0.0)
+    UI/Anim/init(G/anim/motion(s), 1.0, 1.0)
+    G/parse/args(s)
+    s\demo/base = s\page
+    if s\force/theme == 1 {
+        s\dark = false
+    } else if s\force/theme == 2 {
+        s\dark = true
+    } else {
+        s\dark = Host/dark()
+    }
+    if s\dark {
+        UI/Theme/dark(s\theme)
+    } else {
+        UI/Theme/light(s\theme)
+    }
+    G/build(s)
+
+    if s\dump {
+        G/dump(s)
+        return 0
+    }
+
+    if !UI/Backend/create(cast<ptr<UInt8>>("AethUI Gallery"), 1280, 820, s\dark) {
+        return 3
+    }
+    Host/raise()
+    UI/Backend/set/cursor(UI/Cursor/Arrow)
+    G/main/loop(s)
+    UI/Backend/destroy()
+    return 0
+}

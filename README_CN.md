@@ -21,6 +21,7 @@ Aethelium 的多平台构建能力可通过同一套编译器自由发射。
 > - **生来现代**：窗口合成交给操作系统——Mica/acrylic 材质、圆角、60 fps vsync 锁定的绘制列表；自带明暗主题与 IME。
 > - **声明式且类型化**：节点树 + 单趟 flex 布局；鼠标/键盘/IME 均为类型化事件记录，widget 发出类型化动作；有界绘制列表宁失败闭合也不半画一帧。
 > - **完整的 widget 集**：按钮、输入框、列表、菜单、滑块、图表、对话框、导航等。
+> - **可复现**：编译命令：aethelc 'examples/AethUIGallery.ae' /o:AethUIGallery.exe （Windows）或 aethelc 'examples/AethUIGallery.ae' -o AethUIGallery.exe （macOS），可交叉编译
 
 ---
 
